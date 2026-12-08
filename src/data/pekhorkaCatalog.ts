@@ -1,0 +1,147 @@
+/**
+ * Стартовый справочник пряжи «Пехорка Акрил» (100% акрил).
+ * Данные чистые и типизированные: импортируются рендер-процессом и main-процессом
+ * Electron для засева catalog.json при первом запуске.
+ *
+ * HEX-коды оттенков «Детской новинки» реалистичны и используются
+ * для автоподбора пряжи по ΔE (Lab) под цвета эскиза.
+ */
+import type { YarnCatalog, YarnLine, YarnShade } from '../types';
+
+/** Основная линейка: «Пехорка Детская новинка» — 50 г / 200 м, сложение 2–3. */
+const DETSKAYA_NOVINKA: YarnLine = {
+  id: 'detskaya-novinka',
+  name: 'Пехорка Детская новинка',
+  skeinWeightG: 50,
+  skeinLengthM: 200,
+  strandRange: '2–3',
+  basePriceByn: 4.5,
+  shades: [
+    { id: 'dn-01', lineId: 'detskaya-novinka', number: '01', name: 'Белый', hex: '#ffffff', priceByn: 4.5 },
+    { id: 'dn-02', lineId: 'detskaya-novinka', number: '02', name: 'Черный', hex: '#1a1a1a', priceByn: 4.5 },
+    { id: 'dn-05', lineId: 'detskaya-novinka', number: '05', name: 'Голубой', hex: '#4fa3e3', priceByn: 4.5 },
+    { id: 'dn-06', lineId: 'detskaya-novinka', number: '06', name: 'Красный', hex: '#d22b2b', priceByn: 4.5 },
+    { id: 'dn-08', lineId: 'detskaya-novinka', number: '08', name: 'Светло-серый', hex: '#c7c7c7', priceByn: 4.5 },
+    { id: 'dn-11', lineId: 'detskaya-novinka', number: '11', name: 'Ярко-розовый', hex: '#ff4fa3', priceByn: 4.5 },
+    { id: 'dn-12', lineId: 'detskaya-novinka', number: '12', name: 'Желток', hex: '#f5d400', priceByn: 4.5 },
+    { id: 'dn-15', lineId: 'detskaya-novinka', number: '15', name: 'Темно-голубой', hex: '#2e6e9e', priceByn: 4.5 },
+    { id: 'dn-18', lineId: 'detskaya-novinka', number: '18', name: 'Персик', hex: '#f8c39a', priceByn: 4.5 },
+    { id: 'dn-21', lineId: 'detskaya-novinka', number: '21', name: 'Брусника', hex: '#9e2a3c', priceByn: 4.5 },
+    { id: 'dn-26', lineId: 'detskaya-novinka', number: '26', name: 'Василек', hex: '#6495ed', priceByn: 4.5 },
+    { id: 'dn-33', lineId: 'detskaya-novinka', number: '33', name: 'Золотистая олива', hex: '#a39b4f', priceByn: 4.5 },
+    { id: 'dn-58', lineId: 'detskaya-novinka', number: '58', name: 'Коралл', hex: '#ff7f50', priceByn: 4.5 },
+    { id: 'dn-60', lineId: 'detskaya-novinka', number: '60', name: 'Светло-голубой', hex: '#a9d6f5', priceByn: 4.5 },
+    { id: 'dn-63', lineId: 'detskaya-novinka', number: '63', name: 'Льдинка', hex: '#e8f4f8', priceByn: 4.5 },
+    { id: 'dn-65', lineId: 'detskaya-novinka', number: '65', name: 'Экзотика', hex: '#b96fd4', priceByn: 4.5 },
+    { id: 'dn-73', lineId: 'detskaya-novinka', number: '73', name: 'Айсберг', hex: '#cfe8e3', priceByn: 4.5 },
+    { id: 'dn-78', lineId: 'detskaya-novinka', number: '78', name: 'Фиолетовый', hex: '#7b2fbe', priceByn: 4.5 },
+    { id: 'dn-79', lineId: 'detskaya-novinka', number: '79', name: 'Календула', hex: '#f2a007', priceByn: 4.5 },
+    { id: 'dn-84', lineId: 'detskaya-novinka', number: '84', name: 'Малиновый мусс', hex: '#e58aa0', priceByn: 4.5 },
+    { id: 'dn-88', lineId: 'detskaya-novinka', number: '88', name: 'Красный мак', hex: '#dc2626', priceByn: 4.5 },
+    { id: 'dn-89', lineId: 'detskaya-novinka', number: '89', name: 'Фрез', hex: '#f06aa8', priceByn: 4.5 },
+    { id: 'dn-97', lineId: 'detskaya-novinka', number: '97', name: 'Апельсин', hex: '#ff8c00', priceByn: 4.5 },
+    { id: 'dn-98', lineId: 'detskaya-novinka', number: '98', name: 'Лесной колокольчик', hex: '#6c8cd5', priceByn: 4.5 },
+    { id: 'dn-123', lineId: 'detskaya-novinka', number: '123', name: 'Фламинго', hex: '#ff91a4', priceByn: 4.5 },
+    { id: 'dn-124', lineId: 'detskaya-novinka', number: '124', name: 'Песочный', hex: '#e8d3a9', priceByn: 4.5 },
+    { id: 'dn-125', lineId: 'detskaya-novinka', number: '125', name: 'Камелия', hex: '#f4b6c2', priceByn: 4.5 },
+    { id: 'dn-165', lineId: 'detskaya-novinka', number: '165', name: 'Темно-бежевый', hex: '#9c8468', priceByn: 4.5 },
+    { id: 'dn-166', lineId: 'detskaya-novinka', number: '166', name: 'Суровый', hex: '#dcd2c0', priceByn: 4.5 },
+    { id: 'dn-171', lineId: 'detskaya-novinka', number: '171', name: 'Весна', hex: '#9fd694', priceByn: 4.5 },
+    { id: 'dn-173', lineId: 'detskaya-novinka', number: '173', name: 'Грильяж', hex: '#b08d62', priceByn: 4.5 },
+    { id: 'dn-174', lineId: 'detskaya-novinka', number: '174', name: 'Стальной', hex: '#6f7e91', priceByn: 4.5 },
+    { id: 'dn-178', lineId: 'detskaya-novinka', number: '178', name: 'Светло-сиреневый', hex: '#cdb8e8', priceByn: 4.5 },
+    { id: 'dn-179', lineId: 'detskaya-novinka', number: '179', name: 'Фиалка', hex: '#8a5cc4', priceByn: 4.5 },
+    { id: 'dn-180', lineId: 'detskaya-novinka', number: '180', name: 'Светлая бегония', hex: '#f5aeb5', priceByn: 4.5 },
+    { id: 'dn-181', lineId: 'detskaya-novinka', number: '181', name: 'Жемчуг', hex: '#f0ebe3', priceByn: 4.5 },
+    { id: 'dn-185', lineId: 'detskaya-novinka', number: '185', name: 'Земляника', hex: '#e75a6c', priceByn: 4.5 },
+    { id: 'dn-187', lineId: 'detskaya-novinka', number: '187', name: 'Капучино', hex: '#bfa07c', priceByn: 4.5 },
+    { id: 'dn-192', lineId: 'detskaya-novinka', number: '192', name: 'Зелень', hex: '#57a64a', priceByn: 4.5 },
+    { id: 'dn-195', lineId: 'detskaya-novinka', number: '195', name: 'Незабудка', hex: '#78a9e0', priceByn: 4.5 },
+    { id: 'dn-222', lineId: 'detskaya-novinka', number: '222', name: 'Голубая бирюза', hex: '#40bfc0', priceByn: 4.5 },
+    { id: 'dn-250', lineId: 'detskaya-novinka', number: '250', name: 'Рябина', hex: '#d95a26', priceByn: 4.5 },
+    { id: 'dn-255', lineId: 'detskaya-novinka', number: '255', name: 'Джинсовый', hex: '#405a8a', priceByn: 4.5 },
+    { id: 'dn-276', lineId: 'detskaya-novinka', number: '276', name: 'Перламутр', hex: '#ebddec', priceByn: 4.5 },
+    { id: 'dn-279', lineId: 'detskaya-novinka', number: '279', name: 'Шампанское', hex: '#ead6a9', priceByn: 4.5 },
+    { id: 'dn-284', lineId: 'detskaya-novinka', number: '284', name: 'Оранжевый', hex: '#ff8020', priceByn: 4.5 },
+    { id: 'dn-324', lineId: 'detskaya-novinka', number: '324', name: 'Светлая азалия', hex: '#ef8fcb', priceByn: 4.5 },
+    { id: 'dn-351', lineId: 'detskaya-novinka', number: '351', name: 'Яркий коралл', hex: '#ff6b5a', priceByn: 4.5 },
+    { id: 'dn-363', lineId: 'detskaya-novinka', number: '363', name: 'Светлая вишня', hex: '#ee7c8b', priceByn: 4.5 },
+    { id: 'dn-389', lineId: 'detskaya-novinka', number: '389', name: 'Светлая фиалка', hex: '#d6aeea', priceByn: 4.5 },
+    { id: 'dn-420', lineId: 'detskaya-novinka', number: '420', name: 'Арктика', hex: '#dff1f6', priceByn: 4.5 },
+    { id: 'dn-483', lineId: 'detskaya-novinka', number: '483', name: 'Незрелый лимон', hex: '#cbdc55', priceByn: 4.5 },
+    { id: 'dn-490', lineId: 'detskaya-novinka', number: '490', name: 'Самшит', hex: '#437a4e', priceByn: 4.5 },
+    { id: 'dn-519', lineId: 'detskaya-novinka', number: '519', name: 'Венерин башмачок', hex: '#c97acb', priceByn: 4.5 },
+    { id: 'dn-567', lineId: 'detskaya-novinka', number: '567', name: 'Темная фиалка', hex: '#5a2e8c', priceByn: 4.5 },
+    { id: 'dn-581', lineId: 'detskaya-novinka', number: '581', name: 'Светлый изумруд', hex: '#55c79a', priceByn: 4.5 },
+    { id: 'dn-583', lineId: 'detskaya-novinka', number: '583', name: 'Бирюза', hex: '#35b9ac', priceByn: 4.5 },
+    { id: 'dn-591', lineId: 'detskaya-novinka', number: '591', name: 'Лагуна', hex: '#3eaec6', priceByn: 4.5 },
+    { id: 'dn-725', lineId: 'detskaya-novinka', number: '725', name: 'Солнечный', hex: '#ffd24d', priceByn: 4.5 },
+    { id: 'dn-742', lineId: 'detskaya-novinka', number: '742', name: 'Бильярд', hex: '#1e7a46', priceByn: 4.5 },
+    { id: 'dn-781', lineId: 'detskaya-novinka', number: '781', name: 'Ягодный', hex: '#c63a5e', priceByn: 4.5 },
+    { id: 'dn-1310', lineId: 'detskaya-novinka', number: '1310', name: 'Светлая мята', hex: '#a5eccb', priceByn: 4.5 },
+    { id: 'dn-1402', lineId: 'detskaya-novinka', number: '1402', name: 'Неман', hex: '#2f8f96', priceByn: 4.5 },
+  ],
+};
+
+/** Линейка «Пехорка Удачный выбор» — 100 г / 200 м, сложение 1–2. */
+const UDACHNY_VYBOR: YarnLine = {
+  id: 'udachny-vybor',
+  name: 'Пехорка Удачный выбор',
+  skeinWeightG: 100,
+  skeinLengthM: 200,
+  strandRange: '1–2',
+  basePriceByn: 8.5,
+  shades: [
+    { id: 'uv-01', lineId: 'udachny-vybor', number: '01', name: 'Белый', hex: '#ffffff', priceByn: 8.5 },
+    { id: 'uv-02', lineId: 'udachny-vybor', number: '02', name: 'Черный', hex: '#1f1f1f', priceByn: 8.5 },
+    { id: 'uv-06', lineId: 'udachny-vybor', number: '06', name: 'Красный', hex: '#d22b2b', priceByn: 8.5 },
+    { id: 'uv-12', lineId: 'udachny-vybor', number: '12', name: 'Желтый', hex: '#f5d400', priceByn: 8.5 },
+    { id: 'uv-15', lineId: 'udachny-vybor', number: '15', name: 'Синий', hex: '#2b4c9b', priceByn: 8.5 },
+    { id: 'uv-19', lineId: 'udachny-vybor', number: '19', name: 'Зеленый', hex: '#2e7d32', priceByn: 8.5 },
+    { id: 'uv-24', lineId: 'udachny-vybor', number: '24', name: 'Бежевый', hex: '#e4d5b7', priceByn: 8.5 },
+    { id: 'uv-08', lineId: 'udachny-vybor', number: '08', name: 'Серый', hex: '#9e9e9e', priceByn: 8.5 },
+    { id: 'uv-11', lineId: 'udachny-vybor', number: '11', name: 'Розовый', hex: '#f48fb1', priceByn: 8.5 },
+    { id: 'uv-31', lineId: 'udachny-vybor', number: '31', name: 'Коричневый', hex: '#795548', priceByn: 8.5 },
+    { id: 'uv-97', lineId: 'udachny-vybor', number: '97', name: 'Оранжевый', hex: '#ff8c00', priceByn: 8.5 },
+    { id: 'uv-05', lineId: 'udachny-vybor', number: '05', name: 'Голубой', hex: '#64b5f6', priceByn: 8.5 },
+    { id: 'uv-21', lineId: 'udachny-vybor', number: '21', name: 'Бордовый', hex: '#7b1e3a', priceByn: 8.5 },
+    { id: 'uv-43', lineId: 'udachny-vybor', number: '43', name: 'Лайм', hex: '#aed581', priceByn: 8.5 },
+    { id: 'uv-78', lineId: 'udachny-vybor', number: '78', name: 'Сиреневый', hex: '#b39ddb', priceByn: 8.5 },
+    { id: 'uv-18', lineId: 'udachny-vybor', number: '18', name: 'Персик', hex: '#f8c39a', priceByn: 8.5 },
+    { id: 'uv-53', lineId: 'udachny-vybor', number: '53', name: 'Изумруд', hex: '#26a69a', priceByn: 8.5 },
+    { id: 'uv-255', lineId: 'udachny-vybor', number: '255', name: 'Деним', hex: '#3f5c8c', priceByn: 8.5 },
+  ],
+};
+
+/** Линейка «Пехорка Бисерная» — 100 г / 450 м, сложение 3–4. */
+const BISERNAYA: YarnLine = {
+  id: 'biser-naya',
+  name: 'Пехорка Бисерная',
+  skeinWeightG: 100,
+  skeinLengthM: 450,
+  strandRange: '3–4',
+  basePriceByn: 8.8,
+  shades: [
+    { id: 'bs-01', lineId: 'biser-naya', number: '01', name: 'Белый', hex: '#ffffff', priceByn: 8.8 },
+    { id: 'bs-02', lineId: 'biser-naya', number: '02', name: 'Черный', hex: '#1a1a1a', priceByn: 8.8 },
+    { id: 'bs-06', lineId: 'biser-naya', number: '06', name: 'Красный', hex: '#d22b2b', priceByn: 8.8 },
+    { id: 'bs-12', lineId: 'biser-naya', number: '12', name: 'Желтый', hex: '#f5d400', priceByn: 8.8 },
+    { id: 'bs-15', lineId: 'biser-naya', number: '15', name: 'Синий', hex: '#2b4c9b', priceByn: 8.8 },
+    { id: 'bs-19', lineId: 'biser-naya', number: '19', name: 'Зеленый', hex: '#2e7d32', priceByn: 8.8 },
+    { id: 'bs-24', lineId: 'biser-naya', number: '24', name: 'Бежевый', hex: '#e4d5b7', priceByn: 8.8 },
+    { id: 'bs-08', lineId: 'biser-naya', number: '08', name: 'Серый', hex: '#9e9e9e', priceByn: 8.8 },
+    { id: 'bs-11', lineId: 'biser-naya', number: '11', name: 'Розовый', hex: '#f48fb1', priceByn: 8.8 },
+    { id: 'bs-05', lineId: 'biser-naya', number: '05', name: 'Голубой', hex: '#64b5f6', priceByn: 8.8 },
+    { id: 'bs-31', lineId: 'biser-naya', number: '31', name: 'Коричневый', hex: '#795548', priceByn: 8.8 },
+    { id: 'bs-97', lineId: 'biser-naya', number: '97', name: 'Оранжевый', hex: '#ff8c00', priceByn: 8.8 },
+    { id: 'bs-78', lineId: 'biser-naya', number: '78', name: 'Сиреневый', hex: '#b39ddb', priceByn: 8.8 },
+    { id: 'bs-53', lineId: 'biser-naya', number: '53', name: 'Бирюзовый', hex: '#26a69a', priceByn: 8.8 },
+    { id: 'bs-21', lineId: 'biser-naya', number: '21', name: 'Бордовый', hex: '#7b1e3a', priceByn: 8.8 },
+    { id: 'bs-166', lineId: 'biser-naya', number: '166', name: 'Молочный', hex: '#f2ead9', priceByn: 8.8 },
+  ],
+};
+
+/** Стартовый каталог Пехорки: 3 линейки 100% акрила. */
+export const PEKHORKA_CATALOG: YarnCatalog = {
+  lines: [DETSKAYA_NOVINKA, UDACHNY_VYBOR, BISERNAYA],
+};

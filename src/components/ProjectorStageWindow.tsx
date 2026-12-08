@@ -1,0 +1,326 @@
+/**
+ * Окно проекции 2.0 (второй экран, режим ?mode=projector).
+ *
+ * Лёгкое окно без интерфейса редактора: рисует все слои сцены на
+ * полноразмерном Canvas (60 FPS), поддерживает перетаскивание выбранного
+ * слоя мышкой, зум колесом и панорамирование. Кнопка «Скрыть меню»
+ * убирает любые элементы — на стену светит абсолютно чистая проекция.
+ * Esc выходит из фулскрина, а затем закрывает окно; H переключает меню.
+ *
+ * Состояние приходит по IPC (Electron) или из BroadcastChannel (браузер),
+ * изменения пересылаются обратно на пульт в реальном времени.
+ */
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { PointerEvent as ReactPointerEvent, ReactElement } from 'react';
+import { MousePointer2 } from 'lucide-react';
+import type { ProjectorLayer, ProjectorSceneState } from '../types';
+import {
+  createEmptyProjectorScene,
+  createProjectorBridge,
+  drawProjectorScene,
+  hitTestProjectorLayer,
+  nextZoomOnWheel,
+  normalizeProjectorScene,
+  setActiveProjectorLayer,
+  toggleProjectorOverlayUi,
+  updateProjectorLayer,
+} from '../engine/projectorScene';
+import type {
+  ProjectorBridge,
+  ProjectorImageEntry,
+  ProjectorView,
+} from '../engine/projectorScene';
+
+/** Состояние перетаскивания: слой (со смещением) или панорамирование вида. */
+type DragState =
+  | { kind: 'layer'; layerId: string; offsetX: number; offsetY: number }
+  | { kind: 'pan'; startX: number; startY: number; basePanX: number; basePanY: number };
+
+/** Задержка автоскрытия всплывающей кнопки меню, мс. */
+const UI_PULSE_MS = 2500;
+
+export default function ProjectorStageWindow(): ReactElement {
+  const [bridge] = useState<ProjectorBridge>(() => createProjectorBridge());
+  const [scene, setScene] = useState<ProjectorSceneState>(() => createEmptyProjectorScene());
+  const [view, setView] = useState<ProjectorView>({ zoom: 1, panX: 0, panY: 0 });
+  const [size, setSize] = useState({ width: window.innerWidth, height: window.innerHeight });
+  const [imagesVersion, setImagesVersion] = useState(0);
+  const [uiPulse, setUiPulse] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  /** Плотность пикселей экрана (для чёткости линий разметки). */
+  const dpr = window.devicePixelRatio || 1;
+
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const imagesRef = useRef<Map<string, ProjectorImageEntry>>(new Map());
+  const dragRef = useRef<DragState | null>(null);
+  const sceneRef = useRef(scene);
+  sceneRef.current = scene;
+  const pushQueuedRef = useRef(false);
+  const pulseTimerRef = useRef<number | null>(null);
+
+  /* ------------------------ Связь с пультом ------------------------ */
+
+  useEffect(() => {
+    const unsubscribe = bridge.onState((state) => {
+      const normalized = normalizeProjectorScene(state);
+      if (normalized) setScene(normalized);
+    });
+    return unsubscribe;
+  }, [bridge]);
+
+  useEffect(() => bridge.onCloseRequest(() => window.close()), [bridge]);
+
+  /* Присылаем актуальное состояние и сообщаем о закрытии (браузер). */
+  useEffect(() => {
+    bridge.requestState();
+    const handleUnload = (): void => bridge.notifyClosed();
+    window.addEventListener('pagehide', handleUnload);
+    return () => {
+      window.removeEventListener('pagehide', handleUnload);
+      bridge.notifyClosed();
+    };
+  }, [bridge]);
+
+  /* --------------------------- Клавиатура --------------------------- */
+
+  useEffect(() => {
+    const handleKeyDown = async (event: KeyboardEvent): Promise<void> => {
+      if (event.key === 'Escape') {
+        const wasFullscreen = await bridge.exitFullscreen();
+        if (!wasFullscreen) bridge.close();
+        return;
+      }
+      /* H / Я (русская раскладка) — показать/скрыть меню проекции. */
+      if (event.key === 'h' || event.key === 'H' || event.key === 'ь' || event.key === 'Ь') {
+        const next = toggleProjectorOverlayUi(sceneRef.current);
+        sceneRef.current = next;
+        setScene(next);
+        bridge.push(next);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [bridge]);
+
+  /* --------------------- Всплывающая кнопка меню --------------------- */
+
+  const pulseUi = useCallback((): void => {
+    setUiPulse(true);
+    if (pulseTimerRef.current !== null) window.clearTimeout(pulseTimerRef.current);
+    pulseTimerRef.current = window.setTimeout(() => setUiPulse(false), UI_PULSE_MS);
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (pulseTimerRef.current !== null) window.clearTimeout(pulseTimerRef.current);
+    },
+    [],
+  );
+
+  /* --------------------------- Размер окна --------------------------- */
+
+  useEffect(() => {
+    const handleResize = (): void => {
+      setSize({ width: window.innerWidth, height: window.innerHeight });
+    };
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, []);
+
+  /* ------------------------ Загрузка изображений --------------------- */
+
+  const getImage = useCallback((dataUrl: string): ProjectorImageEntry | null => {
+    if (!dataUrl) return null;
+    const cached = imagesRef.current.get(dataUrl);
+    if (cached) return cached;
+    const image = new Image();
+    image.onload = () => {
+      imagesRef.current.set(dataUrl, {
+        source: image,
+        width: image.naturalWidth,
+        height: image.naturalHeight,
+      });
+      setImagesVersion((version) => version + 1);
+    };
+    image.onerror = () => {
+      /* Битый data:URL — не кэшируем, слой просто не рисуется. */
+      imagesRef.current.delete(dataUrl);
+    };
+    imagesRef.current.set(dataUrl, { source: image, width: 0, height: 0 });
+    image.src = dataUrl;
+    return null;
+  }, []);
+
+  /* ---------------------------- Отрисовка ---------------------------- */
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const context = canvas.getContext('2d');
+    if (!context) return;
+
+    const pixelWidth = Math.max(1, Math.round(size.width * dpr));
+    const pixelHeight = Math.max(1, Math.round(size.height * dpr));
+    if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+      canvas.width = pixelWidth;
+      canvas.height = pixelHeight;
+    }
+
+    context.setTransform(1, 0, 0, 1, 0, 0);
+    context.clearRect(0, 0, pixelWidth, pixelHeight);
+    context.setTransform(dpr, 0, 0, dpr, 0, 0);
+    drawProjectorScene({
+      ctx: context,
+      scene,
+      width: size.width,
+      height: size.height,
+      view,
+      imageFor: getImage,
+      highlightActive: false,
+      dpr,
+    });
+  }, [scene, view, size, imagesVersion, getImage, dpr]);
+
+  /* ------------------------ Перетаскивание --------------------------- */
+
+  /** Точка указателя в координатах сцены (центр экрана = 0,0). */
+  const toScenePoint = (cssX: number, cssY: number): { x: number; y: number } => ({
+    x: (cssX - size.width / 2 - view.panX) / view.zoom,
+    y: (cssY - size.height / 2 - view.panY) / view.zoom,
+  });
+
+  const schedulePush = (): void => {
+    if (pushQueuedRef.current) return;
+    pushQueuedRef.current = true;
+    window.requestAnimationFrame(() => {
+      pushQueuedRef.current = false;
+      bridge.push(sceneRef.current);
+    });
+  };
+
+  const handlePointerDown = (event: ReactPointerEvent<HTMLCanvasElement>): void => {
+    if (event.button !== 0) return;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    pulseUi();
+
+    const rect = event.currentTarget.getBoundingClientRect();
+    const cssX = event.clientX - rect.left;
+    const cssY = event.clientY - rect.top;
+
+    const hit = hitTestProjectorLayer({
+      scene: sceneRef.current,
+      width: size.width,
+      height: size.height,
+      view,
+      imageFor: getImage,
+      px: cssX,
+      py: cssY,
+    });
+
+    if (hit) {
+      if (hit.id !== sceneRef.current.activeLayerId) {
+        const selected = setActiveProjectorLayer(sceneRef.current, hit.id);
+        sceneRef.current = selected;
+        setScene(selected);
+        bridge.push(selected);
+      }
+      const point = toScenePoint(cssX, cssY);
+      dragRef.current = {
+        kind: 'layer',
+        layerId: hit.id,
+        offsetX: point.x - hit.x,
+        offsetY: point.y - hit.y,
+      };
+    } else {
+      dragRef.current = {
+        kind: 'pan',
+        startX: cssX,
+        startY: cssY,
+        basePanX: view.panX,
+        basePanY: view.panY,
+      };
+    }
+    setDragging(true);
+  };
+
+  const handlePointerMove = (event: ReactPointerEvent<HTMLCanvasElement>): void => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    const rect = event.currentTarget.getBoundingClientRect();
+    const cssX = event.clientX - rect.left;
+    const cssY = event.clientY - rect.top;
+
+    if (drag.kind === 'pan') {
+      setView((current) => ({
+        ...current,
+        panX: drag.basePanX + (cssX - drag.startX),
+        panY: drag.basePanY + (cssY - drag.startY),
+      }));
+      return;
+    }
+
+    const point = toScenePoint(cssX, cssY);
+    const next = updateProjectorLayer(sceneRef.current, drag.layerId, {
+      x: point.x - drag.offsetX,
+      y: point.y - drag.offsetY,
+    });
+    sceneRef.current = next;
+    setScene(next);
+    schedulePush();
+  };
+
+  const handlePointerUp = (event: ReactPointerEvent<HTMLCanvasElement>): void => {
+    if (!dragRef.current) return;
+    dragRef.current = null;
+    setDragging(false);
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    bridge.push(sceneRef.current);
+  };
+
+  const toggleOverlayUi = (): void => {
+    const next = toggleProjectorOverlayUi(sceneRef.current);
+    sceneRef.current = next;
+    setScene(next);
+    bridge.push(next);
+  };
+
+  const showMenuButton = !scene.hideOverlayUi || uiPulse;
+
+  return (
+    <div
+      className="fixed inset-0 overflow-hidden"
+      style={{ background: scene.background === 'white' ? '#ffffff' : '#000000' }}
+      onMouseMove={pulseUi}
+    >
+      <canvas
+        ref={canvasRef}
+        className="absolute inset-0 h-full w-full touch-none"
+        style={{ cursor: dragging ? 'grabbing' : 'grab' }}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
+        onWheel={(event) => {
+          event.preventDefault();
+          setView((current) => ({
+            ...current,
+            zoom: nextZoomOnWheel(current.zoom, event.deltaY),
+          }));
+        }}
+      />
+
+      {showMenuButton ? (
+        <button
+          type="button"
+          onClick={toggleOverlayUi}
+          className="absolute right-4 top-4 flex items-center gap-2 rounded-lg border border-white/15 bg-black/70 px-3 py-2 text-xs text-slate-200 backdrop-blur-sm transition-colors hover:bg-black/90"
+        >
+          <MousePointer2 className="h-3.5 w-3.5" />
+          {scene.hideOverlayUi ? 'Показать меню' : 'Скрыть меню'}
+        </button>
+      ) : null}
+    </div>
+  );
+}

@@ -1,0 +1,60 @@
+import { contextBridge, ipcRenderer } from 'electron';
+import type {
+  AppSettings,
+  ElectronApi,
+  ProjectorOpenParams,
+  ProjectorSceneState,
+  SavedProject,
+  YarnCatalog,
+} from '../src/types';
+
+/**
+ * Единственная точка доступа рендер-процесса к Electron API.
+ * contextIsolation: true, nodeIntegration: false — файловая система доступна только через IPC.
+ */
+const api: ElectronApi = {
+  getSettings: (): Promise<AppSettings> => ipcRenderer.invoke('storage:getSettings'),
+  saveSettings: (settings: AppSettings): Promise<boolean> =>
+    ipcRenderer.invoke('storage:saveSettings', settings),
+  getCatalog: (): Promise<YarnCatalog | null> => ipcRenderer.invoke('storage:getCatalog'),
+  saveCatalog: (catalog: YarnCatalog): Promise<boolean> =>
+    ipcRenderer.invoke('storage:saveCatalog', catalog),
+  listProjects: () => ipcRenderer.invoke('projects:list'),
+  loadProject: (id: string): Promise<SavedProject | null> =>
+    ipcRenderer.invoke('projects:load', id),
+  saveProject: (project: SavedProject): Promise<boolean> =>
+    ipcRenderer.invoke('projects:save', project),
+  deleteProject: (id: string): Promise<boolean> => ipcRenderer.invoke('projects:delete', id),
+
+  /* ---- Многоэкранный проектор 2.0 ---- */
+  projectorGetDisplays: () => ipcRenderer.invoke('projector:getDisplays'),
+  projectorOpen: (params: ProjectorOpenParams): Promise<boolean> =>
+    ipcRenderer.invoke('projector:open', params),
+  projectorSyncState: (state: ProjectorSceneState): Promise<boolean> =>
+    ipcRenderer.invoke('projector:syncState', state),
+  projectorPushState: (state: ProjectorSceneState): Promise<boolean> =>
+    ipcRenderer.invoke('projector:pushState', state),
+  projectorRequestState: (): Promise<boolean> => ipcRenderer.invoke('projector:requestState'),
+  projectorClose: (): Promise<boolean> => ipcRenderer.invoke('projector:close'),
+  projectorExitFullscreen: (): Promise<boolean> =>
+    ipcRenderer.invoke('projector:exitFullscreen'),
+  onProjectorState: (handler: (state: ProjectorSceneState) => void): (() => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, state: ProjectorSceneState): void =>
+      handler(state);
+    ipcRenderer.on('projector:state', listener);
+    return () => ipcRenderer.removeListener('projector:state', listener);
+  },
+  onProjectorStageState: (handler: (state: ProjectorSceneState) => void): (() => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, state: ProjectorSceneState): void =>
+      handler(state);
+    ipcRenderer.on('projector:stageState', listener);
+    return () => ipcRenderer.removeListener('projector:stageState', listener);
+  },
+  onProjectorClosed: (handler: () => void): (() => void) => {
+    const listener = (): void => handler();
+    ipcRenderer.on('projector:closed', listener);
+    return () => ipcRenderer.removeListener('projector:closed', listener);
+  },
+};
+
+contextBridge.exposeInMainWorld('api', api);

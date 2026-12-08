@@ -1,0 +1,18 @@
+{
+  "compilerOptions": {
+    "target": "ES2020",
+    "lib": ["ES2020", "DOM"],
+    "module": "CommonJS",
+    "moduleResolution": "node",
+    "strict": true,
+    "esModuleInterop": true,
+    "resolveJsonModule": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "rootDir": "..",
+    "outDir": "../dist-electron",
+    "sourceMap": false,
+    "removeComments": false
+  },
+  "include": ["./main.ts", "./preload.ts", "../src/types/index.ts", "../src/data/pekhorkaCatalog.ts"]
+}

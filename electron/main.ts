@@ -1,0 +1,637 @@
+import { app, BrowserWindow, ipcMain, screen } from 'electron';
+import type { Display } from 'electron';
+import * as fs from 'fs';
+import * as path from 'path';
+import { DEFAULT_SETTINGS } from '../src/types';
+import type {
+  AppSettings,
+  ProjectorDisplayInfo,
+  ProjectorOpenParams,
+  ProjectorSceneState,
+  ProjectorWindowMode,
+  SavedProject,
+  SavedProjectMeta,
+  YarnCatalog,
+} from '../src/types';
+import { PEKHORKA_CATALOG } from '../src/data/pekhorkaCatalog';
+
+/** URL Vite dev-сервера (задаётся скриптом dev:electron). */
+const DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL;
+
+let mainWindow: BrowserWindow | null = null;
+
+/* ------------------------------------------------------------------ */
+/*  Многоэкранный проектор 2.0                                         */
+/* ------------------------------------------------------------------ */
+
+/** Окно проекции (создаётся/обновляется через projector:open). */
+let projectorWindow: BrowserWindow | null = null;
+/** Дисплей, на котором открыто окно проекции. */
+let projectorDisplayId: string | null = null;
+/** Текущий режим окна проекции (для смены стиля рамки). */
+let projectorMode: ProjectorWindowMode | null = null;
+/** Признак окна без рамки (frame: false) — меняется только пересозданием окна. */
+let projectorFrameless = false;
+/** Идёт пересоздание окна: пульт не получает ложное «закрыто». */
+let projectorRecreating = false;
+/** Последнее состояние сцены (отдаётся окну проекции по запросу). */
+let lastProjectorState: ProjectorSceneState | null = null;
+
+/** Человекочитаемый список подключённых дисплеев. */
+function listProjectorDisplays(): ProjectorDisplayInfo[] {
+  const primaryId = screen.getPrimaryDisplay().id;
+  return screen.getAllDisplays().map((display, index) => ({
+    id: String(display.id),
+    label: display.label && display.label.trim() !== '' ? display.label : `Экран ${index + 1}`,
+    bounds: {
+      x: display.bounds.x,
+      y: display.bounds.y,
+      width: display.bounds.width,
+      height: display.bounds.height,
+    },
+    isPrimary: display.id === primaryId,
+  }));
+}
+
+/** Находит дисплей по идентификатору (fallback — первичный). */
+function findProjectorDisplay(displayId: string | null): Display {
+  const displays = screen.getAllDisplays();
+  if (displayId) {
+    const found = displays.find((display) => String(display.id) === displayId);
+    if (found) return found;
+  }
+  return screen.getPrimaryDisplay();
+}
+
+/** Нужно ли окну жить без рамки (borderless / fullscreen). */
+function isFramelessMode(mode: ProjectorWindowMode): boolean {
+  return mode !== 'windowed';
+}
+
+/**
+ * Размещает окно проекции на дисплее по выбранному режиму:
+ * windowed — обычное окно с рамкой по центру дисплея;
+ * borderless — без рамки на весь дисплей (можно двигать/подгонять);
+ * fullscreen — координаты дисплея, затем setFullScreen(true) и frame: false.
+ *
+ * Стиль рамки задаётся при создании окна (Electron не меняет frame на лету),
+ * поэтому здесь только координаты и полноэкранный режим.
+ */
+function applyProjectorPlacement(
+  window: BrowserWindow,
+  display: Display,
+  mode: ProjectorWindowMode,
+): void {
+  const bounds = display.bounds;
+  if (mode === 'windowed') {
+    if (window.isFullScreen()) window.setFullScreen(false);
+    const width = Math.min(Math.round(bounds.width * 0.8), 1400);
+    const height = Math.min(Math.round(bounds.height * 0.8), 900);
+    window.setBounds({
+      x: bounds.x + Math.round((bounds.width - width) / 2),
+      y: bounds.y + Math.round((bounds.height - height) / 2),
+      width,
+      height,
+    });
+    return;
+  }
+
+  if (mode === 'borderless') {
+    if (window.isFullScreen()) window.setFullScreen(false);
+    window.setBounds(bounds);
+    return;
+  }
+
+  /* fullscreen: сначала координаты/размер дисплея, затем фулскрин. */
+  window.setBounds(bounds);
+  window.setFullScreen(true);
+}
+
+/** URL окна проекции: тот же dev-сервер или файл приложения с ?mode=projector. */
+async function loadProjectorContent(window: BrowserWindow): Promise<void> {
+  if (DEV_SERVER_URL) {
+    await window.loadURL(`${DEV_SERVER_URL}?mode=projector`);
+  } else {
+    await window.loadFile(path.join(__dirname, '..', '..', 'dist', 'index.html'), {
+      search: 'mode=projector',
+    });
+  }
+}
+
+/**
+ * Создаёт окно проекции либо обновляет уже открытое (режим/дисплей).
+ * Смена стиля рамки (окно ↔ без рамки) пересоздаёт окно: состояние сцены
+ * сохраняется и сразу отдаётся новому окну.
+ */
+async function openProjectorWindow(params: ProjectorOpenParams): Promise<boolean> {
+  const display = findProjectorDisplay(params.displayId);
+  const frameless = isFramelessMode(params.windowMode);
+
+  if (projectorWindow && !projectorWindow.isDestroyed() && projectorFrameless !== frameless) {
+    await closeProjectorWindowSilently();
+  }
+
+  projectorDisplayId = String(display.id);
+  projectorMode = params.windowMode;
+
+  if (projectorWindow && !projectorWindow.isDestroyed()) {
+    applyProjectorPlacement(projectorWindow, display, params.windowMode);
+    if (lastProjectorState) {
+      projectorWindow.webContents.send('projector:state', lastProjectorState);
+    }
+    return true;
+  }
+
+  const window = new BrowserWindow({
+    x: display.bounds.x,
+    y: display.bounds.y,
+    width: display.bounds.width,
+    height: display.bounds.height,
+    frame: !frameless,
+    autoHideMenuBar: true,
+    title: 'TuftLab — Проектор',
+    backgroundColor: '#000000',
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  });
+  projectorWindow = window;
+  projectorFrameless = frameless;
+
+  window.once('ready-to-show', () => {
+    if (!window.isDestroyed()) window.show();
+  });
+  window.on('closed', () => {
+    if (projectorWindow === window) {
+      projectorWindow = null;
+      projectorFrameless = false;
+      projectorMode = null;
+    }
+    if (!projectorRecreating) {
+      mainWindow?.webContents.send('projector:closed');
+    }
+  });
+
+  try {
+    await loadProjectorContent(window);
+  } catch {
+    // Не удалось загрузить контент — закрываем битое окно.
+    window.close();
+    return false;
+  }
+
+  applyProjectorPlacement(window, display, params.windowMode);
+  if (lastProjectorState) {
+    window.webContents.send('projector:state', lastProjectorState);
+  }
+  return true;
+}
+
+/** Закрывает окно проекции без уведомления пульта (пересоздание окна). */
+async function closeProjectorWindowSilently(): Promise<void> {
+  const window = projectorWindow;
+  if (!window || window.isDestroyed()) return;
+  projectorRecreating = true;
+  await new Promise<void>((resolve) => {
+    window.once('closed', () => resolve());
+    window.close();
+    // Страховка: если событие не придёт, продолжаем работу пульта.
+    setTimeout(resolve, 2000);
+  });
+  projectorRecreating = false;
+  projectorWindow = null;
+  projectorFrameless = false;
+}
+
+/** Закрывает окно проекции (главное окно уведомляется событием). */
+function closeProjectorWindow(): void {
+  if (projectorWindow && !projectorWindow.isDestroyed()) {
+    projectorWindow.close();
+  }
+}
+
+/** Выход из фулскрина: окно остаётся без рамки на том же дисплее. */
+function exitProjectorFullscreen(): boolean {
+  if (!projectorWindow || projectorWindow.isDestroyed()) return false;
+  if (!projectorWindow.isFullScreen()) return false;
+  const display = findProjectorDisplay(projectorDisplayId);
+  projectorWindow.setFullScreen(false);
+  projectorWindow.setBounds(display.bounds);
+  return true;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Пути к файлам локальной базы (<userData>)                          */
+/* ------------------------------------------------------------------ */
+
+/** Полный путь к файлу настроек: <userData>/settings.json */
+function getSettingsPath(): string {
+  return path.join(app.getPath('userData'), 'settings.json');
+}
+
+/** Полный путь к каталогу пряжи: <userData>/catalog.json */
+function getCatalogPath(): string {
+  return path.join(app.getPath('userData'), 'catalog.json');
+}
+
+/** Директория проектов: <userData>/projects */
+function getProjectsDir(): string {
+  return path.join(app.getPath('userData'), 'projects');
+}
+
+/** Идентификатор проекта допускает только безопасные символы (защита от path traversal). */
+function sanitizeProjectId(id: unknown): string | null {
+  if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(id)) {
+    return null;
+  }
+  return id;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Настройки                                                          */
+/* ------------------------------------------------------------------ */
+
+/** Числовые поля настроек (копируются из файла при условии finite). */
+const NUMERIC_SETTING_KEYS: readonly (keyof AppSettings)[] = [
+  'strands',
+  'pileHeightMm',
+  'yarnGramsPerM2',
+  'yarnDensityFactor',
+  'yarnWastePercent',
+  'fabricPricePerM2',
+  'fabricFrameAllowanceCm',
+  'backingPricePerM2',
+  'gluePricePerM2',
+  'glueConsumptionKgPerM2',
+  'gluePricePerKg',
+  'miscCost',
+  'laborHoursPerM2',
+  'laborFixedHours',
+  'hourlyRate',
+  'markupPercent',
+];
+
+/** Строковые поля настройек с проверкой по списку допустимых значений. */
+const ENUM_SETTING_KEYS: readonly { key: keyof AppSettings; allowed: readonly string[] }[] = [
+  { key: 'currency', allowed: ['BYN', 'RUB', 'USD'] },
+  { key: 'selectedLineId', allowed: [] }, // любая непустая строка
+  { key: 'yarnDensityMode', allowed: ['formula', 'manual'] },
+  { key: 'yarnWriteoffMode', allowed: ['grams', 'skeins'] },
+  { key: 'glueMode', allowed: ['area', 'weight'] },
+];
+
+/** Приводит произвольный JSON к типу AppSettings, недостающие поля берутся из дефолта. */
+function normalizeSettings(raw: Partial<AppSettings>): AppSettings {
+  const settings: AppSettings = {
+    ...DEFAULT_SETTINGS,
+    exchangeRates: { ...DEFAULT_SETTINGS.exchangeRates },
+  };
+  const source = raw as Record<string, unknown>;
+
+  for (const key of NUMERIC_SETTING_KEYS) {
+    const value = source[key];
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+      (settings as unknown as Record<string, unknown>)[key] = value;
+    }
+  }
+
+  for (const entry of ENUM_SETTING_KEYS) {
+    const value = source[entry.key];
+    if (typeof value !== 'string' || value.length === 0) continue;
+    if (entry.allowed.length > 0 && !entry.allowed.includes(value)) continue;
+    (settings as unknown as Record<string, unknown>)[entry.key] = value;
+  }
+
+  const rates = source.exchangeRates;
+  if (typeof rates === 'object' && rates !== null) {
+    const record = rates as Record<string, unknown>;
+    for (const code of ['RUB', 'USD'] as const) {
+      const value = record[code];
+      if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+        settings.exchangeRates[code] = value;
+      }
+    }
+    settings.exchangeRates.BYN = 1;
+  }
+  return settings;
+}
+
+function readSettings(): AppSettings {
+  try {
+    const raw = fs.readFileSync(getSettingsPath(), 'utf8');
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== 'object' || parsed === null) {
+      return { ...DEFAULT_SETTINGS };
+    }
+    return normalizeSettings(parsed as Partial<AppSettings>);
+  } catch {
+    // Файла ещё нет либо он повреждён — отдаём дефолтные настройки.
+    return { ...DEFAULT_SETTINGS };
+  }
+}
+
+function writeSettings(settings: AppSettings): void {
+  const file = getSettingsPath();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(settings, null, 2), 'utf8');
+}
+
+/* ------------------------------------------------------------------ */
+/*  Каталог пряжи                                                      */
+/* ------------------------------------------------------------------ */
+
+/** Минимальная проверка структуры каталога; битые записи отбрасываются. */
+function normalizeCatalog(raw: unknown): YarnCatalog | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const linesRaw = (raw as { lines?: unknown }).lines;
+  if (!Array.isArray(linesRaw)) return null;
+
+  const lines: YarnCatalog['lines'] = [];
+  for (const lineRaw of linesRaw) {
+    if (typeof lineRaw !== 'object' || lineRaw === null) continue;
+    const line = lineRaw as Record<string, unknown>;
+    if (typeof line.id !== 'string' || line.id === '') continue;
+    if (typeof line.name !== 'string' || line.name === '') continue;
+    const shadesRaw = Array.isArray(line.shades) ? line.shades : [];
+    const shades: YarnCatalog['lines'][number]['shades'] = [];
+    for (const shadeRaw of shadesRaw) {
+      if (typeof shadeRaw !== 'object' || shadeRaw === null) continue;
+      const shade = shadeRaw as Record<string, unknown>;
+      if (typeof shade.id !== 'string' || shade.id === '') continue;
+      if (typeof shade.number !== 'string') continue;
+      if (typeof shade.name !== 'string') continue;
+      if (typeof shade.hex !== 'string') continue;
+      shades.push({
+        id: shade.id,
+        lineId: typeof shade.lineId === 'string' ? shade.lineId : line.id,
+        number: shade.number,
+        name: shade.name,
+        hex: shade.hex,
+        priceByn:
+          typeof shade.priceByn === 'number' && Number.isFinite(shade.priceByn) && shade.priceByn >= 0
+            ? shade.priceByn
+            : typeof line.basePriceByn === 'number' && Number.isFinite(line.basePriceByn)
+              ? line.basePriceByn
+              : 0,
+      });
+    }
+    lines.push({
+      id: line.id,
+      name: line.name,
+      skeinWeightG:
+        typeof line.skeinWeightG === 'number' && Number.isFinite(line.skeinWeightG) && line.skeinWeightG > 0
+          ? line.skeinWeightG
+          : 100,
+      skeinLengthM:
+        typeof line.skeinLengthM === 'number' && Number.isFinite(line.skeinLengthM) && line.skeinLengthM > 0
+          ? line.skeinLengthM
+          : 200,
+      strandRange: typeof line.strandRange === 'string' ? line.strandRange : '1–2',
+      basePriceByn:
+        typeof line.basePriceByn === 'number' && Number.isFinite(line.basePriceByn) && line.basePriceByn >= 0
+          ? line.basePriceByn
+          : 0,
+      shades,
+    });
+  }
+  return lines.length > 0 ? { lines } : null;
+}
+
+/** Читает catalog.json; при первом запуске засевает его из пакета (PEKHORKA_CATALOG). */
+function readCatalog(): YarnCatalog | null {
+  try {
+    const raw = fs.readFileSync(getCatalogPath(), 'utf8');
+    const parsed: unknown = JSON.parse(raw);
+    const normalized = normalizeCatalog(parsed);
+    if (normalized) return normalized;
+  } catch {
+    // Файла ещё нет — засеваем стартовым справочником ниже.
+  }
+  writeCatalog(PEKHORKA_CATALOG);
+  return PEKHORKA_CATALOG;
+}
+
+function writeCatalog(catalog: YarnCatalog): void {
+  const file = getCatalogPath();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(catalog, null, 2), 'utf8');
+}
+
+/* ------------------------------------------------------------------ */
+/*  Проекты                                                            */
+/* ------------------------------------------------------------------ */
+
+/** Извлекает краткую карточку проекта из полного JSON. */
+function toProjectMeta(project: SavedProject): SavedProjectMeta {
+  return {
+    id: project.id,
+    name: typeof project.name === 'string' ? project.name : 'Проект',
+    updatedAt: typeof project.updatedAt === 'string' ? project.updatedAt : '',
+    thumbnailDataUrl: typeof project.thumbnailDataUrl === 'string' ? project.thumbnailDataUrl : null,
+    widthCm: typeof project.widthCm === 'number' ? project.widthCm : 0,
+    heightCm: typeof project.heightCm === 'number' ? project.heightCm : 0,
+    priceByn: project.estimate && typeof project.estimate.priceByn === 'number' ? project.estimate.priceByn : 0,
+  };
+}
+
+/** Читает все проекты и сортирует по дате обновления (свежие сверху). */
+function listProjectMetas(): SavedProjectMeta[] {
+  const dir = getProjectsDir();
+  const metas: SavedProjectMeta[] = [];
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(dir);
+  } catch {
+    return [];
+  }
+  for (const entry of entries) {
+    if (!entry.endsWith('.json')) continue;
+    try {
+      const raw = fs.readFileSync(path.join(dir, entry), 'utf8');
+      const parsed: unknown = JSON.parse(raw);
+      if (typeof parsed !== 'object' || parsed === null) continue;
+      const project = parsed as SavedProject;
+      if (typeof project.id !== 'string' || sanitizeProjectId(project.id) === null) continue;
+      metas.push(toProjectMeta(project));
+    } catch {
+      // Повреждённый файл проекта пропускаем.
+    }
+  }
+  metas.sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : 0));
+  return metas;
+}
+
+function readProject(id: string): SavedProject | null {
+  const safeId = sanitizeProjectId(id);
+  if (safeId === null) return null;
+  try {
+    const raw = fs.readFileSync(path.join(getProjectsDir(), `${safeId}.json`), 'utf8');
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== 'object' || parsed === null) return null;
+    const project = parsed as SavedProject;
+    return project.id === safeId ? project : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeProject(project: SavedProject): boolean {
+  const safeId = sanitizeProjectId(project.id);
+  if (safeId === null) return false;
+  const dir = getProjectsDir();
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, `${safeId}.json`), JSON.stringify(project, null, 2), 'utf8');
+  return true;
+}
+
+function deleteProject(id: string): boolean {
+  const safeId = sanitizeProjectId(id);
+  if (safeId === null) return false;
+  try {
+    fs.unlinkSync(path.join(getProjectsDir(), `${safeId}.json`));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/*  IPC                                                                */
+/* ------------------------------------------------------------------ */
+
+function registerIpcHandlers(): void {
+  ipcMain.handle('storage:getSettings', (): AppSettings => readSettings());
+  ipcMain.handle(
+    'storage:saveSettings',
+    (_event, settings: AppSettings): boolean => {
+      writeSettings(normalizeSettings(settings));
+      return true;
+    },
+  );
+  ipcMain.handle('storage:getCatalog', (): YarnCatalog | null => readCatalog());
+  ipcMain.handle(
+    'storage:saveCatalog',
+    (_event, catalog: YarnCatalog): boolean => {
+      const normalized = normalizeCatalog(catalog);
+      if (!normalized) return false;
+      writeCatalog(normalized);
+      return true;
+    },
+  );
+  ipcMain.handle('projects:list', (): SavedProjectMeta[] => listProjectMetas());
+  ipcMain.handle('projects:load', (_event, id: string): SavedProject | null => readProject(id));
+  ipcMain.handle(
+    'projects:save',
+    (_event, project: SavedProject): boolean => {
+      if (typeof project !== 'object' || project === null) return false;
+      return writeProject(project);
+    },
+  );
+  ipcMain.handle('projects:delete', (_event, id: string): boolean => deleteProject(id));
+
+  /* ---- Многоэкранный проектор 2.0 ---- */
+  ipcMain.handle('projector:getDisplays', (): ProjectorDisplayInfo[] => listProjectorDisplays());
+  ipcMain.handle(
+    'projector:open',
+    (_event, params: ProjectorOpenParams): boolean => {
+      if (typeof params !== 'object' || params === null) return false;
+      const windowMode: ProjectorWindowMode =
+        params.windowMode === 'windowed' || params.windowMode === 'fullscreen'
+          ? params.windowMode
+          : 'borderless';
+      const displayId = typeof params.displayId === 'string' ? params.displayId : '';
+      void openProjectorWindow({ displayId, windowMode });
+      return true;
+    },
+  );
+  ipcMain.handle(
+    'projector:syncState',
+    (_event, state: ProjectorSceneState): boolean => {
+      if (typeof state !== 'object' || state === null) return false;
+      lastProjectorState = state;
+      if (projectorWindow && !projectorWindow.isDestroyed()) {
+        projectorWindow.webContents.send('projector:state', state);
+        return true;
+      }
+      return false;
+    },
+  );
+  ipcMain.handle(
+    'projector:pushState',
+    (_event, state: ProjectorSceneState): boolean => {
+      if (typeof state !== 'object' || state === null) return false;
+      lastProjectorState = state;
+      mainWindow?.webContents.send('projector:stageState', state);
+      return true;
+    },
+  );
+  ipcMain.handle('projector:requestState', (): boolean => {
+    if (lastProjectorState && projectorWindow && !projectorWindow.isDestroyed()) {
+      projectorWindow.webContents.send('projector:state', lastProjectorState);
+      return true;
+    }
+    return false;
+  });
+  ipcMain.handle('projector:close', (): boolean => {
+    closeProjectorWindow();
+    return true;
+  });
+  ipcMain.handle('projector:exitFullscreen', (): boolean => exitProjectorFullscreen());
+}
+
+async function createWindow(): Promise<void> {
+  mainWindow = new BrowserWindow({
+    width: 1400,
+    height: 900,
+    minWidth: 1100,
+    minHeight: 700,
+    title: 'TuftLab — Анализатор тафтинга',
+    backgroundColor: '#0a0e13',
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      // Необходимо для загрузки CommonJS-preload (контекст изоляция сохраняется).
+      sandbox: false,
+    },
+  });
+
+  mainWindow.once('ready-to-show', () => {
+    mainWindow?.show();
+  });
+
+  if (DEV_SERVER_URL) {
+    await mainWindow.loadURL(DEV_SERVER_URL);
+    mainWindow.webContents.openDevTools({ mode: 'detach' });
+  } else {
+    await mainWindow.loadFile(path.join(__dirname, '..', '..', 'dist', 'index.html'));
+  }
+
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+  });
+}
+
+app.setAppUserModelId('com.tuftlab.desktop');
+
+app.whenReady().then(() => {
+  registerIpcHandlers();
+  void createWindow();
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      void createWindow();
+    }
+  });
+});
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') {
+    app.quit();
+  }
+});
