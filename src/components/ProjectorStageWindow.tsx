@@ -38,7 +38,11 @@ import {
   projectorWarpCssTransform,
   screenPointToSourcePoint,
 } from '../engine/projectorCalibration';
-import { computeCanvasSizes } from '../engine/projectorDisplay';
+import {
+  readProjectorViewport,
+  sameProjectorViewport,
+  type ProjectorViewportSnapshot,
+} from '../engine/projectorDisplay';
 
 /** Состояние перетаскивания: слой (со смещением) или панорамирование вида. */
 type DragState =
@@ -55,12 +59,14 @@ export default function ProjectorStageWindow(): ReactElement {
   const [bridge] = useState<ProjectorBridge>(() => createProjectorBridge());
   const [scene, setScene] = useState<ProjectorSceneState>(() => createEmptyProjectorScene());
   const [view, setView] = useState<ProjectorView>({ zoom: 1, panX: 0, panY: 0 });
-  const [size, setSize] = useState({ width: window.innerWidth, height: window.innerHeight });
+  /** CSS-размер окна, DPR и внутренний буфер canvas (обновляются при resize/смене дисплея). */
+  const [viewport, setViewport] = useState<ProjectorViewportSnapshot>(() =>
+    readProjectorViewport(window.innerWidth, window.innerHeight, window.devicePixelRatio || 1),
+  );
   const [imagesVersion, setImagesVersion] = useState(0);
   const [uiPulse, setUiPulse] = useState(false);
   const [dragging, setDragging] = useState(false);
-  /** Плотность пикселей текущего дисплея (обновляется при переносе окна). */
-  const [dpr, setDpr] = useState(() => window.devicePixelRatio || 1);
+  const size = { width: viewport.width, height: viewport.height };
 
   const stageContainerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -130,16 +136,25 @@ export default function ProjectorStageWindow(): ReactElement {
     [],
   );
 
-  /* --------------------------- Размер окна --------------------------- */
+  /* ---------------- Размер окна / DPR / смена дисплея ---------------- */
 
   useEffect(() => {
-    const handleResize = (): void => {
-      setSize({ width: window.innerWidth, height: window.innerHeight });
-      setDpr(window.devicePixelRatio || 1);
+    const refreshViewport = (): void => {
+      const next = readProjectorViewport(
+        window.innerWidth,
+        window.innerHeight,
+        window.devicePixelRatio || 1,
+      );
+      // Равные метрики не создают новый state и не вызывают лишнюю перерисовку.
+      setViewport((previous) => (sameProjectorViewport(previous, next) ? previous : next));
     };
-    window.addEventListener('resize', handleResize);
-    return () => window.removeEventListener('resize', handleResize);
-  }, []);
+    window.addEventListener('resize', refreshViewport);
+    const unsubscribeDisplays = bridge.onDisplaysChanged(refreshViewport);
+    return () => {
+      window.removeEventListener('resize', refreshViewport);
+      unsubscribeDisplays();
+    };
+  }, [bridge]);
 
   /* ------------------------ Загрузка изображений --------------------- */
 
@@ -173,26 +188,25 @@ export default function ProjectorStageWindow(): ReactElement {
     const context = canvas.getContext('2d');
     if (!context) return;
 
-    const metrics = computeCanvasSizes(size.width, size.height, dpr);
-    if (canvas.width !== metrics.pixelWidth || canvas.height !== metrics.pixelHeight) {
-      canvas.width = metrics.pixelWidth;
-      canvas.height = metrics.pixelHeight;
+    if (canvas.width !== viewport.pixelWidth || canvas.height !== viewport.pixelHeight) {
+      canvas.width = viewport.pixelWidth;
+      canvas.height = viewport.pixelHeight;
     }
 
     context.setTransform(1, 0, 0, 1, 0, 0);
-    context.clearRect(0, 0, metrics.pixelWidth, metrics.pixelHeight);
-    context.setTransform(metrics.dpr, 0, 0, metrics.dpr, 0, 0);
+    context.clearRect(0, 0, viewport.pixelWidth, viewport.pixelHeight);
+    context.setTransform(viewport.dpr, 0, 0, viewport.dpr, 0, 0);
     drawProjectorScene({
       ctx: context,
       scene,
-      width: metrics.cssWidth,
-      height: metrics.cssHeight,
+      width: viewport.width,
+      height: viewport.height,
       view,
       imageFor: getImage,
       highlightActive: false,
-      dpr: metrics.dpr,
+      dpr: viewport.dpr,
     });
-  }, [scene, view, size, imagesVersion, getImage, dpr]);
+  }, [scene, view, viewport, imagesVersion, getImage]);
 
   /* ------------------------ Перетаскивание --------------------------- */
 

@@ -10,7 +10,9 @@ import {
   getDisplayAspectRatio,
   isRectVisibleOnAnyDisplay,
   normalizeProjectorDisplayInfo,
+  readProjectorViewport,
   resolveProjectorDisplay,
+  sameProjectorViewport,
 } from './projectorDisplay';
 import {
   computeProjectorHomography,
@@ -189,6 +191,34 @@ describe('BUG-19: геометрия дисплеев', () => {
       pixelHeight: 1,
       dpr: 1,
     });
+  });
+
+  it('событие смены дисплея обновляет CSS-размер, DPR и внутренний буфер canvas', () => {
+    const onFullHd = readProjectorViewport(1920, 1080, 1);
+    // Перенос на 2560×1440 при Windows scaling 125%: CSS-размер 2048×1152, DPR 1.25.
+    const onQhd125 = readProjectorViewport(2048, 1152, 1.25);
+    expect(onFullHd).toEqual({
+      width: 1920,
+      height: 1080,
+      dpr: 1,
+      pixelWidth: 1920,
+      pixelHeight: 1080,
+    });
+    expect(onQhd125).toEqual({
+      width: 2048,
+      height: 1152,
+      dpr: 1.25,
+      pixelWidth: 2560,
+      pixelHeight: 1440,
+    });
+    expect(sameProjectorViewport(onFullHd, onQhd125)).toBe(false);
+
+    // Повторное событие с теми же метриками не должно создавать новый снимок.
+    const repeated = readProjectorViewport(1920, 1080, 1);
+    expect(sameProjectorViewport(onFullHd, repeated)).toBe(true);
+    expect(
+      sameProjectorViewport(readProjectorViewport(2048, 1152, 1.25), onQhd125),
+    ).toBe(true);
   });
 
   it('resize окна обновляет размеры canvas без изменения пропорций', () => {

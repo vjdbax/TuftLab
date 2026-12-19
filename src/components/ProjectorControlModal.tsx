@@ -7,7 +7,7 @@
  * и зеркалированием. Превью сцены перетаскивается мышкой и синхронизируется
  * с окном проекции в реальном времени через IPC/BroadcastChannel.
  */
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import type { ChangeEvent, PointerEvent as ReactPointerEvent, ReactElement } from 'react';
 import {
   Copy,
@@ -72,6 +72,10 @@ import {
   getDisplayAspectRatio,
   normalizeProjectorDisplayInfo,
 } from '../engine/projectorDisplay';
+import {
+  createProjectorUiWindowState,
+  reduceProjectorUiWindowState,
+} from '../engine/projectorWindowSync';
 
 /** Идентификатор автоматического слоя №1 (текущий эскиз TuftLab). */
 const BASE_LAYER_ID = 'layer-1';
@@ -211,8 +215,12 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
 
   const [displays, setDisplays] = useState<ProjectorDisplayInfo[]>([]);
   const [displayId, setDisplayId] = useState('');
-  const [windowMode, setWindowMode] = useState<ProjectorWindowMode>('borderless');
-  const [windowOpen, setWindowOpen] = useState(false);
+  const [windowState, dispatchWindowState] = useReducer(
+    reduceProjectorUiWindowState,
+    createProjectorUiWindowState(),
+  );
+  const windowMode = windowState.mode;
+  const windowOpen = windowState.windowOpen;
   const [projectsListOpen, setProjectsListOpen] = useState(false);
   /** Выделять контур добавляемого файла по яркости (быстрый трафарет). */
   const [edgeForFiles, setEdgeForFiles] = useState(false);
@@ -237,12 +245,22 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
 
   /* ---------------------- Связь с окном проекции ---------------------- */
 
-  /* Уведомление «окно проекции закрылось» (состояние сцены синхронизирует App). */
+  /* Уведомление «окно проекции закрылось» и синхронизация фактического
+     режима окна из main (в том числе при переключении из Stage Window/Esc).
+     Подписка активна всегда, пока смонтирован пульт, чтобы повторное открытие
+     не возвращало устаревший режим. */
   useEffect(() => {
-    if (!open) return;
-    const unsubscribe = bridge.onClosed(() => setWindowOpen(false));
-    return unsubscribe;
-  }, [open, bridge]);
+    const unsubscribeClosed = bridge.onClosed(() => {
+      dispatchWindowState({ type: 'closed' });
+    });
+    const unsubscribeMode = bridge.onWindowModeChanged((mode) => {
+      dispatchWindowState({ type: 'modeChanged', mode });
+    });
+    return () => {
+      unsubscribeClosed();
+      unsubscribeMode();
+    };
+  }, [bridge]);
 
   const refreshDisplays = useCallback(async (): Promise<void> => {
     const list = await bridge.getDisplays();
@@ -686,7 +704,20 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
 
   const moveOpenWindowTo = (nextDisplayId: string, nextMode: ProjectorWindowMode): void => {
     if (!windowOpen) return;
-    void bridge.open({ displayId: nextDisplayId, windowMode: nextMode });
+    void bridge
+      .open({ displayId: nextDisplayId, windowMode: nextMode })
+      .then(
+        (ok) => {
+          dispatchWindowState(
+            ok
+              ? { type: 'openSucceeded', mode: nextMode }
+              : { type: 'openFailed' },
+          );
+        },
+        () => {
+          dispatchWindowState({ type: 'openFailed' });
+        },
+      );
   };
 
   const handleDisplayChange = (nextDisplayId: string): void => {
@@ -695,15 +726,21 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
   };
 
   const handleWindowModeChange = (nextMode: ProjectorWindowMode): void => {
-    setWindowMode(nextMode);
+    dispatchWindowState({ type: 'modeSelected', mode: nextMode });
     moveOpenWindowTo(displayId, nextMode);
   };
 
   const handleOpenOnDisplay = async (): Promise<void> => {
-    const ok = await bridge.open({ displayId, windowMode });
-    if (ok) {
-      setWindowOpen(true);
-      bridge.sync(sceneRef.current);
+    try {
+      const ok = await bridge.open({ displayId, windowMode });
+      if (ok) {
+        dispatchWindowState({ type: 'openSucceeded', mode: windowMode });
+        bridge.sync(sceneRef.current);
+      } else {
+        dispatchWindowState({ type: 'openFailed' });
+      }
+    } catch {
+      dispatchWindowState({ type: 'openFailed' });
     }
   };
 
@@ -1150,7 +1187,7 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
                   className="flex-1 rounded-md border border-slate-700 px-3 py-2 text-xs text-slate-300 transition-colors hover:bg-slate-800 hover:text-rose-400 disabled:opacity-40"
                   onClick={() => {
                     bridge.close();
-                    setWindowOpen(false);
+                    dispatchWindowState({ type: 'closed' });
                   }}
                   disabled={!windowOpen}
                 >

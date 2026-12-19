@@ -571,6 +571,8 @@ export interface ProjectorBridge {
   onCloseRequest: (handler: () => void) => () => void;
   /** Подписка на изменение списка/параметров дисплеев. */
   onDisplaysChanged: (handler: () => void) => () => void;
+  /** Подписка на изменение фактического режима окна проекции. */
+  onWindowModeChanged: (handler: (mode: ProjectorWindowMode) => void) => () => void;
   /** Сообщает пульту, что окно проекции закрылось (в браузере). */
   notifyClosed: () => void;
 }
@@ -615,6 +617,7 @@ export function createProjectorBridge(): ProjectorBridge {
       onRequest: () => () => undefined,
       onCloseRequest: () => () => undefined,
       onDisplaysChanged: (handler) => api.onProjectorDisplaysChanged(handler),
+      onWindowModeChanged: (handler) => api.onProjectorWindowModeChanged(handler),
       notifyClosed: () => undefined,
     };
   }
@@ -698,6 +701,7 @@ export function createProjectorBridge(): ProjectorBridge {
       window.addEventListener('resize', handler);
       return () => window.removeEventListener('resize', handler);
     },
+    onWindowModeChanged: () => () => undefined,
     notifyClosed: () => post({ kind: 'closed' }),
   };
 }

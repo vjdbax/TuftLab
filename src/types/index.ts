@@ -785,6 +785,8 @@ export interface ElectronApi {
   onProjectorClosed: (handler: () => void) => () => void;
   /** Уведомление: изменился список/параметры дисплеев. */
   onProjectorDisplaysChanged: (handler: () => void) => () => void;
+  /** Уведомление: фактический режим окна проекции изменён (main → пульт). */
+  onProjectorWindowModeChanged: (handler: (mode: ProjectorWindowMode) => void) => () => void;
 }
 
 declare global {

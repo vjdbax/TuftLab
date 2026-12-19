@@ -168,6 +168,45 @@ export function isRectVisibleOnAnyDisplay(
   });
 }
 
+/** Снимок метрик viewport/окна для Stage Window (CSS, DPR и буфер canvas). */
+export interface ProjectorViewportSnapshot {
+  width: number;
+  height: number;
+  dpr: number;
+  pixelWidth: number;
+  pixelHeight: number;
+}
+
+/** Читает текущие размеры окна/дисплея и рассчитывает буфер canvas. */
+export function readProjectorViewport(
+  width: number,
+  height: number,
+  devicePixelRatio: number,
+): ProjectorViewportSnapshot {
+  const sizes = computeCanvasSizes(width, height, devicePixelRatio);
+  return {
+    width: sizes.cssWidth,
+    height: sizes.cssHeight,
+    dpr: sizes.dpr,
+    pixelWidth: sizes.pixelWidth,
+    pixelHeight: sizes.pixelHeight,
+  };
+}
+
+/** Равенство снимков viewport — защита от лишних перерисовок при событиях дисплея. */
+export function sameProjectorViewport(
+  a: ProjectorViewportSnapshot,
+  b: ProjectorViewportSnapshot,
+): boolean {
+  return (
+    a.width === b.width &&
+    a.height === b.height &&
+    a.dpr === b.dpr &&
+    a.pixelWidth === b.pixelWidth &&
+    a.pixelHeight === b.pixelHeight
+  );
+}
+
 /** Явный расчёт CSS-размера и внутреннего разрешения canvas (с учётом HiDPI). */
 export function computeCanvasSizes(
   cssWidth: number,

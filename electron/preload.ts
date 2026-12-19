@@ -4,6 +4,7 @@ import type {
   ElectronApi,
   ProjectorOpenParams,
   ProjectorSceneState,
+  ProjectorWindowMode,
   SavedProject,
   SavedRoomTemplate,
   YarnCatalog,
@@ -66,6 +67,14 @@ const api: ElectronApi = {
     const listener = (): void => handler();
     ipcRenderer.on('projector:displaysChanged', listener);
     return () => ipcRenderer.removeListener('projector:displaysChanged', listener);
+  },
+  onProjectorWindowModeChanged: (
+    handler: (mode: ProjectorWindowMode) => void,
+  ): (() => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, mode: ProjectorWindowMode): void =>
+      handler(mode);
+    ipcRenderer.on('projector:windowModeChanged', listener);
+    return () => ipcRenderer.removeListener('projector:windowModeChanged', listener);
   },
 };
 

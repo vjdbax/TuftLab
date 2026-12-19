@@ -21,6 +21,7 @@ import {
   isRectVisibleOnAnyDisplay,
   resolveProjectorDisplay,
 } from '../src/engine/projectorDisplay';
+import { normalizeProjectorWindowMode } from '../src/engine/projectorWindowSync';
 
 /** URL Vite dev-сервера (задаётся скриптом dev:electron). */
 const DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL;
@@ -94,8 +95,13 @@ function isFramelessMode(mode: ProjectorWindowMode): boolean {
   return mode !== 'windowed';
 }
 
-function normalizeProjectorWindowMode(value: unknown): ProjectorWindowMode {
-  return value === 'windowed' || value === 'fullscreen' ? value : 'borderless';
+/** Уведомляет главное окно (пульт) о фактическом режиме окна проекции. */
+function setProjectorMode(mode: ProjectorWindowMode | null): void {
+  if (projectorMode === mode) return;
+  projectorMode = mode;
+  if (mode !== null) {
+    mainWindow?.webContents.send('projector:windowModeChanged', mode);
+  }
 }
 
 /**
@@ -170,73 +176,84 @@ async function openProjectorWindow(params: ProjectorOpenParams): Promise<boolean
   const display = findProjectorDisplay(params.displayId);
   const frameless = isFramelessMode(params.windowMode);
 
-  if (projectorWindow && !projectorWindow.isDestroyed() && projectorFrameless !== frameless) {
-    await closeProjectorWindowSilently();
-  }
+  try {
+    if (projectorWindow && !projectorWindow.isDestroyed() && projectorFrameless !== frameless) {
+      await closeProjectorWindowSilently();
+    }
 
-  projectorDisplayId = String(display.id);
-  projectorMode = params.windowMode;
+    if (projectorWindow && !projectorWindow.isDestroyed()) {
+      projectorDisplayId = String(display.id);
+      applyProjectorPlacement(projectorWindow, display, params.windowMode);
+      setProjectorMode(params.windowMode);
+      if (lastProjectorState) {
+        projectorWindow.webContents.send('projector:state', lastProjectorState);
+      }
+      return true;
+    }
 
-  if (projectorWindow && !projectorWindow.isDestroyed()) {
-    applyProjectorPlacement(projectorWindow, display, params.windowMode);
+    const initialGeometry = computeProjectorWindowGeometry(
+      toProjectorDisplayInfo(display, 0),
+      params.windowMode,
+    );
+    const window = new BrowserWindow({
+      x: initialGeometry.x,
+      y: initialGeometry.y,
+      width: initialGeometry.contentWidth,
+      height: initialGeometry.contentHeight,
+      frame: !frameless,
+      autoHideMenuBar: true,
+      title: 'TuftLab — Проектор',
+      backgroundColor: '#000000',
+      show: false,
+      useContentSize: true,
+      webPreferences: {
+        preload: path.join(__dirname, 'preload.js'),
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: false,
+      },
+    });
+    projectorWindow = window;
+    projectorFrameless = frameless;
+
+    window.once('ready-to-show', () => {
+      if (!window.isDestroyed()) window.show();
+    });
+    window.on('closed', () => {
+      if (projectorWindow === window) {
+        projectorWindow = null;
+        projectorFrameless = false;
+        projectorMode = null;
+      }
+      if (!projectorRecreating) {
+        mainWindow?.webContents.send('projector:closed');
+      }
+    });
+
+    try {
+      await loadProjectorContent(window);
+    } catch {
+      // Не удалось загрузить контент — закрываем битое окно и не оставляем
+      // ошибочное состояние открытого окна в пульте.
+      if (projectorWindow === window) {
+        projectorWindow = null;
+        projectorFrameless = false;
+        projectorMode = null;
+      }
+      if (!window.isDestroyed()) window.close();
+      return false;
+    }
+
+    projectorDisplayId = String(display.id);
+    applyProjectorPlacement(window, display, params.windowMode);
+    setProjectorMode(params.windowMode);
     if (lastProjectorState) {
-      projectorWindow.webContents.send('projector:state', lastProjectorState);
+      window.webContents.send('projector:state', lastProjectorState);
     }
     return true;
-  }
-
-  const initialGeometry = computeProjectorWindowGeometry(
-    toProjectorDisplayInfo(display, 0),
-    params.windowMode,
-  );
-  const window = new BrowserWindow({
-    x: initialGeometry.x,
-    y: initialGeometry.y,
-    width: initialGeometry.contentWidth,
-    height: initialGeometry.contentHeight,
-    frame: !frameless,
-    autoHideMenuBar: true,
-    title: 'TuftLab — Проектор',
-    backgroundColor: '#000000',
-    show: false,
-    useContentSize: true,
-    webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: false,
-    },
-  });
-  projectorWindow = window;
-  projectorFrameless = frameless;
-
-  window.once('ready-to-show', () => {
-    if (!window.isDestroyed()) window.show();
-  });
-  window.on('closed', () => {
-    if (projectorWindow === window) {
-      projectorWindow = null;
-      projectorFrameless = false;
-      projectorMode = null;
-    }
-    if (!projectorRecreating) {
-      mainWindow?.webContents.send('projector:closed');
-    }
-  });
-
-  try {
-    await loadProjectorContent(window);
   } catch {
-    // Не удалось загрузить контент — закрываем битое окно.
-    window.close();
     return false;
   }
-
-  applyProjectorPlacement(window, display, params.windowMode);
-  if (lastProjectorState) {
-    window.webContents.send('projector:state', lastProjectorState);
-  }
-  return true;
 }
 
 /** Закрывает окно проекции без уведомления пульта (пересоздание окна). */
@@ -268,8 +285,8 @@ function exitProjectorFullscreen(): boolean {
   if (!projectorWindow.isFullScreen()) return false;
   const display = findProjectorDisplay(projectorDisplayId);
   projectorWindow.setFullScreen(false);
-  projectorMode = 'borderless';
   applyProjectorPlacement(projectorWindow, display, 'borderless');
+  setProjectorMode('borderless');
   return true;
 }
 
@@ -723,22 +740,29 @@ function registerIpcHandlers(): void {
   ipcMain.handle('projector:getDisplays', (): ProjectorDisplayInfo[] => listProjectorDisplays());
   ipcMain.handle(
     'projector:open',
-    (_event, params: ProjectorOpenParams): boolean => {
+    async (_event, params: ProjectorOpenParams): Promise<boolean> => {
       if (typeof params !== 'object' || params === null) return false;
       const windowMode = normalizeProjectorWindowMode(params.windowMode);
       const displayId = typeof params.displayId === 'string' ? params.displayId : '';
-      void openProjectorWindow({ displayId, windowMode });
-      return true;
+      try {
+        return await openProjectorWindow({ displayId, windowMode });
+      } catch {
+        return false;
+      }
     },
   );
   ipcMain.handle(
     'projector:setWindowMode',
     async (_event, mode: ProjectorWindowMode): Promise<boolean> => {
       if (!projectorWindow || projectorWindow.isDestroyed()) return false;
-      return openProjectorWindow({
-        displayId: projectorDisplayId ?? '',
-        windowMode: normalizeProjectorWindowMode(mode),
-      });
+      try {
+        return await openProjectorWindow({
+          displayId: projectorDisplayId ?? '',
+          windowMode: normalizeProjectorWindowMode(mode),
+        });
+      } catch {
+        return false;
+      }
     },
   );
   ipcMain.handle(
