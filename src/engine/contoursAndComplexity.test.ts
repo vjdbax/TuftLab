@@ -7,6 +7,7 @@ import { describe, it, expect } from 'vitest';
 import { extractContours } from './contoursAndComplexity';
 import { quantizeColors } from './colorAnalysis';
 import type { BoundingBox } from './imageMask';
+import { computeWorkingScale } from './imageMask';
 import type { PaletteMetrics } from './colorAnalysis';
 import type { Rgb } from '../types';
 
@@ -199,15 +200,18 @@ describe('quantizeColors: внутренние пиксели имеют при�
 /*  prepareImage: апскейл маленьких изображений                        */
 /* ------------------------------------------------------------------ */
 
-describe('imageMask: prepareImage апскейл', () => {
-  // prepareImage не экспортируется напрямую, тестируем через loadImageFromDataUrl
-  // с маленьким data:URL. Проверяем, что рабочий размер >= MIN_WORKING_SIZE.
-  it('изображение меньше 1000 px апскейлится до ~1000 px', async () => {
-    // Создаём tiny PNG 50×50 через data:URL (1×1 красный пиксель, растянутый браузером).
-    const tinyDataUrl =
-      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGWWjRTAwAAAABJRU5ErkJggg==';
-    // Note: loadImageFromDataUrl не экспортируется — проверяем сигнатуру модуля через импорт.
-    // Тест проверяет только что модуль загружается без ошибок.
-    expect(true).toBe(true);
+describe('imageMask: computeWorkingScale (без апскейла маленьких картинок)', () => {
+  it('картинка 512×512 остаётся в родном разрешении (scale = 1)', () => {
+    expect(computeWorkingScale(512, 512)).toBe(1);
+  });
+
+  it('картинка на границе MAX_WORKING_SIZE (1200 px) не меняется', () => {
+    expect(computeWorkingScale(1200, 800)).toBe(1);
+  });
+
+  it('крупное фото уменьшается по длинной стороне до 1200 px', () => {
+    const scale = computeWorkingScale(3000, 2000);
+    expect(scale).toBeCloseTo(0.4);
+    expect(Math.round(3000 * scale)).toBe(1200);
   });
 });

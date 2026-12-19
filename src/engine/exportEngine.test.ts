@@ -11,6 +11,7 @@ import {
   generateContoursSvg,
   generateFullScalePdf,
   mapContourPointToMm,
+  pdfContentLayers,
 } from './exportEngine';
 import type {
   PdfExportOptions,
@@ -494,5 +495,117 @@ describe('generateFullScalePdf', () => {
     expect(blob.size).toBeGreaterThan(0);
     const header = await blob.slice(0, 5).text();
     expect(header).toBe('%PDF-');
+  });
+
+  it('режим «original» собирает PDF по сетке без векторных контуров', async () => {
+    const grid = calculatePdfTileGrid(100, 80, {
+      format: 'A4',
+      orientation: 'portrait',
+      marginMm: 10,
+      overlapMm: 0,
+    });
+    /* Растровый слой передаём только если окружение умеет OffscreenCanvas
+       (в jsdom его нет — слой пропускается, PDF всё равно собирается). */
+    const rasterImageData =
+      typeof OffscreenCanvas !== 'undefined' && typeof ImageData !== 'undefined'
+        ? new ImageData(4, 4)
+        : undefined;
+
+    const blob = await generateFullScalePdf({
+      options: {
+        format: 'A4',
+        orientation: 'auto',
+        marginMm: 10,
+        overlapMm: 0,
+        contentMode: 'original',
+        mirrored: false,
+        includeMapPage: false,
+      },
+      grid,
+      widthCm: 100,
+      heightCm: 80,
+      paths: CONTOUR_PATHS,
+      bbox: { x: 0, y: 0, width: 200, height: 200 },
+      rasterImageData,
+    });
+
+    expect(blob.size).toBeGreaterThan(0);
+    expect(await blob.slice(0, 5).text()).toBe('%PDF-');
+
+    // Число страниц PDF = числу листов сетки (без страницы-схемы).
+    const text = await blob.text();
+    const pages = text.match(/\/Type\s*\/Page[^s]/g)?.length ?? 0;
+    expect(pages).toBe(grid.totalPages);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/*  pdfContentLayers: режимы содержимого листов                         */
+/* ------------------------------------------------------------------ */
+
+describe('pdfContentLayers', () => {
+  it('маппит режимы на пары слоёв (растер / контуры)', () => {
+    expect(pdfContentLayers('contours')).toEqual({ raster: false, contours: true });
+    expect(pdfContentLayers('yarn-colors')).toEqual({ raster: true, contours: true });
+    expect(pdfContentLayers('original')).toEqual({ raster: true, contours: false });
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/*  formatYarnShoppingListText: кросс-библиотечная закупка              */
+/* ------------------------------------------------------------------ */
+
+describe('formatYarnShoppingListText (кросс-библиотечная закупка)', () => {
+  const TWO_LINE_CATALOG: YarnCatalog = {
+    lines: [
+      CATALOG.lines[0],
+      {
+        id: 'line-2',
+        name: 'Пехорка Удачный выбор',
+        skeinWeightG: 50,
+        skeinLengthM: 200,
+        strandRange: '2–3',
+        basePriceByn: 12,
+        shades: [
+          {
+            id: 'uv-177',
+            lineId: 'line-2',
+            number: '177',
+            name: 'Голубое небо',
+            hex: '#7ec8e3',
+            priceByn: 12,
+            group: 'Голубые / синие',
+            buyUrl: 'https://pehorka.by',
+            otherShops: 'mytesma.by',
+          },
+        ],
+      },
+    ],
+  };
+
+  const CROSS_ESTIMATE: EstimateResult = {
+    ...ESTIMATE,
+    rows: [
+      { ...ESTIMATE.rows[0], shadeId: 'shade-1' },
+      { ...ESTIMATE.rows[1], shadeId: 'uv-177' },
+    ],
+  };
+
+  it('оттенок из чужой линейки получает префикс, имя линейки и магазин РБ', () => {
+    const text = formatYarnShoppingListText(TWO_LINE_CATALOG, 'line-1', CROSS_ESTIMATE, {
+      includeShopHints: true,
+    });
+    expect(text).toContain('[ПУВ] №177 Голубое небо · Пехорка Удачный выбор');
+    expect(text).toContain('магазин РБ: https://pehorka.by');
+    expect(text).toContain('другие магазины РБ: mytesma.by');
+    // Оттенок выбранной линейки тоже с префиксом.
+    expect(text).toContain('[ПДН] №742 Бильярд');
+  });
+
+  it('мотки считаются по весу мотка линейки НАЙДЕННОГО оттенка', () => {
+    const text = formatYarnShoppingListText(TWO_LINE_CATALOG, 'line-1', CROSS_ESTIMATE);
+    // 230 г при мотке 50 г («Удачный выбор») → 5 мотков, а не 3 при 100 г.
+    expect(text).toContain('Голубое небо · Пехорка Удачный выбор: 230 г (~5 мот.)');
+    expect(text).toContain('Всего мотков: 7 шт.');
   });
 });

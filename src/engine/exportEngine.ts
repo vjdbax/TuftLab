@@ -6,16 +6,21 @@ import type {
   AppSettings,
   ContourPath,
   EstimateResult,
+  PdfContentMode,
   PdfExportOptions,
   PdfGridResult,
   PdfPaperFormat,
   PdfTile,
   ViewMode,
   YarnCatalog,
+  YarnLine,
+  YarnShade,
 } from '../types';
-import { findShade, formatMoney } from './yarnAndCost';
+import { findShade, formatMoney, yarnLinePrefix } from './yarnAndCost';
 import { jsPDF } from 'jspdf';
 import { composeRugPixels, rasterizeContours } from './canvasRender';
+import { subpathsToSvgPathD } from './vektor/geometry';
+import type { VectorDocument } from './vektor/types';
 import type { BoundingBox } from './imageMask';
 
 /* ------------------------------------------------------------------ */
@@ -101,6 +106,11 @@ export function calculatePdfTileGrid(
 /*  Векторный SVG                                                      */
 /* ------------------------------------------------------------------ */
 
+/** Округление координат и масштабов SVG до сотых. */
+function roundMm(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
 export interface SvgExportOptions {
   widthCm: number;
   heightCm: number;
@@ -109,26 +119,56 @@ export interface SvgExportOptions {
   mirrored: boolean;
   backgroundColor: string | null;
   lineColor: string;
+  /** Векторный документ трассировки: если задан, рисуется вместо полилиний. */
+  vectorDoc?: VectorDocument | null;
 }
 
 /**
  * Генерирует строку векторного SVG с физическими размерами.
+ * При наличии `vectorDoc` слои кривых Безье заливаются цветами палитры,
+ * иначе рисуются полилинии контуров.
  */
 export function generateContoursSvg(options: SvgExportOptions): string {
-  const { widthCm, heightCm, paths, thicknessMm, mirrored, backgroundColor, lineColor } = options;
+  const {
+    widthCm,
+    heightCm,
+    paths,
+    thicknessMm,
+    mirrored,
+    backgroundColor,
+    lineColor,
+    vectorDoc = null,
+  } = options;
   const w = widthCm * 10;
   const h = heightCm * 10;
+
+  const vector = vectorDoc && vectorDoc.layers.length > 0 ? vectorDoc : null;
 
   // Используем фиксированный масштаб: ковер w мм / ширина в пикселях.
   // Но так как у нас уже есть физические размеры и пути в пикселях,
   // нам нужно знать pxPerMm. Если его нет, вычисляем по габаритам.
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-  for (const p of paths) {
-    for (const pt of p.points) {
-      if (pt.x < minX) minX = pt.x;
-      if (pt.x > maxX) maxX = pt.x;
-      if (pt.y < minY) minY = pt.y;
-      if (pt.y > maxY) maxY = pt.y;
+  if (vector) {
+    for (const layer of vector.layers) {
+      for (const path of layer.paths) {
+        for (const subpath of path.subpaths) {
+          for (const pt of subpath.points) {
+            if (pt.x < minX) minX = pt.x;
+            if (pt.x > maxX) maxX = pt.x;
+            if (pt.y < minY) minY = pt.y;
+            if (pt.y > maxY) maxY = pt.y;
+          }
+        }
+      }
+    }
+  } else {
+    for (const p of paths) {
+      for (const pt of p.points) {
+        if (pt.x < minX) minX = pt.x;
+        if (pt.x > maxX) maxX = pt.x;
+        if (pt.y < minY) minY = pt.y;
+        if (pt.y > maxY) maxY = pt.y;
+      }
     }
   }
   const pxW = maxX - minX;
@@ -145,21 +185,59 @@ export function generateContoursSvg(options: SvgExportOptions): string {
     svgLines.push(`  <rect width="100%" height="100%" fill="${backgroundColor}" />`);
   }
 
-  svgLines.push(`  <g fill="none" stroke="${lineColor}" stroke-width="${thicknessMm}" stroke-linejoin="round" stroke-linecap="round">`);
+  if (vector) {
+    const tx = Number.isFinite(minX) ? -minX * scale : 0;
+    const ty = Number.isFinite(minY) ? -minY * scale : 0;
+    const transform = mirrored
+      ? `translate(${roundMm(w)} 0) scale(-1 1) translate(${roundMm(tx)} ${roundMm(ty)}) scale(${roundMm(scale)})`
+      : `translate(${roundMm(tx)} ${roundMm(ty)}) scale(${roundMm(scale)})`;
 
-  for (const path of paths) {
-    const pts = path.points.map((p) => {
-      let x = (p.x - minX) * scale;
-      const y = (p.y - minY) * scale;
-      if (mirrored) x = w - x;
-      return `${x.toFixed(2)},${y.toFixed(2)}`;
-    });
-    if (pts.length > 0) {
-      svgLines.push(`    <polyline points="${pts.join(' ')}" />`);
+    svgLines.push(`  <g transform="${transform}" fill-rule="evenodd">`);
+    for (const layer of vector.layers) {
+      if (!layer.visible) continue;
+      for (const path of layer.paths) {
+        const d = subpathsToSvgPathD(path.subpaths);
+        if (!d) continue;
+        const fill = path.fill && path.fill !== 'none' ? path.fill : 'none';
+        let stroke = path.stroke && path.stroke !== 'none' ? path.stroke : 'none';
+        let strokeWidthMm = roundMm(path.strokeWidth);
+        if (fill === 'none' && stroke === 'none') {
+          /* Контурный документ (одна Безье-цепь на границу, без заливки и
+             штриха) экспортируется линиями с толщиной из ползунка
+             «Толщина линий контура». */
+          stroke = lineColor;
+          strokeWidthMm = roundMm(thicknessMm);
+        }
+        const attrs = [`d="${d}"`, `fill="${fill}"`, `fill-rule="evenodd"`];
+        if (stroke !== 'none' && strokeWidthMm > 0) {
+          attrs.push(`stroke="${stroke}"`);
+          attrs.push(`stroke-width="${strokeWidthMm}"`);
+          attrs.push(`stroke-linejoin="round"`);
+          attrs.push(`stroke-linecap="round"`);
+        }
+        if (path.opacity < 1) attrs.push(`opacity="${roundMm(path.opacity)}"`);
+        svgLines.push(`    <path ${attrs.join(' ')} />`);
+      }
     }
+    svgLines.push(`  </g>`);
+  } else {
+    svgLines.push(`  <g fill="none" stroke="${lineColor}" stroke-width="${thicknessMm}" stroke-linejoin="round" stroke-linecap="round">`);
+
+    for (const path of paths) {
+      const pts = path.points.map((p) => {
+        let x = (p.x - minX) * scale;
+        const y = (p.y - minY) * scale;
+        if (mirrored) x = w - x;
+        return `${x.toFixed(2)},${y.toFixed(2)}`;
+      });
+      if (pts.length > 0) {
+        svgLines.push(`    <polyline points="${pts.join(' ')}" />`);
+      }
+    }
+
+    svgLines.push(`  </g>`);
   }
 
-  svgLines.push(`  </g>`);
   svgLines.push(`</svg>`);
 
   return svgLines.join('\n');
@@ -257,18 +335,42 @@ export function formatClientQuoteText(
   return lines.join('\n');
 }
 
+/** Дополнительные опции списка закупки. */
+export interface YarnShoppingListOptions {
+  /** Показывать подсказки «где купить»: группа цвета и магазины РБ. */
+  includeShopHints?: boolean;
+}
+
+/** Формирует строку-подсказку «где купить» для оттенка (или null). */
+function formatShopHint(shade: YarnShade): string | null {
+  const parts: string[] = [];
+  if (shade.group) parts.push(shade.group);
+  if (shade.buyUrl) parts.push(`магазин РБ: ${shade.buyUrl}`);
+  if (shade.otherShops) parts.push(`другие магазины РБ: ${shade.otherShops}`);
+  return parts.length > 0 ? `   ↳ ${parts.join(' · ')}` : null;
+}
+
+/** Строка оттенка с коротким префиксом линейки: «[ПУВ] №177 Голубое небо». */
+function formatShadeLabel(line: YarnLine, shade: YarnShade): string {
+  const prefix = yarnLinePrefix(line.name);
+  return `${prefix ? `[${prefix}] ` : ''}№${shade.number} ${shade.name}`;
+}
+
 /**
  * Форматирует список покупок пряжи.
  *
  * Строки группируются по одинаковому оттенку (`shadeId`): граммы суммируются,
  * число мотков считается один раз как `ceil(сумма / вес мотка)` — без
  * дубликатов строк и без лишних мотков от округления каждой строки.
- * Название линейки выводится полностью, оттенок — читаемым «№02 Черный».
+ * Оттенок ищется по ВСЕМ линейкам каталога, поэтому оттенок из другой
+ * библиотеки (например «Удачный выбор» при выбранной «Детской новинке»)
+ * получает свой вес мотка, цену и короткий префикс линейки в строке.
  */
 export function formatYarnShoppingListText(
   catalog: YarnCatalog,
   selectedLineId: string,
   estimate: EstimateResult,
+  options: YarnShoppingListOptions = {},
 ): string {
   const selectedLine = catalog.lines.find((l) => l.id === selectedLineId) ?? null;
   const lines: string[] = [];
@@ -291,7 +393,11 @@ export function formatYarnShoppingListText(
     if (!group) {
       const line = found ? found.line : selectedLine;
       group = {
-        label: found ? `№${found.shade.number} ${found.shade.name}` : row.shadeId,
+        label: found
+          ? `${formatShadeLabel(found.line, found.shade)}${
+              found.line.id !== selectedLineId ? ` · ${found.line.name}` : ''
+            }`
+          : row.shadeId,
         grams: 0,
         skeinWeightG: line && line.skeinWeightG > 0 ? line.skeinWeightG : null,
         fallbackSkeins: 0,
@@ -317,6 +423,13 @@ export function formatYarnShoppingListText(
     }
     totalSkeins += skeins;
     lines.push(`• ${group.label}: ${grams.toFixed(0)} г (~${skeins} мот.)`);
+    if (options.includeShopHints) {
+      const found = findShade(catalog, shadeId);
+      if (found) {
+        const hint = formatShopHint(found.shade);
+        if (hint) lines.push(hint);
+      }
+    }
   }
 
   lines.push(`---`);
@@ -328,6 +441,21 @@ export function formatYarnShoppingListText(
 /* ------------------------------------------------------------------ */
 /*  Генерация PDF 1:1                                                  */
 /* ------------------------------------------------------------------ */
+
+/**
+ * Слои, которые печатаются на листах для выбранного режима содержимого:
+ * `original` — только растровый оригинал (без векторных контуров),
+ * `yarn-colors` — растровый слой цветов пряжи + контуры,
+ * `contours` — только векторные контуры.
+ */
+export function pdfContentLayers(contentMode: PdfContentMode): {
+  raster: boolean;
+  contours: boolean;
+} {
+  if (contentMode === 'original') return { raster: true, contours: false };
+  if (contentMode === 'yarn-colors') return { raster: true, contours: true };
+  return { raster: false, contours: true };
+}
 
 /** Точка в миллиметрах относительно начала ковра. */
 export interface MmPoint {
@@ -417,8 +545,8 @@ export interface PdfExportParams {
   paths: ContourPath[];
   /** Bounding box ковра в рабочих пикселях (верхний левый угол + размеры). */
   bbox: BoundingBox;
-  /** Изображение для режима 'yarn-colors'. */
-  yarnImageData?: ImageData;
+  /** Растровый слой для режимов 'yarn-colors' и 'original'. */
+  rasterImageData?: ImageData;
 }
 
 /**
@@ -426,7 +554,8 @@ export interface PdfExportParams {
  * Контуры рисуются векторами jsPDF, что гарантирует чёткость.
  */
 export async function generateFullScalePdf(params: PdfExportParams): Promise<Blob> {
-  const { options, grid, paths, bbox, widthCm, heightCm, yarnImageData } = params;
+  const { options, grid, paths, bbox, widthCm, heightCm, rasterImageData } = params;
+  const layers = pdfContentLayers(options.contentMode);
   const doc = new jsPDF({
     orientation: grid.orientation,
     unit: 'mm',
@@ -437,43 +566,43 @@ export async function generateFullScalePdf(params: PdfExportParams): Promise<Blo
   const wMm = widthCm * 10;
   const hMm = heightCm * 10;
 
-  // Подготавливаем растровый слой, если нужно
-  let yarnDataUrl: string | null = null;
-  if (options.contentMode === 'yarn-colors' && yarnImageData) {
-    const canvas = new OffscreenCanvas(yarnImageData.width, yarnImageData.height);
+  // Подготавливаем растровый слой (цвета пряжи или оригинальный снимок), если нужно
+  let rasterDataUrl: string | null = null;
+  if (layers.raster && rasterImageData && typeof OffscreenCanvas !== 'undefined') {
+    const canvas = new OffscreenCanvas(rasterImageData.width, rasterImageData.height);
     const ctx = canvas.getContext('2d');
     if (ctx) {
       // Прозрачный фон заменяем на белый: JPEG не поддерживает альфу,
       // иначе удалённый фон печатается чёрным.
-      const temp = new OffscreenCanvas(yarnImageData.width, yarnImageData.height);
+      const temp = new OffscreenCanvas(rasterImageData.width, rasterImageData.height);
       const tempCtx = temp.getContext('2d');
       if (tempCtx) {
-        tempCtx.putImageData(yarnImageData, 0, 0);
+        tempCtx.putImageData(rasterImageData, 0, 0);
         ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, yarnImageData.width, yarnImageData.height);
+        ctx.fillRect(0, 0, rasterImageData.width, rasterImageData.height);
         if (options.mirrored) {
           ctx.save();
           ctx.scale(-1, 1);
-          ctx.drawImage(temp, -yarnImageData.width, 0);
+          ctx.drawImage(temp, -rasterImageData.width, 0);
           ctx.restore();
         } else {
           ctx.drawImage(temp, 0, 0);
         }
       }
       const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.92 });
-      yarnDataUrl = URL.createObjectURL(blob);
+      rasterDataUrl = URL.createObjectURL(blob);
     }
   }
 
   const drawStencil = (pageDoc: jsPDF, tile: PdfTile) => {
-    // 1. Растровый фон (цвета пряжи)
-    if (options.contentMode === 'yarn-colors' && yarnDataUrl) {
+    // 1. Растровый фон (цвета пряжи или оригинальный снимок)
+    if (layers.raster && rasterDataUrl) {
       // Вычисляем, какую часть картинки рисовать. 
       // offsetX/offsetY — это смещение в мм от начала ковра.
       // viewWidth/viewHeight — размер окна в мм.
       
       pageDoc.addImage(
-        yarnDataUrl,
+        rasterDataUrl,
         'JPEG',
         options.marginMm - tile.offsetX,
         options.marginMm - tile.offsetY,
@@ -513,32 +642,35 @@ export async function generateFullScalePdf(params: PdfExportParams): Promise<Blo
 
     // Контуры: карта пикселей → мм по единому bbox, затем жёсткая
     // обрезка каждого отрезка границами листа (Liang—Barsky), чтобы
-    // линии никогда не выходили за рамку страницы.
-    pageDoc.setDrawColor(0, 0, 0);
-    pageDoc.setLineWidth(0.2);
+    // линии никогда не выходили за рамку страницы. В режиме 'original'
+    // контуры не печатаются — только сам снимок, сетка и шкала.
+    if (layers.contours) {
+      pageDoc.setDrawColor(0, 0, 0);
+      pageDoc.setLineWidth(0.2);
 
-    const tileRect: MmRect = {
-      x: tile.offsetX,
-      y: tile.offsetY,
-      width: tile.viewWidth,
-      height: tile.viewHeight,
-    };
+      const tileRect: MmRect = {
+        x: tile.offsetX,
+        y: tile.offsetY,
+        width: tile.viewWidth,
+        height: tile.viewHeight,
+      };
 
-    for (const path of paths) {
-      const points = path.points;
-      if (points.length < 2) continue;
+      for (const path of paths) {
+        const points = path.points;
+        if (points.length < 2) continue;
 
-      for (let i = 0; i + 1 < points.length; i++) {
-        const from = mapContourPointToMm(points[i], bbox, wMm, hMm, options.mirrored);
-        const to = mapContourPointToMm(points[i + 1], bbox, wMm, hMm, options.mirrored);
-        const clipped = clipSegmentToRect(from, to, tileRect);
-        if (!clipped) continue;
-        pageDoc.line(
-          clipped.a.x - tile.offsetX + options.marginMm,
-          clipped.a.y - tile.offsetY + options.marginMm,
-          clipped.b.x - tile.offsetX + options.marginMm,
-          clipped.b.y - tile.offsetY + options.marginMm,
-        );
+        for (let i = 0; i + 1 < points.length; i++) {
+          const from = mapContourPointToMm(points[i], bbox, wMm, hMm, options.mirrored);
+          const to = mapContourPointToMm(points[i + 1], bbox, wMm, hMm, options.mirrored);
+          const clipped = clipSegmentToRect(from, to, tileRect);
+          if (!clipped) continue;
+          pageDoc.line(
+            clipped.a.x - tile.offsetX + options.marginMm,
+            clipped.a.y - tile.offsetY + options.marginMm,
+            clipped.b.x - tile.offsetX + options.marginMm,
+            clipped.b.y - tile.offsetY + options.marginMm,
+          );
+        }
       }
     }
 

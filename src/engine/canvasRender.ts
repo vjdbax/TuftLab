@@ -30,8 +30,10 @@ export interface RugRenderInput {
   highlightColor: number | null;
 }
 
-/** Яркость цветов, не входящих в подсвечиваемую зону, при активной подсветке. */
-const DIM_FACTOR = 0.3;
+/** Яркость цветов, не входящих в подсвечиваемую зону, при активной подсветке.
+    Приглушение сильное (0.1), чтобы выбранный цвет читался мгновенно —
+    в том числе тёмные тона на тёмном фоне холста. */
+const DIM_FACTOR = 0.1;
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));

@@ -29,6 +29,8 @@ interface ColorSelectDropdownProps {
   swatchSize?: number;
   /** Заглушка для пустого результата поиска. */
   emptyMessage?: string;
+  /** Сегментированный фильтр над строкой поиска (опционально). */
+  filter?: ColorSelectDropdownFilter;
 }
 
 export interface ColorSelectDropdownOption {
@@ -39,8 +41,20 @@ export interface ColorSelectDropdownOption {
   label: string;
   /** Вторая строка под названием (опционально). */
   sublabel?: string;
+  /** Короткий бейдж-чип слева от названия (например, префикс линейки «ПДН»). */
+  badge?: string;
   /** Флаг «уже выбран». */
   active?: boolean;
+}
+
+/** Сегментированный фильтр над поиском (например, «Текущая линейка / Все линейки»). */
+export interface ColorSelectDropdownFilter {
+  /** Варианты фильтра. */
+  options: { value: string; label: string }[];
+  /** Текущее значение. */
+  value: string;
+  /** Обработчик смены значения. */
+  onChange: (value: string) => void;
 }
 
 /** Цветной квадратик (свотч). */
@@ -71,6 +85,7 @@ export default function ColorSelectDropdown(props: ColorSelectDropdownProps): Re
     buttonTitle,
     swatchSize = 14,
     emptyMessage = 'Ничего не найдено',
+    filter,
   } = props;
 
   const [open, setOpen] = useState(false);
@@ -158,6 +173,27 @@ export default function ColorSelectDropdown(props: ColorSelectDropdownProps): Re
           className="absolute z-20 mt-1 w-full max-h-64 overflow-y-auto rounded border border-slate-700 bg-[#0b1119] shadow-xl text-[11px]"
         >
           <div className="px-2 py-1.5 border-b border-slate-800">
+            {filter ? (
+              <div className="mb-1.5 flex overflow-hidden rounded border border-slate-700">
+                {filter.options.map((segment) => {
+                  const active = segment.value === filter.value;
+                  return (
+                    <button
+                      key={segment.value}
+                      type="button"
+                      onClick={() => filter.onChange(segment.value)}
+                      className={`flex-1 px-1.5 py-1 text-[10px] transition-colors ${
+                        active
+                          ? 'bg-indigo-500/20 text-indigo-300'
+                          : 'text-slate-500 hover:bg-slate-800 hover:text-slate-300'
+                      }`}
+                    >
+                      {segment.label}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : null}
             <div className="relative">
               <Search className="absolute left-2 top-2 h-3.5 w-3.5 text-slate-500" />
               <input
@@ -204,7 +240,17 @@ export default function ColorSelectDropdown(props: ColorSelectDropdownProps): Re
                     size={Math.max(swatchSize + 4, 18)}
                   />
                   <div className="flex flex-col min-w-0">
-                    <span className="truncate font-medium">{option.label}</span>
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      {option.badge ? (
+                        <span
+                          className="shrink-0 rounded border border-slate-600 bg-slate-800 px-1 py-px text-[9px] font-semibold tracking-wide text-slate-400"
+                          title="Линейка пряжи"
+                        >
+                          {option.badge}
+                        </span>
+                      ) : null}
+                      <span className="truncate font-medium">{option.label}</span>
+                    </span>
                     {option.sublabel ? (
                       <span className="truncate text-[9px] text-slate-500">
                         {option.sublabel}

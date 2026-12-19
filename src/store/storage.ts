@@ -3,11 +3,18 @@
  * В Electron работает через IPC (файлы в <userData>), в обычном браузере —
  * через localStorage. Все функции асинхронны и типизированы.
  */
-import type { AppSettings, SavedProject, SavedProjectMeta, YarnCatalog } from '../types';
+import type {
+  AppSettings,
+  SavedProject,
+  SavedProjectMeta,
+  SavedRoomTemplate,
+  YarnCatalog,
+} from '../types';
 
 const SETTINGS_KEY = 'tuftlab.settings';
 const CATALOG_KEY = 'tuftlab.catalog';
 const PROJECTS_KEY = 'tuftlab.projects';
+const ROOM_TEMPLATES_KEY = 'tuftlab.roomTemplates';
 
 /** Читает значение из localStorage; ошибки (квота, приватный режим) игнорируются. */
 function readLocal<T>(key: string): T | null {
@@ -116,4 +123,51 @@ export async function removeProject(id: string): Promise<boolean> {
   if (!map || !(id in map)) return false;
   delete map[id];
   return writeLocal(PROJECTS_KEY, map);
+}
+
+/** Все сохранённые проекты целиком (для полного JSON-бэкапа). */
+export async function loadAllProjects(): Promise<SavedProject[]> {
+  if (window.api) {
+    const metas = await window.api.listProjects();
+    const loaded = await Promise.all(metas.map((meta) => window.api?.loadProject(meta.id)));
+    return loaded.filter((project): project is SavedProject => project !== null);
+  }
+  const map = readLocal<Record<string, SavedProject>>(PROJECTS_KEY);
+  return map ? Object.values(map) : [];
+}
+
+/** Список фото-шаблонов комнат («Примерка в интерьере»). */
+export async function listRoomTemplates(): Promise<SavedRoomTemplate[]> {
+  if (window.api) {
+    return window.api.roomsList();
+  }
+  const list = readLocal<SavedRoomTemplate[]>(ROOM_TEMPLATES_KEY);
+  return Array.isArray(list) ? list : [];
+}
+
+/** Создаёт или обновляет фото-шаблон комнаты. */
+export async function persistRoomTemplate(template: SavedRoomTemplate): Promise<boolean> {
+  if (window.api) {
+    return window.api.roomsSave(template);
+  }
+  const list = readLocal<SavedRoomTemplate[]>(ROOM_TEMPLATES_KEY) ?? [];
+  const index = list.findIndex((item) => item.id === template.id);
+  if (index >= 0) {
+    list[index] = template;
+  } else {
+    list.push(template);
+  }
+  return writeLocal(ROOM_TEMPLATES_KEY, list);
+}
+
+/** Удаляет фото-шаблон комнаты; true, если удалён. */
+export async function removeRoomTemplate(id: string): Promise<boolean> {
+  if (window.api) {
+    return window.api.roomsDelete(id);
+  }
+  const list = readLocal<SavedRoomTemplate[]>(ROOM_TEMPLATES_KEY);
+  if (!Array.isArray(list)) return false;
+  const next = list.filter((item) => item.id !== id);
+  if (next.length === list.length) return false;
+  return writeLocal(ROOM_TEMPLATES_KEY, next);
 }

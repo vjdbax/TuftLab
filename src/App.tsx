@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useSyncExternalStore, useRef, useState } from 'react';
 import type { ChangeEvent, ReactElement, ReactNode } from 'react';
 import type { LucideIcon } from 'lucide-react';
 import {
   Activity,
+  Bug,
   Clock,
   Coins,
   Combine,
@@ -19,6 +20,7 @@ import {
   Palette,
   Pipette,
   Plus,
+  Redo2,
   RefreshCcw,
   RotateCcw,
   Ruler,
@@ -27,6 +29,7 @@ import {
   Split,
   Spline,
   Trash2,
+  Undo2,
   Upload,
   Wand2,
 } from 'lucide-react';
@@ -35,22 +38,29 @@ import type {
   BackgroundMode,
   CanvasTool,
   ComplexityReport,
+  ContourPath,
   CurrencyCode,
+  CurveFitMode,
   DbStatus,
   EstimateResult,
   GuideSettings,
+  LayerTopologyMode,
   PaletteColor,
   Rgb,
   SavedProject,
   SavedProjectMeta,
+  SupersampleFactor,
   ViewMode,
+  VektorTraceSettings,
   YarnCatalog,
   YarnMatch,
   ProjectorSceneState,
 } from './types';
-import { DEFAULT_SETTINGS } from './types';
+import { DEFAULT_SETTINGS, DEFAULT_VEKTOR_TRACE_SETTINGS } from './types';
 import CanvasWorkspace from './components/CanvasWorkspace';
-import ColorSelectDropdown from './components/ColorSelectDropdown';
+import ColorSelectDropdown, {
+  type ColorSelectDropdownOption,
+} from './components/ColorSelectDropdown';
 import ExportModal from './components/ExportModal';
 import InteriorMockupModal from './components/InteriorMockupModal';
 import ProjectorControlModal from './components/ProjectorControlModal';
@@ -60,7 +70,7 @@ import ProjectsModal from './components/ProjectsModal';
 import { createEmptyProjectorScene, createProjectorBridge, normalizeProjectorScene } from './engine/projectorScene';
 import { createDefaultGuideSettings } from './engine/guideOverlay';
 import type { GuideBox } from './engine/guideOverlay';
-import type { MagicWandMode, PreparedImage } from './engine/imageMask';
+import type { BoundingBox, MagicWandMode, PreparedImage } from './engine/imageMask';
 import {
   computeBoundingBox,
   computeRugArea,
@@ -73,28 +83,31 @@ import {
 } from './engine/imageMask';
 import type { ColorToolContext, PaletteMetrics } from './engine/colorAnalysis';
 import {
-  addColorFromSample,
   deltaE,
-  despeckleColorMap,
-  mergeSimilarColors,
   mergeTwoColors,
-  quantizeColors,
   recalculatePaletteMetrics,
-  recountPaletteFromColorMap,
-  removeColorAndReassign,
   rgbToLab,
-  smoothColorTransitions,
   splitGradientCluster,
 } from './engine/colorAnalysis';
-import { analyzeComplexity, extractContours } from './engine/contoursAndComplexity';
+import { buildDisplayHexMap, recolorVectorDocument } from './engine/vektorBridge';
+import { TraceWorkerClient } from './engine/traceWorkerClient';
+import type { WorkerMode } from './engine/traceWorkerClient';
+import DebugPanel from './components/DebugPanel';
+import { debugLog, countDebugErrors, getDebugVersion, installDebugErrorHandlers, subscribeDebugLog } from './store/debugLog';
+import type { PaletteColorEntry, VectorDocument } from './engine/vektor/types';
+import { scaleVectorDocument, subpathsToSvgPathD } from './engine/vektor/geometry';
+import { hexToRgb, perceptualColorDistSq, rgbToHex } from './engine/vektor/quantize';
 import {
   buildDisplayPalette,
   calculateEstimate,
+  findShade,
   formatMoney,
   matchColorsToYarn,
   computeYarnGramsPerM2,
+  yarnLinePrefix,
 } from './engine/yarnAndCost';
 import { PEKHORKA_CATALOG } from './data/pekhorkaCatalog';
+import { mergeMissingShades } from './engine/catalogIo';
 import {
   listProjects,
   loadCatalog,
@@ -198,6 +211,105 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
+/** Сравнение настроек трассировки по значениям: сохраняет идентичность
+    состояния, когда дебаунс нечего менять (защита от лишних перезапусков). */
+function sameTraceSettings(a: VektorTraceSettings, b: VektorTraceSettings): boolean {
+  const keys = Object.keys(a) as Array<keyof VektorTraceSettings>;
+  if (keys.length !== Object.keys(b).length) return false;
+  return keys.every((key) => a[key] === b[key]);
+}
+
+/** Максимальная глубина стека Undo/Redo. */
+const HISTORY_LIMIT = 30;
+
+/** Снимок пользовательского состояния для истории Undo/Redo. */
+interface HistorySnapshot {
+  mask: Uint8Array | null;
+  backgroundMode: BackgroundMode;
+  tolerance: number;
+  traceSettings: VektorTraceSettings;
+  colorCount: number;
+  mergeThreshold: number;
+  yarnOverrides: Record<number, string>;
+  customYarnColors: Record<number, string>;
+  paletteVersion: number;
+}
+
+/** Глубокая копия настроек трассировки (включая ручную палитру). */
+function cloneTraceSettings(settings: VektorTraceSettings): VektorTraceSettings {
+  return {
+    ...settings,
+    customPalette: settings.customPalette
+      ? settings.customPalette.map((entry) => ({ ...entry }))
+      : null,
+  };
+}
+
+/** Ближайшая запись ручной палитры VektorLab к образцу и её квадрат дистанции. */
+function nearestCustomEntry(
+  palette: PaletteColorEntry[],
+  rgb: Rgb,
+  sensitivity: number,
+): { index: number; distSq: number } {
+  let bestIndex = -1;
+  let bestDistSq = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < palette.length; i++) {
+    const candidate = hexToRgb(palette[i].hex);
+    const distSq = perceptualColorDistSq(
+      rgb.r,
+      rgb.g,
+      rgb.b,
+      candidate.r,
+      candidate.g,
+      candidate.b,
+      sensitivity,
+    );
+    if (distSq < bestDistSq) {
+      bestDistSq = distSq;
+      bestIndex = i;
+    }
+  }
+  return { index: bestIndex, distSq: bestDistSq };
+}
+
+/** Порог «тот же цвет» для пипетки: квадрат перцептивной дистанции.
+    ΔE < 3 — оттенок считается дубликатом и получает запас чувствительности,
+    а не добавляется в палитру заново. */
+const EYEDROPPER_DUPLICATE_DIST_SQ = 18;
+
+/**
+ * Индекс цвета слоя векторного документа, попавшего в точку `(x, y)`
+ * (координаты изображения), или −1. Проверяются сверху вниз только
+ * цветные слои (`layer-<индекс палитры>`); используется пипеткой
+ * для удаления цвета, которого нет в colorMap под курсором.
+ */
+function hitTestVectorColorIndex(doc: VectorDocument, x: number, y: number): number {
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.ceil(doc.width));
+  canvas.height = Math.max(1, Math.ceil(doc.height));
+  const context = canvas.getContext('2d');
+  if (!context) return -1;
+
+  for (let i = doc.layers.length - 1; i >= 0; i--) {
+    const layer = doc.layers[i];
+    const suffix = layer.id.split('-').pop() ?? '';
+    if (!/^\d+$/.test(suffix)) continue;
+
+    const combined = new Path2D();
+    let hasAny = false;
+    for (const path of layer.paths) {
+      const d = subpathsToSvgPathD(path.subpaths);
+      if (d) {
+        combined.addPath(new Path2D(d));
+        hasAny = true;
+      }
+    }
+    if (!hasAny) continue;
+    if (context.isPointInPath(combined, x, y)) return Number(suffix);
+  }
+  return -1;
+}
+
 /** Ближайший по перцептивной разнице ΔE другой цвет палитры (для быстрого слияния). */
 function nearestColorId(color: PaletteColor, palette: PaletteColor[]): number {
   const source = rgbToLab(color.rgb.r, color.rgb.g, color.rgb.b);
@@ -213,6 +325,23 @@ function nearestColorId(color: PaletteColor, palette: PaletteColor[]): number {
     }
   }
   return bestId;
+}
+
+/** Ближайший по ΔE в Lab индекс цвета палитры для заданного HEX-цвета. */
+function nearestPaletteIndexByHex(hex: string, palette: PaletteColor[]): number {
+  const rgb = hexToRgb(hex);
+  const source = rgbToLab(rgb.r, rgb.g, rgb.b);
+  let bestIndex = 0;
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < palette.length; i++) {
+    const other = palette[i];
+    const dist = deltaE(source, rgbToLab(other.rgb.r, other.rgb.g, other.rgb.b));
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestIndex = i;
+    }
+  }
+  return bestIndex;
 }
 
 /** Цветовая индикация уровня сложности (бейдж и шкала в правой панели). */
@@ -436,9 +565,20 @@ export default function App(): ReactElement {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [mask, setMask] = useState<Uint8Array | null>(null);
   const [backgroundMode, setBackgroundMode] = useState<BackgroundMode>('auto');
-  const [tolerance, setTolerance] = useState(30);
+  const [tolerance, setTolerance] = useState(16);
   const [tool, setTool] = useState<CanvasTool>('hand');
   const [showMask, setShowMask] = useState(false);
+
+  /* ---- История Undo/Redo ---- */
+  const [historyPast, setHistoryPast] = useState<HistorySnapshot[]>([]);
+  const [historyFuture, setHistoryFuture] = useState<HistorySnapshot[]>([]);
+  /** При восстановлении снимка маску берём из истории, а не пересчитываем. */
+  const historyRestoringMaskRef = useRef(false);
+  /** Актуальные обработчики Undo/Redo для глобального keydown. */
+  const historyActionsRef = useRef<{ undo: () => void; redo: () => void }>({
+    undo: () => {},
+    redo: () => {},
+  });
 
   /* ---- Размеры ковра ---- */
   const [sizeCm, setSizeCm] = useState<{ width: string; height: string }>({
@@ -459,22 +599,41 @@ export default function App(): ReactElement {
   const [pinnedColor, setPinnedColor] = useState<number | null>(null);
   const [paletteState, setPaletteState] = useState<PaletteColor[] | null>(null);
   const [colorMapState, setColorMapState] = useState<Int16Array | null>(null);
+  /* Область выбора оттенка пряжи: только текущая линейка или весь каталог
+     (кросс-библиотечный подбор с префиксами линеек). */
+  const [yarnLineScope, setYarnLineScope] = useState<'current' | 'all'>('current');
   /** Показывать на холсте цвета выбранной пряжи вместо цветов эскиза. */
   const [useYarnColors, setUseYarnColors] = useState(true);
   /** Ручные HEX-цвета по id палитры (палитровый колор-пикер). */
   const [customYarnColors, setCustomYarnColors] = useState<Record<number, string>>({});
-  /** Порог подавления шума краёв JPG, мм² (0 — выключено). */
-  const [despeckleMm2, setDespeckleMm2] = useState(8);
-  /** Число итераций сглаживания переходов градиента, 0–5. */
-  const [smoothPasses, setSmoothPasses] = useState(2);
+
+  /* ---- Векторная трассировка VektorLab (движок vektor) ---- */
+  /** Параметры трассировки: билилатерал, суперсемплирование, кривые, топология. */
+  const [traceSettings, setTraceSettings] = useState<VektorTraceSettings>(
+    DEFAULT_VEKTOR_TRACE_SETTINGS,
+  );
+  /** Сырой векторный документ трассировки (координаты предобработанного растра). */
+  const [traceVectorDoc, setTraceVectorDoc] = useState<VectorDocument | null>(null);
+  /** Единый контурный документ трассировки: одна Безье-цепь на границу цветов. */
+  const [traceContourVectorDoc, setTraceContourVectorDoc] = useState<VectorDocument | null>(null);
+  /** Контуры трассировки (полилинии из кривых Безье) в координатах рабочего изображения. */
+  const [traceContours, setTraceContours] = useState<ContourPath[] | null>(null);
+  /** Отчёт анализа сложности: считается в фоновом воркере. */
+  const [complexityReport, setComplexityReport] = useState<ComplexityReport | null>(null);
+  /** Идёт фоновая обработка (трассировка или анализ сложности). */
+  const [traceBusy, setTraceBusy] = useState(false);
+  /** Режим пипетки: добавление оттенка с оригинала или удаление цвета. */
+  const [eyedropperMode, setEyedropperMode] = useState<'add' | 'remove'>('add');
+  /** Дебаунс параметров трассировки: тяжёлый переразбор не дёргает слайдер. */
+  const [traceSettingsStable, setTraceSettingsStable] = useState<VektorTraceSettings>(
+    DEFAULT_VEKTOR_TRACE_SETTINGS,
+  );
 
   /* ---- Контуры и анализ сложности (Этап 3) ---- */
   /** Ширина строчки пистолета, мм. */
   const [gunWidthMm, setGunWidthMm] = useState(5);
   /** Минимальная площадь мелкой детали, мм². */
   const [minIslandAreaMm2, setMinIslandAreaMm2] = useState(120);
-  /** Сглаживание контуров (итерации Чайкина), 0..5. */
-  const [contourSmoothing, setContourSmoothing] = useState(2);
   /** Толщина линий контура для режима «Контуры», px. */
   const [lineThicknessPx, setLineThicknessPx] = useState(2);
   /** Инверсия контуров: белые линии на чёрном (для проектора). */
@@ -551,6 +710,45 @@ export default function App(): ReactElement {
     return () => window.clearTimeout(timer);
   }, [colorCount]);
 
+  /* Дебаунс настроек VektorLab: трассировка запускается после паузы в 300 мс.
+     Если значения не изменились, идентичность состояния сохраняется — иначе
+     эффект трассировки получил бы новый объект и перезапустился бы зря. */
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setTraceSettingsStable((previous) =>
+        sameTraceSettings(previous, traceSettings) ? previous : traceSettings,
+      );
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [traceSettings]);
+
+  /* ---- Фоновый воркер трассировки VektorLab ---- */
+  /* Один воркер на всё приложение: тяжёлые проходы (трассировка, слияние
+     палитры, анализ сложности) выполняются вне основного потока, а индикатор
+     «Обработка...» отражает наличие выполняемых или отложенных заданий.
+     Эффект объявлен раньше эффектов трассировки и сложности: к моменту их
+     запуска клиент уже создан. */
+  const traceClientRef = useRef<TraceWorkerClient | null>(null);
+  /** Режим выполнения заданий (Web Worker / основной поток) — для отладки. */
+  const [workerMode, setWorkerMode] = useState<WorkerMode>('worker');
+  /** Панель отладки развёрнута. */
+  const [debugOpen, setDebugOpen] = useState(false);
+
+  useEffect(() => {
+    installDebugErrorHandlers();
+    const client = new TraceWorkerClient({
+      onBusyChange: setTraceBusy,
+      onLog: (entry) => debugLog(entry.source, entry.level, entry.message, entry.durationMs),
+      onModeChange: setWorkerMode,
+    });
+    setWorkerMode(client.mode);
+    traceClientRef.current = client;
+    return () => {
+      client.dispose();
+      traceClientRef.current = null;
+    };
+  }, []);
+
   /* ---- Старт: настройки, каталог и список проектов ---- */
   useEffect(() => {
     let cancelled = false;
@@ -574,7 +772,12 @@ export default function App(): ReactElement {
 
       try {
         const loadedCatalog = await loadCatalog();
-        if (!cancelled && loadedCatalog) setCatalog(loadedCatalog);
+        if (!cancelled && loadedCatalog) {
+          /* Автодополнение стандартного каталога Пехорки до 271 оттенка:
+             добавляются только недостающие позиции, правки пользователя
+             (цены, названия, ссылки) сохраняются. */
+          setCatalog(mergeMissingShades(loadedCatalog, PEKHORKA_CATALOG).catalog);
+        }
       } catch {
         // Каталог недоступен — работаем со стартовым справочником из пакета.
       }
@@ -611,13 +814,31 @@ export default function App(): ReactElement {
     void persistSettings(next);
   }
 
+  /** Точечное обновление параметров векторной трассировки VektorLab. */
+  function updateTraceSetting<K extends keyof VektorTraceSettings>(
+    key: K,
+    value: VektorTraceSettings[K],
+  ): void {
+    setTraceSettings((previous) => ({ ...previous, [key]: value }));
+  }
+
   /* ---- Пересчёт маски при смене эскиза / режима / чувствительности ---- */
   useEffect(() => {
     if (!prepared) {
+      historyRestoringMaskRef.current = false;
       setMask(null);
       return;
     }
+    if (historyRestoringMaskRef.current) {
+      historyRestoringMaskRef.current = false;
+      return;
+    }
     setMask(createRugMask(prepared, backgroundMode, tolerance));
+    debugLog(
+      'ui',
+      'info',
+      `Фон: режим «${backgroundMode}», чувствительность ${tolerance} — маска пересчитана`,
+    );
   }, [prepared, backgroundMode, tolerance]);
 
   /* ---- Геометрия по маске ---- */
@@ -692,78 +913,90 @@ export default function App(): ReactElement {
     }));
   }, [guideSettings, widthCm, heightCm, prepared, bbox]);
 
-  /* ---- Квантизация и автослияние похожих оттенков ---- */
+  /* ---- Векторная трассировка VektorLab: палитра, карта цветов, слои ---- */
+  /* Габариты ковра нужны мосту только для метрик площадей палитры (они
+     пересчитываются заново при показе), поэтому ре-трассировка при вводе
+     размеров не запускается — значения читаются из ссылки. */
+  const traceGeometryRef = useRef({ widthCm: 0, heightCm: 0, bbox: null as BoundingBox | null });
+  traceGeometryRef.current = { widthCm: widthCm ?? 0, heightCm: heightCm ?? 0, bbox };
+
+  /* Тяжёлая трассировка выполняется в фоновом воркере: debounce 200 мс
+     после последнего изменения (клик «Волшебной палочкой», ползунки,
+     маска). Результат применяется, только пока эффект не перезапущен:
+     локальный флаг `cancelled` обнуляется при каждой смене зависимостей,
+     а сам клиент дополнительно возвращает `stale` для отброшенных задач.
+     Сравнение с внутренним `requestId` клиента не используется — счётчики
+     у App и TraceWorkerClient разные. */
   useEffect(() => {
+    const client = traceClientRef.current;
     if (!prepared || !mask || !baseMetrics) {
       setPaletteState(null);
       setColorMapState(null);
+      setTraceVectorDoc(null);
+      setTraceContourVectorDoc(null);
+      setTraceContours(null);
       return;
     }
-    const base = quantizeColors({
-      imageData: prepared.imageData,
-      width: prepared.width,
-      height: prepared.height,
-      mask,
-      colorCount: colorCountStable,
-      metrics: baseMetrics,
-    });
-    const merged = mergeSimilarColors(base.palette, base.colorMap, mergeThreshold, baseMetrics);
-    setPaletteState(merged.palette);
-    setColorMapState(merged.colorMap);
-  }, [prepared, mask, colorCountStable, mergeThreshold, paletteVersion, baseMetrics]);
-
-  /* ---- Сглаживание переходов градиента + подавление шума краёв JPG ---- */
-  /* Мажоритарный фильтр 3×3 (smoothColorTransitions) выравнивает «лесенки»
-     градиента строго внутри маски ковра, затем связные пятна мельче порога
-     заменяются доминирующим соседом (despeckleColorMap). Порог в мм²
-     переводится в пиксели через масштаб рабочего изображения
-     (pxPerMm = ширина в px / ширина эскиза в мм); палитра пересчитывается
-     плавно при движении ползунков, контуры и сложность обновляются каскадом. */
-  const despeckled = useMemo<{ palette: PaletteColor[] | null; colorMap: Int16Array | null }>(() => {
-    if (
-      (smoothPasses <= 0 && despeckleMm2 <= 0) ||
-      !paletteState ||
-      !colorMapState ||
-      !prepared ||
-      !mask ||
-      !baseMetrics
-    ) {
-      return { palette: paletteState, colorMap: colorMapState };
-    }
-
-    let colorMap = colorMapState;
-    if (smoothPasses > 0) {
-      colorMap = smoothColorTransitions(
-        colorMap,
-        mask,
-        prepared.width,
-        prepared.height,
-        smoothPasses,
-      );
-    }
-    if (despeckleMm2 > 0 && geometry) {
-      const pxPerMm = prepared.width / Math.max(1e-6, geometry.sketchWidthCm * 10);
-      const minSpecklePx = Math.max(2, Math.round(despeckleMm2 * pxPerMm * pxPerMm));
-      colorMap = despeckleColorMap(colorMap, mask, prepared.width, prepared.height, minSpecklePx);
-    }
-
-    const palette = recountPaletteFromColorMap(paletteState, colorMap, baseMetrics);
-    return { palette, colorMap };
+    if (!client) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      const geometry = traceGeometryRef.current;
+      void client
+        .requestTrace({
+          imageData: prepared.imageData,
+          rugMask: mask,
+          widthCm: geometry.widthCm,
+          heightCm: geometry.heightCm,
+          boundingBox: geometry.bbox,
+          settings: traceSettingsStable,
+          colorCount: colorCountStable,
+          mergeThreshold,
+          baseMetrics,
+        })
+        .then((outcome) => {
+          // Эффект перезапущен или воркер размонтирован — состояние не трогаем.
+          if (cancelled || traceClientRef.current !== client) return;
+          if (outcome.status === 'error') {
+            console.error('Ошибка трассировки:', outcome.error);
+            return;
+          }
+          if (outcome.status !== 'ok') return;
+          setPaletteState(outcome.value.palette);
+          setColorMapState(outcome.value.colorMap);
+          setTraceVectorDoc(outcome.value.vectorDoc);
+          setTraceContourVectorDoc(outcome.value.contourVectorDoc);
+          setTraceContours(outcome.value.contours);
+        });
+    }, 200);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, [
-    smoothPasses,
-    despeckleMm2,
-    paletteState,
-    colorMapState,
     prepared,
     mask,
-    geometry,
+    traceSettingsStable,
+    colorCountStable,
+    mergeThreshold,
+    paletteVersion,
     baseMetrics,
   ]);
 
-  /** Активная палитра (после подавления шума) — источник для процентов и площадей. */
-  const activePalette = despeckled.palette;
-  /** Активная карта цветов (после подавления шума) — для холста и анализа. */
-  const activeColorMap = despeckled.colorMap;
+  /* ---- Активные палитра и карта цветов ---- */
+  /* Шум, границы и градиенты гладит сам движок VektorLab (bilateral,
+     despeckle, порог деталей) внутри фонового воркера, поэтому результат
+     берётся напрямую из трассировки — без дублирующих проходов
+     мажоритарного фильтра и подавления шума по рабочему растр 1000×1000. */
+  const activePalette = paletteState;
+  const activeColorMap = colorMapState;
+
+  /* Длина контуров трассировки, м — входная метрика анализа сложности. */
+  const totalContourMeters = useMemo(() => {
+    if (!traceContours || traceContours.length === 0) return 0;
+    let totalMm = 0;
+    for (const contour of traceContours) totalMm += contour.lengthMm;
+    return totalMm / 1000;
+  }, [traceContours]);
 
   /* Палитра для отображения: проценты и площади пересчитываются под текущие размеры ковра. */
   const displayPalette = useMemo<PaletteColor[] | null>(() => {
@@ -775,52 +1008,69 @@ export default function App(): ReactElement {
   const highlightColor = hoverColor ?? pinnedColor;
 
   /* ---- Контуры эскиза (Этап 3) ---- */
-  const contourResult = useMemo(() => {
-    if (!prepared || !activeColorMap || !mask || !bbox || widthCm === null || heightCm === null) {
-      return null;
-    }
-    return extractContours({
-      width: prepared.width,
-      height: prepared.height,
-      colorMap: activeColorMap,
-      rugMask: mask,
-      widthCm,
-      heightCm,
-      boundingBox: bbox,
-      smoothing: contourSmoothing,
-      filterShort: true,
-      minContourLengthMm: 4,
-      lineThicknessPx,
-    });
-  }, [prepared, activeColorMap, mask, bbox, widthCm, heightCm, contourSmoothing, lineThicknessPx]);
+  /* Полилинии берутся из трассировки VektorLab: мост дискретизирует кривые
+     Безье в координатах рабочего изображения. Отдельный пиксельный проход
+     extractContours по растр 1000×1000 убран — он дублировал готовые контуры
+     и занимал основной поток. */
 
   /* ---- Анализ сложности (Этап 3) ---- */
-  const complexityReport = useMemo<ComplexityReport | null>(() => {
-    if (!prepared || !activeColorMap || !mask || !bbox || widthCm === null || heightCm === null) {
-      return null;
+  /* Считается в фоновом воркере по актуальной карте цветов: основной поток
+     не блокируется. Локальный флаг `cancelled` отбрасывает результат, если
+     эффект уже перезапущен (новая трассировка, новые размеры, новый порог),
+     а клиент сам помечает отложенное задание как `stale`. */
+  useEffect(() => {
+    const client = traceClientRef.current;
+    if (!prepared || !mask || !activeColorMap || widthCm === null || heightCm === null) {
+      setComplexityReport(null);
+      return;
     }
-    return analyzeComplexity({
-      colorMap: activeColorMap,
-      rugMask: mask,
-      width: prepared.width,
-      height: prepared.height,
-      widthCm,
-      heightCm,
-      boundingBox: bbox,
-      paletteColorCount: activePalette ? activePalette.length : 0,
-      totalContourMeters: contourResult ? contourResult.totalContourMeters : 0,
-      gunWidthMm,
-      minIslandAreaMm2,
-    });
+    if (!client) return;
+    let cancelled = false;
+    const startedAt = Date.now();
+    void client
+      .requestComplexity({
+        colorMap: activeColorMap,
+        rugMask: mask,
+        width: prepared.width,
+        height: prepared.height,
+        widthCm,
+        heightCm,
+        boundingBox: bbox,
+        paletteColorCount: activePalette ? activePalette.length : 0,
+        totalContourMeters,
+        gunWidthMm,
+        minIslandAreaMm2,
+      })
+      .then((outcome) => {
+        if (cancelled || traceClientRef.current !== client) return;
+        if (outcome.status === 'error') {
+          console.error('Ошибка анализа сложности:', outcome.error);
+          return;
+        }
+        if (outcome.status === 'stale') {
+          debugLog('trace', 'info', 'Анализ сложности: отменён (устарел)');
+          return;
+        }
+        setComplexityReport(outcome.value);
+        debugLog(
+          'trace',
+          'info',
+          `Анализ сложности: пересчитан (индекс ${outcome.value.complexityIndex.toFixed(1)})`,
+          Date.now() - startedAt,
+        );
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [
     prepared,
-    activeColorMap,
     mask,
+    activeColorMap,
     bbox,
     widthCm,
     heightCm,
     activePalette,
-    contourResult,
+    totalContourMeters,
     gunWidthMm,
     minIslandAreaMm2,
   ]);
@@ -831,17 +1081,44 @@ export default function App(): ReactElement {
     return byId ?? catalog.lines[0] ?? null;
   }, [catalog, settings.selectedLineId]);
 
+  /* Опции оттенков для выпадающего списка: текущая линейка или весь каталог.
+     Кросс-библиотечные строки получают префикс линейки, цену в выбранной
+     валюте и подсказку «где купить в РБ» (группа оттенка). */
+  const shadeOptions = useMemo<ColorSelectDropdownOption[]>(() => {
+    const lines = yarnLineScope === 'all' ? catalog.lines : selectedLine ? [selectedLine] : [];
+    const options: ColorSelectDropdownOption[] = [];
+    for (const line of lines) {
+      const prefix = yarnLinePrefix(line.name);
+      for (const shade of line.shades) {
+        const crossLine = selectedLine !== null && line.id !== selectedLine.id;
+        const parts: string[] = [];
+        if (crossLine) parts.push(line.name);
+        parts.push(formatMoney(shade.priceByn, settings.currency, settings.exchangeRates));
+        if (crossLine && shade.group) parts.push(shade.group);
+        options.push({
+          id: shade.id,
+          color: shade.hex,
+          label: `№${shade.number} ${shade.name}`,
+          badge: yarnLineScope === 'all' || crossLine ? prefix : undefined,
+          sublabel: parts.join(' · '),
+        });
+      }
+    }
+    return options;
+  }, [catalog, selectedLine, yarnLineScope, settings.currency, settings.exchangeRates]);
+
   const yarnMatches = useMemo<YarnMatch[] | null>(() => {
     if (!displayPalette || !selectedLine || selectedLine.shades.length === 0) return null;
     const auto = matchColorsToYarn(displayPalette, selectedLine.shades);
     if (auto.length !== displayPalette.length) return null;
     return auto.map((match) => {
       const override = yarnOverrides[match.colorId];
-      const valid =
-        override !== undefined && selectedLine.shades.some((shade) => shade.id === override);
+      /* Ручной оттенок может принадлежать любой линейке каталога —
+         смета и закупка считают его глобально (кросс-библиотечный выбор). */
+      const valid = override !== undefined && findShade(catalog, override) !== null;
       return valid && override ? { ...match, shadeId: override } : match;
     });
-  }, [displayPalette, selectedLine, yarnOverrides]);
+  }, [displayPalette, selectedLine, yarnOverrides, catalog]);
 
   /* HEX-коды оттенков по id цвета: цвет выбранного оттенка пряжи для холста. */
   const shadeHexByColorId = useMemo<Record<number, string>>(() => {
@@ -867,6 +1144,72 @@ export default function App(): ReactElement {
       useYarnColors,
     });
   }, [activePalette, shadeHexByColorId, customYarnColors, useYarnColors]);
+
+  /* ---- Слои vectorDoc в координатах рабочего изображения ---- */
+  /* Документ трассировки задан в пикселях предобработанного растра
+     (суперсемплирование), поэтому масштабируется до рабочего размера.
+     Цвета слоёв привязываются к актуальной палитре по ближайшему ΔE:
+     так ручные слияния, удаления и подбор пряжи не рассинхронизируют
+     слои с цветами, а id слоя перенумеровывается в пространство id палитры,
+     чтобы подсветка холста совпадала с подсветкой растра. */
+  const displayVectorDoc = useMemo<VectorDocument | null>(() => {
+    if (!traceVectorDoc || !prepared || !activePalette || activePalette.length === 0) return null;
+    if (traceVectorDoc.width <= 0 || traceVectorDoc.height <= 0) return null;
+
+    const scaled = scaleVectorDocument(
+      traceVectorDoc,
+      prepared.width / traceVectorDoc.width,
+      prepared.height / traceVectorDoc.height,
+    );
+    const displayHexMap = buildDisplayHexMap(
+      activePalette,
+      shadeHexByColorId,
+      customYarnColors,
+      useYarnColors,
+    );
+
+    const layerPalette: PaletteColor[] = [];
+    const displayMap: Record<number, string> = {};
+    const layers = scaled.layers.map((layer, index) => {
+      const suffix = layer.id.split('-').pop() ?? '';
+      const isColorLayer = /^\d+$/.test(suffix);
+      const nearest = isColorLayer ? nearestPaletteIndexByHex(layer.color, activePalette) : 0;
+      const target = activePalette[nearest];
+      layerPalette[index] = target;
+      displayMap[index] = isColorLayer
+        ? (displayHexMap[target.id] ?? target.hex)
+        : layer.color;
+      return isColorLayer ? { ...layer, id: `layer-${nearest}` } : layer;
+    });
+
+    return recolorVectorDocument({ ...scaled, layers }, layerPalette, displayMap);
+  }, [traceVectorDoc, prepared, activePalette, shadeHexByColorId, customYarnColors, useYarnColors]);
+
+  /* ---- Контурный документ в координатах рабочего изображения ---- */
+  /* Одна Безье-цепь на границу двух цветов — рисуется в режиме «Контуры»
+     и служит источником для SVG-экспорта контуров. Масштабируется до
+     размера рабочего изображения тем же правилом, что и displayVectorDoc;
+     id слоёв перенумеровываются в пространство id палитры, чтобы
+     подсветка совпадала с подсветкой растра. */
+  const displayContourVectorDoc = useMemo<VectorDocument | null>(() => {
+    if (!traceContourVectorDoc || !prepared || !activePalette || activePalette.length === 0) {
+      return null;
+    }
+    if (traceContourVectorDoc.width <= 0 || traceContourVectorDoc.height <= 0) return null;
+
+    const scaled = scaleVectorDocument(
+      traceContourVectorDoc,
+      prepared.width / traceContourVectorDoc.width,
+      prepared.height / traceContourVectorDoc.height,
+    );
+    const layers = scaled.layers.map((layer) => {
+      const suffix = layer.id.split('-').pop() ?? '';
+      if (!/^\d+$/.test(suffix)) return layer;
+      const nearest = nearestPaletteIndexByHex(layer.color, activePalette);
+      return { ...layer, id: `layer-${nearest}` };
+    });
+    return { ...scaled, layers };
+  }, [traceContourVectorDoc, prepared, activePalette]);
 
   /* ---- Смета: пряжа, материалы, труд, наценка (Этап 4) ---- */
   const estimate = useMemo<EstimateResult | null>(() => {
@@ -931,7 +1274,10 @@ export default function App(): ReactElement {
       setLoadError(null);
       setFileName(file.name);
       setPrepared(image);
-      // Новый эскиз — новая смета: сбрасываем проект и ручные подборы пряжи.
+      // Новый эскиз — новая история и смета: сбрасываем проект и ручные подборы пряжи.
+      setHistoryPast([]);
+      setHistoryFuture([]);
+      historyRestoringMaskRef.current = false;
       currentProjectIdRef.current = null;
       projectCreatedAtRef.current = null;
       setYarnOverrides({});
@@ -971,9 +1317,79 @@ export default function App(): ReactElement {
     }
   }
 
+  /* ---- История Undo/Redo ---- */
+  function captureHistorySnapshot(): HistorySnapshot {
+    return {
+      mask: mask ? new Uint8Array(mask) : null,
+      backgroundMode,
+      tolerance,
+      traceSettings: cloneTraceSettings(traceSettings),
+      colorCount,
+      mergeThreshold,
+      yarnOverrides: { ...yarnOverrides },
+      customYarnColors: { ...customYarnColors },
+      paletteVersion,
+    };
+  }
+
+  /** Фиксирует текущее состояние в past и очищает future (новая ветка действий). */
+  function pushHistory(): void {
+    const snapshot = captureHistorySnapshot();
+    setHistoryPast((previous) => {
+      const next = [...previous, snapshot];
+      return next.length > HISTORY_LIMIT ? next.slice(next.length - HISTORY_LIMIT) : next;
+    });
+    setHistoryFuture([]);
+  }
+
+  function applyHistorySnapshot(snapshot: HistorySnapshot): void {
+    const maskSourceChanged =
+      snapshot.backgroundMode !== backgroundMode || snapshot.tolerance !== tolerance;
+    if (maskSourceChanged) {
+      historyRestoringMaskRef.current = true;
+    }
+    setMask(snapshot.mask ? new Uint8Array(snapshot.mask) : null);
+    setBackgroundMode(snapshot.backgroundMode);
+    setTolerance(snapshot.tolerance);
+    const nextSettings = cloneTraceSettings(snapshot.traceSettings);
+    setTraceSettings(nextSettings);
+    setTraceSettingsStable(nextSettings);
+    setColorCount(snapshot.colorCount);
+    setColorCountStable(snapshot.colorCount);
+    setMergeThreshold(snapshot.mergeThreshold);
+    setYarnOverrides({ ...snapshot.yarnOverrides });
+    setCustomYarnColors({ ...snapshot.customYarnColors });
+    setPaletteVersion(snapshot.paletteVersion);
+    setPinnedColor(null);
+    setHoverColor(null);
+  }
+
+  function handleUndo(): void {
+    if (historyPast.length === 0) return;
+    const previous = historyPast[historyPast.length - 1];
+    const current = captureHistorySnapshot();
+    setHistoryPast((past) => past.slice(0, -1));
+    setHistoryFuture((future) => [current, ...future].slice(0, HISTORY_LIMIT));
+    applyHistorySnapshot(previous);
+    debugLog('tool', 'info', 'Отменено действие (Ctrl+Z)');
+  }
+
+  function handleRedo(): void {
+    if (historyFuture.length === 0) return;
+    const next = historyFuture[0];
+    const current = captureHistorySnapshot();
+    setHistoryFuture((future) => future.slice(1));
+    setHistoryPast((past) => [...past, current].slice(-HISTORY_LIMIT));
+    applyHistorySnapshot(next);
+    debugLog('tool', 'info', 'Повторено действие (Ctrl+Shift+Z)');
+  }
+
+  historyActionsRef.current = { undo: handleUndo, redo: handleRedo };
+
   /* ---- Инструменты холста ---- */
   function handleResetMask(): void {
     if (!prepared) return;
+    pushHistory();
     setMask(createRugMask(prepared, backgroundMode, tolerance));
   }
 
@@ -984,7 +1400,13 @@ export default function App(): ReactElement {
     const mode: MagicWandMode = mask[index] === 1 ? 'remove' : 'restore';
     const next = new Uint8Array(mask);
     magicWandToggle(prepared.imageData, next, x, y, tolerance, mode);
+    pushHistory();
     setMask(next);
+    debugLog(
+      'tool',
+      'info',
+      `Волшебная палочка: ${mode === 'remove' ? 'удалена область' : 'возвращена область'} на (${x}, ${y}), порог ${tolerance}`,
+    );
   }
 
   /* ---- Операции над палитрой (Этап 2) ---- */
@@ -1007,49 +1429,207 @@ export default function App(): ReactElement {
     setColorMapState(result.colorMap);
   }
 
+  /** Ручная палитра VektorLab как база для операций с цветами. */
+  function currentCustomPaletteBase(): PaletteColorEntry[] {
+    if (traceSettings.customPalette && traceSettings.customPalette.length > 0) {
+      return traceSettings.customPalette.map((entry) => ({ ...entry }));
+    }
+    if (!paletteState) return [];
+    return paletteState.map((color) => ({ hex: color.hex, sensitivity: 50 }));
+  }
+
+  /** Индекс записи ручной палитры, соответствующей id цвета из палитры эскиза. */
+  function customPaletteIndexOf(
+    base: PaletteColorEntry[],
+    colorId: number,
+  ): number {
+    const color =
+      paletteState && colorId >= 0 && colorId < paletteState.length
+        ? paletteState[colorId]
+        : null;
+    if (color) {
+      const byHex = base.findIndex(
+        (entry) => entry.hex.toUpperCase() === color.hex.toUpperCase(),
+      );
+      if (byHex >= 0) return byHex;
+    }
+    return colorId >= 0 && colorId < base.length ? colorId : -1;
+  }
+
   function handleMergeColors(sourceId: number, targetId: number): void {
     if (!paletteState || !colorMapState || !baseMetrics) return;
-    const result = mergeTwoColors(paletteState, colorMapState, sourceId, targetId, baseMetrics);
-    setPaletteState(result.palette);
-    setColorMapState(result.colorMap);
+    if (sourceId === targetId) return;
+    if (!paletteState[sourceId] || !paletteState[targetId]) return;
+    const base = currentCustomPaletteBase();
+    const sourceIndex = customPaletteIndexOf(base, sourceId);
+    const targetIndex = customPaletteIndexOf(base, targetId);
+    if (sourceIndex < 0 || targetIndex < 0 || sourceIndex === targetIndex) return;
+    if (base.length < 2) return;
+
+    /* Смешанный цвет source→target считаем по тем же весам Lab, что и раньше,
+       чтобы слияние сохраняло визуальный результат. */
+    const merged = mergeTwoColors(paletteState, colorMapState, sourceId, targetId, baseMetrics);
+    const mergedId = targetId > sourceId ? targetId - 1 : targetId;
+    const mergedHex = merged.palette[mergedId]?.hex ?? paletteState[targetId].hex;
+
+    const targetAfterRemoval =
+      sourceIndex < targetIndex ? targetIndex - 1 : targetIndex;
+    const nextPalette = base
+      .filter((_, position) => position !== sourceIndex)
+      .map((entry, position) =>
+        position === targetAfterRemoval
+          ? { ...entry, hex: mergedHex.toUpperCase() }
+          : entry,
+      );
+
+    /* Пересчёт идёт через ручную палитру: вектор и карта цветов
+       перестраиваются, пиксели уходят ближайшему цвету, дыр не возникает. */
+    applyCustomPalette(nextPalette);
     setPinnedColor((current) => (current === sourceId ? targetId : current));
     setHoverColor(null);
+    debugLog('tool', 'info', `Слияние цветов: ${sourceId} → ${targetId}`);
   }
 
   function handleRemoveColor(colorId: number): void {
-    if (!paletteState || !colorMapState || !baseMetrics) return;
-    const result = removeColorAndReassign(paletteState, colorMapState, colorId, baseMetrics);
-    setPaletteState(result.palette);
-    setColorMapState(result.colorMap);
+    if (!paletteState || !baseMetrics) return;
+    if (paletteState.length < 2) return;
+    const base = currentCustomPaletteBase();
+    const index = customPaletteIndexOf(base, colorId);
+    if (index < 0 || base.length < 2) return;
+    const nextPalette = base.filter((_, position) => position !== index);
+    if (nextPalette.length === 0) return;
+
+    /* Удаление через ручную палитру VektorLab: пиксели удалённого цвета
+       переназначаются ближайшему оставшемуся, вектор перестраивается. */
+    applyCustomPalette(nextPalette);
     setPinnedColor((current) => (current === colorId ? null : current));
     setHoverColor(null);
+    debugLog('tool', 'info', `Удаление цвета: id ${colorId}`);
   }
 
-  /** Пипетка: берём цвет пикселя оригинала и добавляем его в палитру как закреплённый. */
-  function handleEyedropperClick(x: number, y: number): void {
-    if (!prepared) return;
-    const context = paletteContext();
-    if (!context || !paletteState || !colorMapState || !mask) return;
+  /** Применяет ручную палитру VektorLab (`customPalette`) и сразу перестраивает
+      вектор: настройки кладутся и в дебаунс-состояние, чтобы не ждать 300 мс. */
+  function applyCustomPalette(nextPalette: PaletteColorEntry[]): void {
+    if (nextPalette.length === 0) return;
+    pushHistory();
+    const nextSettings: VektorTraceSettings = {
+      ...traceSettings,
+      autoColorCount: false,
+      colorCount: nextPalette.length,
+      customPalette: nextPalette,
+    };
+    setTraceSettings(nextSettings);
+    setTraceSettingsStable(nextSettings);
+    setColorCount(nextPalette.length);
+    setColorCountStable(nextPalette.length);
+    setYarnOverrides({});
+    setCustomYarnColors({});
+    setPinnedColor(null);
+    setHoverColor(null);
+    debugLog(
+      'tool',
+      'info',
+      `Ручная палитра VektorLab — ${nextPalette.length} цвет(ов), вектор перестраивается`,
+    );
+  }
+
+  /** Пипетка связана с ручной палитрой движка VektorLab (`customPalette`):
+      клик «+ Добавить с оригинала» закрепляет оттенок (близкий оттенок
+      получает запас чувствительности, иначе добавляется новый), а
+      «− Удалить цвет» (или Alt+клик) убирает оттенок из палитры. После
+      любого изменения `autoColorCount` выключается и вектор перестраивается
+      заново — уже с этой палитрой. */
+  function handleEyedropperClick(x: number, y: number, removeMode = false): void {
+    if (!prepared || !mask) return;
     if (x < 0 || y < 0 || x >= prepared.width || y >= prepared.height) return;
     const index = y * prepared.width + x;
     if (mask[index] !== 1) return;
-    const data = context.imageData.data;
-    const rgb: Rgb = { r: data[index * 4], g: data[index * 4 + 1], b: data[index * 4 + 2] };
-    const result = addColorFromSample(rgb, paletteState, colorMapState, context);
-    if (result.palette.length !== paletteState.length) {
-      setPaletteState(result.palette);
-      setColorMapState(result.colorMap);
-      setPinnedColor(result.palette.length - 1);
+
+    const data = prepared.imageData.data;
+    const off = index * 4;
+    const rgb: Rgb = { r: data[off], g: data[off + 1], b: data[off + 2] };
+    const sampledHex = rgbToHex(rgb.r, rgb.g, rgb.b);
+    debugLog(
+      'tool',
+      'info',
+      `Пипетка ${removeMode ? '«− Удалить цвет»' : '«+ Добавить с оригинала»'}: ${sampledHex} на (${x}, ${y})`,
+    );
+
+    /* База: ручная палитра VektorLab, иначе текущая палитра трассировки. */
+    const base: PaletteColorEntry[] =
+      traceSettings.customPalette && traceSettings.customPalette.length > 0
+        ? traceSettings.customPalette
+        : paletteState
+          ? paletteState.map((color) => ({ hex: color.hex, sensitivity: 50 }))
+          : [];
+    if (base.length === 0) return;
+
+    const nearest = nearestCustomEntry(base, rgb, traceSettings.globalColorSensitivity);
+
+    if (removeMode) {
+      if (base.length < 2) {
+        debugLog('tool', 'warn', 'Пипетка: удаление отключено — в палитре меньше двух цветов');
+        return;
+      }
+
+      /* Цвет под курсором: сначала по colorMap квантизации, затем
+         hit-test слоёв векторного документа (сверху вниз), и только
+         потом — ближайший оттенок палитры как запасной вариант. */
+      let targetIndex = -1;
+      if (activeColorMap && activeColorMap.length === prepared.width * prepared.height) {
+        const colorId = activeColorMap[index];
+        if (colorId >= 0 && colorId < base.length) targetIndex = colorId;
+      }
+      if (targetIndex < 0 && displayVectorDoc) {
+        targetIndex = hitTestVectorColorIndex(displayVectorDoc, x, y);
+      }
+      if (targetIndex < 0) {
+        const fallback = nearestCustomEntry(base, rgb, traceSettings.globalColorSensitivity);
+        if (fallback.index < 0) return;
+        targetIndex = fallback.index;
+      }
+
+      const removedHex = base[targetIndex]?.hex ?? '?';
+      applyCustomPalette(base.filter((_, position) => position !== targetIndex));
+      debugLog('tool', 'info', `Пипетка: удалён цвет ${removedHex} (индекс ${targetIndex})`);
+      return;
     }
+
+    /* Оттенок уже близок к существующему цвету — поднимаем ему
+       чувствительность захвата (как в VektorLab), иначе добавляем новый. */
+    const closeEnough = nearest.index >= 0 && nearest.distSq < EYEDROPPER_DUPLICATE_DIST_SQ;
+    const nextPalette: PaletteColorEntry[] = closeEnough
+      ? base.map((entry, position) =>
+          position === nearest.index
+            ? {
+                hex: sampledHex,
+                sensitivity: Math.min(100, Math.max(60, entry.sensitivity + 16)),
+              }
+            : entry,
+        )
+      : [...base, { hex: sampledHex, sensitivity: 62 }];
+    applyCustomPalette(nextPalette);
   }
 
-  /** Сброс ручных правок: полная переквализация палитры. */
+  /** Закрывает пипетку: снимает режим удаления и возвращает «Руку». */
+  function handleCloseEyedropper(): void {
+    setEyedropperMode('add');
+    setTool('hand');
+  }
+
+  /** Сброс ручных правок: полная переквализация палитры (ручная палитра
+      VektorLab, собранная пипеткой, тоже сбрасывается). */
   function handleRecalculatePalette(): void {
+    pushHistory();
     setPinnedColor(null);
     setHoverColor(null);
     setYarnOverrides({});
     setCustomYarnColors({});
+    setTraceSettings((previous) =>
+      previous.customPalette === null ? previous : { ...previous, customPalette: null },
+    );
     setPaletteVersion((version) => version + 1);
+    debugLog('tool', 'info', 'Палитра: сброшены ручные правки, запущена переквализация');
   }
 
   /* ---- Проекты: сохранение / открытие / удаление (Этап 4) ---- */
@@ -1106,7 +1686,6 @@ export default function App(): ReactElement {
         backgroundMode,
         gunWidthMm,
         minIslandAreaMm2,
-        contourSmoothing,
         lineThicknessPx,
         invertContours,
         isMirrored,
@@ -1144,13 +1723,15 @@ export default function App(): ReactElement {
     setBackgroundMode(project.restore.backgroundMode);
     setGunWidthMm(project.restore.gunWidthMm);
     setMinIslandAreaMm2(project.restore.minIslandAreaMm2);
-    setContourSmoothing(project.restore.contourSmoothing);
     setLineThicknessPx(project.restore.lineThicknessPx);
     setInvertContours(project.restore.invertContours);
     setIsMirrored(!!project.restore.isMirrored);
     setYarnOverrides(project.restore.yarnOverrides ?? {});
     setPinnedColor(null);
     setHoverColor(null);
+    setHistoryPast([]);
+    setHistoryFuture([]);
+    historyRestoringMaskRef.current = false;
     currentProjectIdRef.current = project.id;
     projectCreatedAtRef.current = project.createdAt;
     setProjectName(project.name);
@@ -1183,13 +1764,53 @@ export default function App(): ReactElement {
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && isProjectorMode) {
+      if (e.key !== 'Escape') return;
+      if (isProjectorMode) {
         setIsProjectorMode(false);
+        return;
       }
+      // Esc закрывает пипетку и возвращает «Руку».
+      if (tool === 'eyedropper') handleCloseEyedropper();
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isProjectorMode]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isProjectorMode, tool]);
+
+  /* Глобальные горячие клавиши Undo/Redo (Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z,
+     Ctrl/Cmd+Y) — независимо от раскладки (e.code + кириллическая буква).
+     В текстовых полях и select не перехватываем. */
+  useEffect(() => {
+    const handleHistoryKeyDown = (e: KeyboardEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      const target = e.target;
+      if (target instanceof HTMLElement) {
+        const tag = target.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+        if (target.isContentEditable) return;
+      }
+      const lower = e.key.toLowerCase();
+      const isZ = e.code === 'KeyZ' || lower === 'z' || lower === 'я';
+      const isY = e.code === 'KeyY' || lower === 'y' || lower === 'н';
+      if (isZ && !e.shiftKey) {
+        e.preventDefault();
+        historyActionsRef.current.undo();
+      } else if ((isZ && e.shiftKey) || isY) {
+        e.preventDefault();
+        historyActionsRef.current.redo();
+      }
+    };
+    window.addEventListener('keydown', handleHistoryKeyDown);
+    return () => window.removeEventListener('keydown', handleHistoryKeyDown);
+  }, []);
+
+  /* Журнал отладки: версия буфера нужна только для красного счётчика ошибок
+     в шапке — сам список событий подписывается внутри DebugPanel. */
+  const debugVersion = useSyncExternalStore(subscribeDebugLog, getDebugVersion, getDebugVersion);
+  const debugErrorCount = useMemo(() => {
+    void debugVersion;
+    return countDebugErrors();
+  }, [debugVersion]);
 
   const symbol = currencySymbol(settings.currency);
   const fmtMoney = (amountByn: number): string =>
@@ -1252,6 +1873,28 @@ export default function App(): ReactElement {
                 : 'Сначала загрузите эскиз'
             }
           />
+          <div className="flex items-center gap-0.5">
+            <button
+              type="button"
+              onClick={handleUndo}
+              disabled={historyPast.length === 0}
+              title="Отменить (Ctrl+Z)"
+              aria-label="Отменить"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-slate-700 bg-slate-800/60 text-slate-300 transition-colors hover:border-slate-600 hover:bg-slate-800 hover:text-slate-100 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <Undo2 className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={handleRedo}
+              disabled={historyFuture.length === 0}
+              title="Повторить (Ctrl+Shift+Z)"
+              aria-label="Повторить"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-slate-700 bg-slate-800/60 text-slate-300 transition-colors hover:border-slate-600 hover:bg-slate-800 hover:text-slate-100 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <Redo2 className="h-4 w-4" />
+            </button>
+          </div>
           <ToolbarButton
             label="Экспорт"
             icon={LayoutGrid}
@@ -1292,6 +1935,26 @@ export default function App(): ReactElement {
               );
             })}
           </div>
+          {/* Отладка: красный счётчик показывает число ошибок в журнале. */}
+          <button
+            type="button"
+            onClick={() => setDebugOpen((open) => !open)}
+            aria-pressed={debugOpen}
+            title="Журнал отладки: задачи воркера, инструменты холста и ошибки"
+            className={`relative inline-flex items-center gap-2 rounded-md border px-3 py-2 text-xs font-medium transition-colors ${
+              debugOpen
+                ? 'border-indigo-500/60 bg-indigo-500/15 text-indigo-300'
+                : 'border-slate-700 bg-slate-800/60 text-slate-300 hover:border-slate-600 hover:bg-slate-800 hover:text-slate-100'
+            }`}
+          >
+            <Bug className="h-3.5 w-3.5" />
+            Отладка
+            {debugErrorCount > 0 ? (
+              <span className="absolute -right-1.5 -top-1.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-red-500 px-1 text-[10px] font-bold leading-none text-white shadow">
+                {debugErrorCount}
+              </span>
+            ) : null}
+          </button>
           <StatusPill status={status} />
         </div>
 
@@ -1352,13 +2015,21 @@ export default function App(): ReactElement {
                   title="Авто (прозрачность / с краёв)"
                   description="Фон удаляется от краёв по цвету или по альфа-каналу"
                   active={backgroundMode === 'auto'}
-                  onClick={() => setBackgroundMode('auto')}
+                  onClick={() => {
+                    if (backgroundMode === 'auto') return;
+                    pushHistory();
+                    setBackgroundMode('auto');
+                  }}
                 />
                 <ModeButton
                   title="Без удаления (весь прямоугольник)"
                   description="Вся картинка считается ковром"
                   active={backgroundMode === 'rectangle'}
-                  onClick={() => setBackgroundMode('rectangle')}
+                  onClick={() => {
+                    if (backgroundMode === 'rectangle') return;
+                    pushHistory();
+                    setBackgroundMode('rectangle');
+                  }}
                 />
               </div>
             </div>
@@ -1371,7 +2042,12 @@ export default function App(): ReactElement {
                 step={1}
                 className="mt-1 w-full accent-indigo-500"
                 value={tolerance}
-                onChange={(e) => setTolerance(Number(e.target.value))}
+                onChange={(e) => {
+                  const value = Number(e.target.value);
+                  if (value === tolerance) return;
+                  pushHistory();
+                  setTolerance(value);
+                }}
               />
             </Field>
 
@@ -1407,9 +2083,20 @@ export default function App(): ReactElement {
                 className="mt-1 w-full accent-indigo-500"
                 value={colorCount}
                 onChange={(e) => {
-                  setColorCount(Number(e.target.value));
+                  const value = Number(e.target.value);
+                  if (value === colorCount) return;
+                  pushHistory();
+                  setColorCount(value);
                   setYarnOverrides({});
                   setCustomYarnColors({});
+                  // Ручное число цветов отменяет авто-подбор и пипеточную
+                  // палитру VektorLab — иначе ползунок был бы бесполезен.
+                  updateTraceSetting('autoColorCount', false);
+                  setTraceSettings((previous) =>
+                    previous.customPalette === null
+                      ? previous
+                      : { ...previous, customPalette: null },
+                  );
                 }}
                 disabled={!prepared}
               />
@@ -1423,44 +2110,24 @@ export default function App(): ReactElement {
                 className="mt-1 w-full accent-indigo-500"
                 value={mergeThreshold}
                 onChange={(e) => {
-                  setMergeThreshold(Number(e.target.value));
+                  const value = Number(e.target.value);
+                  if (value === mergeThreshold) return;
+                  pushHistory();
+                  setMergeThreshold(value);
                   setYarnOverrides({});
                   setCustomYarnColors({});
                 }}
                 disabled={!prepared}
               />
             </Field>
-            <Field label="Сглаживание границ и градиентов" hint={String(smoothPasses)}>
-              <input
-                type="range"
-                min={0}
-                max={5}
-                step={1}
-                className="mt-1 w-full accent-indigo-500"
-                value={smoothPasses}
-                onChange={(e) => setSmoothPasses(Number(e.target.value))}
-                disabled={!prepared}
-              />
-            </Field>
-            <Field label="Подавление шума краёв (мм²)" hint={String(despeckleMm2)}>
-              <input
-                type="range"
-                min={0}
-                max={30}
-                step={1}
-                className="mt-1 w-full accent-indigo-500"
-                value={despeckleMm2}
-                onChange={(e) => setDespeckleMm2(Number(e.target.value))}
-                disabled={!prepared}
-              />
-            </Field>
-
             <div className="space-y-1.5">
               <ToolButton
                 label="Пипетка оттенка"
                 icon={Pipette}
                 active={tool === 'eyedropper'}
-                onClick={() => setTool('eyedropper')}
+                onClick={() =>
+                  setTool(tool === 'eyedropper' ? 'hand' : 'eyedropper')
+                }
               />
               <ToolButton
                 label="+ Добавить оттенок (градиент)"
@@ -1476,10 +2143,208 @@ export default function App(): ReactElement {
 
             <p className="text-[10px] leading-relaxed text-slate-600">
               ΔE = 0 — слияние отключено. «+ Добавить оттенок» разбивает самый неоднородный
-              градиентный участок. Пипеткой кликните по эскизу, чтобы закрепить точный оттенок.
-              Смена числа цветов, ΔE или маски сбрасывает ручные правки палитры.
-              «Сглаживание границ и градиентов» убирает лесенки и шум градиента (0 — выключено),
-              «Подавление шума краёв» сглаживает мелкие JPG-пятна: 0 — выключено.
+              градиентный участок. Пипетка закрепляет оттенок в ручной палитре VektorLab и сразу
+              перестраивает вектор: «+ Добавить» — привязать оттенок, «− Удалить» (Alt+клик) —
+              убрать его. Смена числа цветов, ΔE, маски или параметров VektorLab сбрасывает
+              ручные правки палитры. Шум, границы и градиенты выравниваются внутри трассировки:
+              сила сглаживания Bilateral и «Порог деталей» — в панели VektorLab.
+            </p>
+          </Panel>
+
+          <Panel title="VektorLab: векторная трассировка" icon={Spline}>
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-400">
+              <input
+                type="checkbox"
+                className="h-3.5 w-3.5 accent-indigo-500"
+                checked={traceSettings.autoColorCount}
+                onChange={(event) => updateTraceSetting('autoColorCount', event.target.checked)}
+              />
+              Авто-число цветов
+            </label>
+            <p className="-mt-1 text-[10px] leading-tight text-slate-600">
+              При включённом авто режиме число цветов подбирается по эскизу. Движение ползунка
+              «Количество цветов» переключает на ручной режим и сбрасывает палитру, собранную
+              пипеткой.
+            </p>
+
+            <Field
+              label="Чувствительность цветов"
+              hint={String(traceSettings.globalColorSensitivity)}
+            >
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={1}
+                className="mt-1 w-full accent-indigo-500"
+                value={traceSettings.globalColorSensitivity}
+                onChange={(event) =>
+                  updateTraceSetting('globalColorSensitivity', Number(event.target.value))
+                }
+                disabled={!prepared}
+              />
+            </Field>
+
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-400">
+              <input
+                type="checkbox"
+                className="h-3.5 w-3.5 accent-indigo-500"
+                checked={traceSettings.bilateralFilter}
+                onChange={(event) => updateTraceSetting('bilateralFilter', event.target.checked)}
+              />
+              Сглаживание Bilateral (убирает шум, сохраняя края)
+            </label>
+            <Field
+              label="Сила сглаживания"
+              hint={String(traceSettings.bilateralStrength)}
+            >
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={1}
+                className="mt-1 w-full accent-indigo-500"
+                value={traceSettings.bilateralStrength}
+                onChange={(event) =>
+                  updateTraceSetting('bilateralStrength', Number(event.target.value))
+                }
+                disabled={!prepared || !traceSettings.bilateralFilter}
+              />
+            </Field>
+
+            <Field label="Суперсемплирование">
+              <select
+                className={INPUT_CLS}
+                value={traceSettings.supersampleFactor}
+                onChange={(event) =>
+                  updateTraceSetting(
+                    'supersampleFactor',
+                    Number(event.target.value) as SupersampleFactor,
+                  )
+                }
+                disabled={!prepared}
+              >
+                <option value={1}>1× — без увеличения</option>
+                <option value={2}>2× — чёткие края</option>
+                <option value={4}>4× — максимальная детализация</option>
+              </select>
+            </Field>
+
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-400">
+              <input
+                type="checkbox"
+                className="h-3.5 w-3.5 accent-indigo-500"
+                checked={traceSettings.thinDetailStrokes}
+                onChange={(event) => updateTraceSetting('thinDetailStrokes', event.target.checked)}
+              />
+              Тонкие детали (штрихи и усы)
+            </label>
+            <Field
+              label="Чувствительность тонких деталей"
+              hint={String(traceSettings.thinDetailSensitivity)}
+            >
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={1}
+                className="mt-1 w-full accent-indigo-500"
+                value={traceSettings.thinDetailSensitivity}
+                onChange={(event) =>
+                  updateTraceSetting('thinDetailSensitivity', Number(event.target.value))
+                }
+                disabled={!prepared || !traceSettings.thinDetailStrokes}
+              />
+            </Field>
+
+            <Field label="Режим подгонки кривых">
+              <select
+                className={INPUT_CLS}
+                value={traceSettings.curveMode}
+                onChange={(event) =>
+                  updateTraceSetting('curveMode', event.target.value as CurveFitMode)
+                }
+                disabled={!prepared}
+              >
+                <option value="auto">Аналитика (авто)</option>
+                <option value="smooth">Плавные</option>
+                <option value="tight">Точные</option>
+                <option value="poly">Ломаная</option>
+              </select>
+            </Field>
+
+            <Field
+              label="Упрощение контуров"
+              hint={traceSettings.simplifyTolerance.toFixed(1)}
+            >
+              <input
+                type="range"
+                min={0.3}
+                max={3.5}
+                step={0.1}
+                className="mt-1 w-full accent-indigo-500"
+                value={traceSettings.simplifyTolerance}
+                onChange={(event) =>
+                  updateTraceSetting('simplifyTolerance', Number(event.target.value))
+                }
+                disabled={!prepared}
+              />
+            </Field>
+
+            <label
+              className="flex cursor-pointer items-center gap-2 text-xs text-slate-400"
+              title="Защищает мелкие контрастные элементы (буквы, эмблемы, точки глаз) и редкие акцентные цвета от растворения"
+            >
+              <input
+                type="checkbox"
+                className="h-3.5 w-3.5 accent-indigo-500"
+                checked={traceSettings.preserveSmallDetails}
+                onChange={(event) => updateTraceSetting('preserveSmallDetails', event.target.checked)}
+              />
+              Сохранение мелких логотипов и надписей
+            </label>
+
+            <Field label="Порог деталей (px²)" hint={`${traceSettings.detailThreshold} px²`}>
+              <input
+                type="number"
+                min={2}
+                max={120}
+                step={1}
+                className={INPUT_CLS}
+                value={traceSettings.detailThreshold}
+                title="Контрастные элементы защищены автоматически"
+                onChange={(event) => {
+                  const value = Number(event.target.value);
+                  if (Number.isFinite(value)) {
+                    updateTraceSetting('detailThreshold', clamp(Math.round(value), 2, 120));
+                  }
+                }}
+                disabled={!prepared}
+              />
+            </Field>
+
+            <Field label="Топология слоёв">
+              <select
+                className={INPUT_CLS}
+                value={traceSettings.topologyMode}
+                onChange={(event) =>
+                  updateTraceSetting('topologyMode', event.target.value as LayerTopologyMode)
+                }
+                disabled={!prepared}
+              >
+                <option value="cutout">Общие границы (вырезание)</option>
+                <option value="stacking">Наложение слоёв</option>
+              </select>
+            </Field>
+
+            <p className="text-[10px] leading-relaxed text-slate-600">
+              Эскиз сглаживается, квантуется и трассируется в слои с кривыми Безье:
+              режим «Цвета пряжи» и «Контуры» рисуют гладкий вектор. «Порог деталей»
+              отсекает мелкие участки, «Упрощение контуров» уменьшает число узлов.
+              Трассировка и анализ сложности выполняются в фоновом воркере: ползунки
+              и «Волшебная палочка» остаются отзывчивыми, индикатор «Обработка…»
+              показывает, что расчёт идёт. Смена любого параметра запускает
+              трассировку заново и сбрасывает ручные правки палитры.
             </p>
           </Panel>
 
@@ -1512,24 +2377,12 @@ export default function App(): ReactElement {
                 }}
               />
             </Field>
-            <Field label="Сглаживание контуров" hint={String(contourSmoothing)}>
-              <input
-                type="range"
-                min={0}
-                max={5}
-                step={1}
-                className="mt-1 w-full accent-indigo-500"
-                value={contourSmoothing}
-                onChange={(event) => setContourSmoothing(Number(event.target.value))}
-                disabled={!prepared}
-              />
-            </Field>
             <Field label="Толщина линий контура" hint={`${lineThicknessPx} px`}>
               <input
                 type="range"
                 min={1}
                 max={5}
-                step={1}
+                step={0.5}
                 className="mt-1 w-full accent-indigo-500"
                 value={lineThicknessPx}
                 onChange={(event) => setLineThicknessPx(Number(event.target.value))}
@@ -1547,9 +2400,11 @@ export default function App(): ReactElement {
             </label>
 
             <p className="text-[10px] leading-relaxed text-slate-600">
-              Сглаживание убирает пиксельную «лесенку» на контурах режима «Контуры».
-              Ширина строчки и порог деталей влияют на карту сложности: красным отмечаются
-              участки тоньше строчки, оранжевым — детали меньше порога.
+              Контуры строятся векторно по трассировке VektorLab — гладкие кривые Безье
+              без пиксельной «лесенки», поэтому отдельное сглаживание не требуется.
+              Ширина строчки и порог деталей участвуют в карте сложности: красным
+              отмечаются участки тоньше строчки, оранжевым — детали меньше порога.
+              Анализ сложности считается в фоне и не блокирует интерфейс.
             </p>
           </Panel>
 
@@ -1715,8 +2570,11 @@ export default function App(): ReactElement {
           onViewModeChange={setViewMode}
           colorMap={activeColorMap}
           yarnPalette={yarnPalette}
+          vectorDoc={displayVectorDoc}
+          contourVectorDoc={displayContourVectorDoc}
+          palette={displayPalette}
           highlightColor={highlightColor}
-          contourPaths={contourResult ? contourResult.paths : null}
+          contourPaths={traceContours}
           contourThicknessPx={lineThicknessPx}
           contourInverted={invertContours}
           isMirrored={isMirrored}
@@ -1728,6 +2586,9 @@ export default function App(): ReactElement {
           onOpenFile={() => fileInputRef.current?.click()}
           onWandClick={handleWandClick}
           onEyedropperClick={handleEyedropperClick}
+          eyedropperMode={eyedropperMode}
+          onEyedropperModeChange={setEyedropperMode}
+          onCloseEyedropper={handleCloseEyedropper}
           onToggleMask={() => setShowMask((prev) => !prev)}
           onToggleMirrored={() => setIsMirrored(!isMirrored)}
           onEnterProjectorMode={() => setProjectorOpen(true)}
@@ -1741,7 +2602,7 @@ export default function App(): ReactElement {
             mask={mask}
             viewMode={viewMode}
             onViewModeChange={setViewMode}
-            contourPaths={contourResult ? contourResult.paths : null}
+            contourPaths={traceContours}
             contourThicknessPx={lineThicknessPx}
             contourInverted={invertContours}
             onToggleInverted={() => setInvertContours((prev) => !prev)}
@@ -1766,7 +2627,8 @@ export default function App(): ReactElement {
           mask={mask}
           colorMap={activeColorMap}
           yarnPalette={yarnPalette}
-          contourPaths={contourResult ? contourResult.paths : null}
+          vectorDoc={displayVectorDoc}
+          contourPaths={traceContours}
           contourThicknessPx={lineThicknessPx}
           projects={projects}
         />
@@ -1777,13 +2639,14 @@ export default function App(): ReactElement {
           prepared={prepared}
           mask={mask}
           viewMode={viewMode}
-          contourPaths={contourResult ? contourResult.paths : null}
+          contourPaths={traceContours}
           contourThicknessPx={lineThicknessPx}
           contourInverted={invertContours}
           isMirrored={isMirrored}
           onToggleMirrored={() => setIsMirrored((prev) => !prev)}
           yarnPalette={yarnPalette}
           colorMap={activeColorMap}
+          vectorDoc={displayContourVectorDoc ?? displayVectorDoc}
           estimate={estimate}
           settings={{ currency: settings.currency, exchangeRates: settings.exchangeRates }}
           catalog={catalog}
@@ -1808,10 +2671,50 @@ export default function App(): ReactElement {
         {/* Правая панель — результаты анализа */}
         <aside className="w-[340px] shrink-0 overflow-y-auto border-l border-slate-800 bg-[#0d1117] p-4">
           <div className="mb-4">
-            <h1 className="text-sm font-semibold text-slate-100">Результаты анализа</h1>
-            <p className="mt-0.5 text-xs text-slate-500">
-              {prepared ? 'Эскиз загружен' : 'Ожидание эскиза'}
-            </p>
+            <div className="flex items-center justify-between gap-2">
+              <h1 className="text-sm font-semibold text-slate-100">Результаты анализа</h1>
+              {traceBusy ? (
+                <span
+                  role="status"
+                  className="flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/15 px-2 py-0.5 text-[11px] text-amber-300 animate-pulse"
+                >
+                  <RefreshCcw className="h-3 w-3 shrink-0 animate-spin" />
+                  Обработка в фоне…
+                </span>
+              ) : (
+                <span className="rounded-full border border-slate-700 bg-slate-800/60 px-2 py-0.5 text-[11px] text-slate-400">
+                  {prepared ? 'Эскиз загружен' : 'Ожидание эскиза'}
+                </span>
+              )}
+            </div>
+
+            <div className="mt-2 grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setPaletteVersion((version) => version + 1)}
+                disabled={!prepared}
+                className="flex w-full items-center justify-center gap-1.5 rounded-md border border-slate-700 bg-slate-800/50 px-2 py-1.5 text-xs text-slate-400 transition-colors hover:border-slate-600 hover:text-slate-200 disabled:cursor-not-allowed disabled:opacity-50"
+                title="Принудительно перезапустить векторную трассировку с текущими параметрами"
+              >
+                <RefreshCcw
+                  className={`h-3.5 w-3.5 shrink-0 ${traceBusy ? 'animate-spin' : ''}`}
+                />
+                <span className="truncate">Перегенерировать</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  pushHistory();
+                  setTraceSettings(cloneTraceSettings(DEFAULT_VEKTOR_TRACE_SETTINGS));
+                }}
+                disabled={!prepared}
+                className="flex w-full items-center justify-center gap-1.5 rounded-md border border-slate-700 bg-slate-800/50 px-2 py-1.5 text-xs text-slate-400 transition-colors hover:border-slate-600 hover:text-slate-200 disabled:cursor-not-allowed disabled:opacity-50"
+                title="Вернуть параметры VektorLab к значениям по умолчанию"
+              >
+                <RotateCcw className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">Сброс настроек</span>
+              </button>
+            </div>
           </div>
 
           <Panel title="Геометрия и площадь" icon={Ruler}>
@@ -1873,10 +2776,15 @@ export default function App(): ReactElement {
                     yarnMatches && yarnMatches.some((item) => item.colorId === color.id)
                       ? (yarnMatches.find((item) => item.colorId === color.id) ?? null)
                       : null;
-                  const matchedShade =
-                    match && selectedLine
-                      ? (selectedLine.shades.find((shade) => shade.id === match.shadeId) ?? null)
-                      : null;
+                  const matchedFound = match ? findShade(catalog, match.shadeId) : null;
+                  const matchedShade = matchedFound?.shade ?? null;
+                  /* Оттенок из другой линейки помечается её префиксом. */
+                  const matchedCrossLine =
+                    matchedFound !== null && selectedLine !== null &&
+                    matchedFound.line.id !== selectedLine.id;
+                  const matchedShadeLabel = matchedShade
+                    ? `${matchedCrossLine ? `[${yarnLinePrefix(matchedFound?.line.name ?? '')}] ` : ''}№${matchedShade.number} ${matchedShade.name}`
+                    : '';
                   const yarnRow = estimate
                     ? (estimate.rows.find((row) => row.colorId === color.id) ?? null)
                     : null;
@@ -1909,6 +2817,7 @@ export default function App(): ReactElement {
                             value={effectiveHex}
                             onChange={(event) => {
                               const value = event.target.value;
+                              pushHistory();
                               setCustomYarnColors((previous) => ({
                                 ...previous,
                                 [color.id]: value,
@@ -1921,13 +2830,14 @@ export default function App(): ReactElement {
                             type="button"
                             className="shrink-0 rounded p-0.5 text-slate-600 transition-colors hover:bg-slate-800 hover:text-slate-300"
                             title="Вернуть цвет оттенка пряжи"
-                            onClick={() =>
+                            onClick={() => {
+                              pushHistory();
                               setCustomYarnColors((previous) => {
                                 const next = { ...previous };
                                 delete next[color.id];
                                 return next;
-                              })
-                            }
+                              });
+                            }}
                           >
                             <RotateCcw className="h-3 w-3" />
                           </button>
@@ -1984,22 +2894,31 @@ export default function App(): ReactElement {
                           />
                           <ColorSelectDropdown
                             value={matchedShade.id}
-                            label={`№${matchedShade.number} ${matchedShade.name}`}
-                            options={selectedLine.shades.map((shade) => ({
-                              id: shade.id,
-                              color: shade.hex,
-                              label: `№${shade.number} ${shade.name}`,
-                              active: String(shade.id) === String(matchedShade.id),
-                            }))}
+                            label={matchedShadeLabel}
+                            options={shadeOptions}
                             selectedId={matchedShade.id}
                             onSelect={(shadeId) => {
+                              pushHistory();
                               setYarnOverrides((previous) => ({
                                 ...previous,
                                 [color.id]: String(shadeId),
                               }));
                             }}
-                            title="Подобранный оттенок Пехорки"
-                            buttonTitle="Подобранный оттенок Пехорки (клик — заменить вручную)"
+                            title="Подобранный оттенок пряжи"
+                            buttonTitle="Подобранный оттенок (клик — заменить вручную, можно из другой линейки)"
+                            filter={
+                              catalog.lines.length > 1
+                                ? {
+                                    options: [
+                                      { value: 'current', label: 'Текущая линейка' },
+                                      { value: 'all', label: 'Все линейки' },
+                                    ],
+                                    value: yarnLineScope,
+                                    onChange: (value) =>
+                                      setYarnLineScope(value === 'all' ? 'all' : 'current'),
+                                  }
+                                : undefined
+                            }
                           />
                           <span
                             className="shrink-0 text-[10px] tabular-nums text-slate-500"
@@ -2322,6 +3241,19 @@ export default function App(): ReactElement {
           </div>
         </div>
       ) : null}
+
+      {/* Выдвижная панель отладки: журнал событий и состояние воркера. */}
+      <DebugPanel
+        open={debugOpen}
+        onClose={() => setDebugOpen(false)}
+        traceBusy={traceBusy}
+        workerMode={workerMode}
+        vectorDocWidth={traceVectorDoc ? traceVectorDoc.width : null}
+        vectorDocHeight={traceVectorDoc ? traceVectorDoc.height : null}
+        layerCount={traceVectorDoc ? traceVectorDoc.layers.length : 0}
+        colorCount={activePalette ? activePalette.length : 0}
+        autoColorCount={traceSettings.autoColorCount}
+      />
     </div>
   );
 }

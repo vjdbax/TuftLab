@@ -7,10 +7,6 @@ import type { BackgroundMode } from '../types';
 /** Максимальный размер рабочего изображения по длинной стороне, px. */
 export const MAX_WORKING_SIZE = 1200;
 
-/** Минимальный целевой размер по длинной стороне: изображения меньше этого
- * размера апскейлятся для плавности диагональных краёв. */
-export const MIN_WORKING_SIZE = 1000;
-
 /** Порог альфа-канала: значение меньше порога считается фоном. */
 const ALPHA_THRESHOLD = 128;
 
@@ -120,6 +116,17 @@ export function isSupportedImageFile(file: File): boolean {
   return SUPPORTED_EXTENSIONS.test(file.name);
 }
 
+/**
+ * Коэффициент масштабирования рабочего изображения: только уменьшение крупных
+ * снимков до MAX_WORKING_SIZE. Маленькие картинки остаются в родном разрешении:
+ * размытый апскейл здесь создавал бы краевую бахрому до VektorLab.
+ */
+export function computeWorkingScale(sourceWidth: number, sourceHeight: number): number {
+  const maxSide = Math.max(sourceWidth, sourceHeight);
+  if (maxSide <= MAX_WORKING_SIZE || maxSide <= 0) return 1;
+  return MAX_WORKING_SIZE / maxSide;
+}
+
 /** Рисует изображение на скрытый canvas с сохранением пропорций и лимитом 1200 px. */
 function prepareImage(image: HTMLImageElement): PreparedImage {
   const originalWidth = image.naturalWidth > 0 ? image.naturalWidth : image.width;
@@ -128,15 +135,7 @@ function prepareImage(image: HTMLImageElement): PreparedImage {
   const sourceWidth = originalWidth > 0 ? originalWidth : 1024;
   const sourceHeight = originalHeight > 0 ? originalHeight : 1024;
 
-  const maxSide = Math.max(sourceWidth, sourceHeight);
-  let scale = 1;
-  if (maxSide > MAX_WORKING_SIZE) {
-    // Слишком большое — уменьшаем до лимита.
-    scale = MAX_WORKING_SIZE / maxSide;
-  } else if (maxSide < MIN_WORKING_SIZE) {
-    // Слишком маленькое — апскейлим для плавности диагоналей.
-    scale = MIN_WORKING_SIZE / maxSide;
-  }
+  const scale = computeWorkingScale(sourceWidth, sourceHeight);
   const width = Math.max(1, Math.round(sourceWidth * scale));
   const height = Math.max(1, Math.round(sourceHeight * scale));
 

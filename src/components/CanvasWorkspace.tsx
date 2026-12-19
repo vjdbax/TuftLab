@@ -6,6 +6,7 @@ import type {
   ReactElement,
 } from 'react';
 import {
+  Columns2,
   FileImage,
   Image as ImageIcon,
   Layers,
@@ -24,11 +25,14 @@ import type {
   ComplexityReport,
   ContourPath,
   GuideSettings,
+  PaletteColor,
   Rgb,
   ViewMode,
 } from '../types';
 import type { PreparedImage } from '../engine/imageMask';
 import { composeComplexityPixels, composeRugPixels, drawContourPaths } from '../engine/canvasRender';
+import type { VectorDocument } from '../engine/vektor/types';
+import { subpathsToSvgPathD } from '../engine/vektor/geometry';
 import {
   GUIDE_COLOR_OPTIONS,
   GUIDE_GRID_STEPS_CM,
@@ -40,6 +44,17 @@ import type { GuideBox } from '../engine/guideOverlay';
 
 const MIN_ZOOM = 0.1;
 const MAX_ZOOM = 8;
+
+/** Яркий контрастный цвет контура подсветки выбранного цвета. */
+const HIGHLIGHT_STROKE = '#38BDF8';
+
+/** Прозрачность невыбранных слоёв при активной подсветке цвета:
+    сильное приглушение, чтобы выбранный цвет читался мгновенно. */
+const HIGHLIGHT_DIM_OPACITY = 0.1;
+
+/* Границы перетаскиваемой шторки режима «Сравнение», % изображения. */
+const SPLIT_MIN_PCT = 2;
+const SPLIT_MAX_PCT = 98;
 
 /* Ограничения буфера векторного слоя: холст рисуется с учётом зума и
    плотности пикселей экрана, поэтому защищаемся от чрезмерного расхода памяти. */
@@ -84,6 +99,125 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
+/* ------------------------------------------------------------------ */
+/*  Векторный рендер Bezier-кривых через Path2D                        */
+/* ------------------------------------------------------------------ */
+
+/** Масштаб буфера векторного слоя (аналог contourRenderScale). */
+function vectorRenderScale(width: number, height: number, zoom: number, dpr: number): number {
+  const wanted = Math.max(1, zoom * dpr);
+  const bySide = Math.min(8192 / Math.max(1, width), 8192 / Math.max(1, height));
+  const byArea = Math.sqrt(16_000_000 / Math.max(1, width * height));
+  return Math.max(1, Math.min(wanted, bySide, byArea, 8));
+}
+
+/**
+ * Рисует один векторный слой (все пути) через Path2D с кривыми Bezier.
+ * Возвращает Path2D для возможного переиспользования (например, подсветка).
+ * Контекст должен быть уже трансформирован в координаты изображения.
+ */
+function renderVectorLayer(
+  ctx: CanvasRenderingContext2D,
+  layer: import('../engine/vektor/types').VectorLayer,
+  options: {
+    fillColor?: string;
+    strokeColor?: string;
+    strokeWidth?: number;
+    /**
+     * Толщина подложечной обводки тем же цветом заливки, если у пути нет
+     * собственного штриха: закрывает субпиксельные просветы между смежными
+     * областями (белые щели на стыках). 0 — выключено.
+     */
+    seamWidth?: number;
+    /** Игнорировать собственную толщину штриха пути и задать свою
+        (используется для контура подсветки выбранного цвета). */
+    forceStrokeWidth?: boolean;
+    opacity?: number;
+    dim?: boolean;
+  } = {}
+): void {
+  const {
+    fillColor,
+    strokeColor,
+    strokeWidth = 1,
+    seamWidth = 0,
+    forceStrokeWidth = false,
+    opacity = 1,
+    dim = false,
+  } = options;
+
+  ctx.save();
+  ctx.globalAlpha = dim ? 0.25 : opacity;
+
+  for (const path of layer.paths) {
+    const d = subpathsToSvgPathD(path.subpaths);
+    if (!d) continue;
+
+    const path2d = new Path2D(d);
+
+    // Fill: `'none'` и пустая строка означают «без заливки» — тогда рисуются
+    // только линии контуров (режим «Контуры»), а не цветная заливка слоя.
+    const fillOption = fillColor ?? (path.fill === 'none' ? undefined : layer.color);
+    const fill =
+      fillOption !== undefined && fillOption !== null && fillOption !== 'none' && fillOption !== ''
+        ? fillOption
+        : undefined;
+    if (fill) {
+      ctx.fillStyle = fill;
+      ctx.fill(path2d);
+    }
+
+    // Stroke
+    const stroke = strokeColor ?? (path.stroke === 'none' ? undefined : path.stroke || layer.color);
+    const sw = forceStrokeWidth ? strokeWidth : path.strokeWidth > 0 ? path.strokeWidth : strokeWidth;
+    if (stroke) {
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = sw;
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      ctx.stroke(path2d);
+    } else if (seamWidth > 0 && fill) {
+      // Путь залит, но не обведён: обводим тем же цветом вполсилы,
+      // чтобы между смежными заливками не мигал фон холста.
+      ctx.strokeStyle = fill;
+      ctx.lineWidth = seamWidth;
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      ctx.stroke(path2d);
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Строит Path2D для всех путей слоя (для hit-testing / подсветки).
+ */
+function buildLayerPath2D(layer: import('../engine/vektor/types').VectorLayer): Path2D | null {
+  const combined = new Path2D();
+  let hasAny = false;
+  for (const path of layer.paths) {
+    const d = subpathsToSvgPathD(path.subpaths);
+    if (d) {
+      combined.addPath(new Path2D(d));
+      hasAny = true;
+    }
+  }
+  return hasAny ? combined : null;
+}
+
+/* ------------------------------------------------------------------ */
+/*  HUD пипетки                                                         */
+/* ------------------------------------------------------------------ */
+
+/** Состояние плавающего HUD пипетки (цвет под курсором). */
+interface EyedropperHUDState {
+  mode: 'add' | 'remove';
+  hex: string | null;
+  rgb: { r: number; g: number; b: number } | null;
+}
+
+
 /* Режимы просмотра холста (3 основных). Вспомогательные слои разметки
    и карта сложности живут в меню «Слои / Разметка» и работают поверх
    любого из режимов. */
@@ -94,6 +228,12 @@ const VIEW_MODES: readonly {
   hint: string;
 }[] = [
   { key: 'original', label: 'Оригинал', icon: ImageIcon, hint: 'Исходный эскиз с удалённым фоном' },
+  {
+    key: 'split',
+    label: 'Сравнение',
+    icon: Columns2,
+    hint: 'Слева оригинал, справа цвета пряжи — перетащите шторку',
+  },
   { key: 'yarn', label: 'Цвета пряжи', icon: Palette, hint: 'Квантизованное изображение в цветах палитры' },
   { key: 'contours', label: 'Контуры', icon: Spline, hint: 'Чистые векторные контуры (трафарет для проектора)' },
 ];
@@ -110,9 +250,16 @@ interface CanvasWorkspaceProps {
   yarnPalette: Rgb[] | null;
   /** Карта цветов квантизации (−1 — фон) или null. */
   colorMap: Int16Array | null;
+  /** Векторный документ с кривыми Bezier для плавного рендера (опционально). */
+  vectorDoc?: VectorDocument | null;
+  /** Единый контурный документ (одна цепь на границу) для режима «Контуры».
+      Если не задан — берётся `vectorDoc`. */
+  contourVectorDoc?: VectorDocument | null;
+  /** Палитра для подсветки слоёв при наведении (опционально). */
+  palette?: PaletteColor[] | null;
   /** Векторные контуры для режима «Контуры» или null, если не посчитаны. */
   contourPaths: ContourPath[] | null;
-  /** Толщина линий контура, px (1..5). */
+  /** Толщина линий контура, px (1..5, шаг 0.5). */
   contourThicknessPx: number;
   /** Инверсия контуров: белые линии на чёрном (для проектора). */
   contourInverted: boolean;
@@ -132,7 +279,14 @@ interface CanvasWorkspaceProps {
   /** Открывает системный диалог выбора файла эскиза. */
   onOpenFile: () => void;
   onWandClick: (x: number, y: number) => void;
-  onEyedropperClick: (x: number, y: number) => void;
+  /** Клик пипеткой: removeMode = true при Alt+click или режиме "− Удалить цвет". */
+  onEyedropperClick: (x: number, y: number, removeMode?: boolean) => void;
+  /** Режим пипетки: 'add' или 'remove'. */
+  eyedropperMode?: 'add' | 'remove';
+  /** Переключить режим пипетки. */
+  onEyedropperModeChange?: (mode: 'add' | 'remove') => void;
+  /** Завершить работу пипетки (вернуться к руке). */
+  onCloseEyedropper?: () => void;
   onViewModeChange: (mode: ViewMode) => void;
   onToggleMask: () => void;
   onToggleMirrored: () => void;
@@ -177,10 +331,16 @@ export default function CanvasWorkspace(props: CanvasWorkspaceProps): ReactEleme
     onOpenFile,
     onWandClick,
     onEyedropperClick,
+    eyedropperMode = 'add',
+    onEyedropperModeChange,
+    onCloseEyedropper,
     onViewModeChange,
     onToggleMask,
     onToggleMirrored,
     onEnterProjectorMode,
+    vectorDoc = null,
+    contourVectorDoc = null,
+    palette = null,
     hideToolbar = false,
     zoomRequest = null,
     fitRequestNonce = 0,
@@ -203,11 +363,21 @@ export default function CanvasWorkspace(props: CanvasWorkspaceProps): ReactEleme
   const [spacePressed, setSpacePressed] = useState(false);
   const [dropActive, setDropActive] = useState(false);
   const [hover, setHover] = useState<Point | null>(null);
+  /* Плавающее HUD пипетки: режим добавления/удаления, цвет под курсором. */
+  const [eyedropperHUD, setEyedropperHUD] = useState<EyedropperHUDState>({
+    mode: 'add',
+    hex: null,
+    rgb: null,
+  });
   /* Меню «Слои / Разметка» (раскрывающееся поверх любого режима). */
   const [layersMenuOpen, setLayersMenuOpen] = useState(false);
   /* Слои карты сложности: выключены по умолчанию, живут только в нарисовке. */
   const [showThinLines, setShowThinLines] = useState(false);
   const [showSmallDetails, setShowSmallDetails] = useState(false);
+  /* Шторка режима «Сравнение»: положение в % ширины изображения. */
+  const [splitPct, setSplitPct] = useState(50);
+  const splitDragRef = useRef(false);
+  const splitCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   /* ------------------------- Отрисовка canvas ------------------------- */
 
@@ -277,11 +447,74 @@ export default function CanvasWorkspace(props: CanvasWorkspaceProps): ReactEleme
     showSmallDetails,
   ]);
 
-  /* Режим «Контуры»: векторные штрихи ContourPath рисуются напрямую на
-     основном контексте (beginPath / moveTo / lineTo, круглые стыки).
-     Буфер холста создаётся с разрешением экрана × текущий зум, поэтому
-     линии остаются гладкими и на 400 % увеличения. Трансформации зума,
-     панорамирования и зеркала применяет CSS-обёртка холста. */
+  /* Режим «Цвета пряжи»: при наличии vectorDoc заполняем слои вектором
+     через Path2D с кривыми Bezier вместо растровой квантизации. Каждый слой
+     заливается своим цветом; при наведении на цвет в палитре невыбранные
+     слои приглушаются. Заливки дублируются обводкой 0.6 px того же цвета —
+     субпиксельные просветы между смежными областями (стыки в режимах
+     cutout и stacking) не просвечивают фоном. */
+  useEffect(() => {
+    const isSplit = viewMode === 'split';
+    const canvas = isSplit ? splitCanvasRef.current : baseCanvasRef.current;
+    if (!canvas || !prepared || (viewMode !== 'yarn' && !isSplit) || !vectorDoc) {
+      return;
+    }
+    const context = canvas.getContext('2d');
+    if (!context) {
+      return;
+    }
+    const dpr = window.devicePixelRatio || 1;
+    const scale = vectorRenderScale(prepared.width, prepared.height, zoom, dpr);
+    const width = Math.max(1, Math.round(prepared.width * scale));
+    const height = Math.max(1, Math.round(prepared.height * scale));
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+    }
+    context.setTransform(width / prepared.width, 0, 0, height / prepared.height, 0, 0);
+
+    // Фон: прозрачный (шахматная подложка видна через CSS).
+    context.clearRect(0, 0, prepared.width, prepared.height);
+
+    const highlightIdx = highlightColor !== null ? highlightColor : -1;
+    const isDimmed = (idx: number) => highlightIdx >= 0 && idx !== highlightIdx;
+
+    for (const layer of vectorDoc.layers) {
+      const layerIdx = layer.id ? parseInt(layer.id.split('-').pop() ?? '0', 10) : -1;
+      renderVectorLayer(context, layer, {
+        fillColor: layer.color,
+        strokeColor: undefined,
+        seamWidth: 0.6,
+        // dim перекрывает opacity (0.25), поэтому гасим через opacity сами.
+        opacity: isDimmed(layerIdx) ? HIGHLIGHT_DIM_OPACITY : 1,
+        dim: false,
+      });
+      // Яркий контрастный контур выбранного цвета поверх заливки.
+      if (layerIdx === highlightIdx) {
+        renderVectorLayer(context, layer, {
+          fillColor: 'none',
+          strokeColor: HIGHLIGHT_STROKE,
+          strokeWidth: 2 / zoom,
+          forceStrokeWidth: true,
+          opacity: 1,
+        });
+      }
+    }
+  }, [
+    prepared,
+    viewMode,
+    vectorDoc,
+    zoom,
+    highlightColor,
+  ]);
+
+  /* Режим «Контуры»: векторные контуры рисуются через Path2D с кривыми
+     Bezier — приоритет у единого контурного документа `contourVectorDoc`
+     (одна цепь на границу, без двойных линий), fallback — `vectorDoc`,
+     затем полилинии ContourPath. Буфер холста создаётся с разрешением
+     экрана × текущий зум, поэтому линии остаются гладкими на любом
+     увеличении. */
+  const activeContourDoc = contourVectorDoc ?? vectorDoc;
   useEffect(() => {
     const canvas = baseCanvasRef.current;
     if (!canvas || !prepared || viewMode !== 'contours') {
@@ -292,7 +525,7 @@ export default function CanvasWorkspace(props: CanvasWorkspaceProps): ReactEleme
       return;
     }
     const dpr = window.devicePixelRatio || 1;
-    const scale = contourRenderScale(prepared.width, prepared.height, zoom, dpr);
+    const scale = vectorRenderScale(prepared.width, prepared.height, zoom, dpr);
     const width = Math.max(1, Math.round(prepared.width * scale));
     const height = Math.max(1, Math.round(prepared.height * scale));
     if (canvas.width !== width || canvas.height !== height) {
@@ -300,14 +533,41 @@ export default function CanvasWorkspace(props: CanvasWorkspaceProps): ReactEleme
       canvas.height = height;
     }
     context.setTransform(width / prepared.width, 0, 0, height / prepared.height, 0, 0);
-    drawContourPaths({
-      ctx: context,
-      paths: contourPaths ?? [],
-      width: prepared.width,
-      height: prepared.height,
-      thicknessPx: contourThicknessPx,
-      inverted: contourInverted,
-    });
+
+    // Фон: белый, либо чёрный при инверсии (режим проектора).
+    context.fillStyle = contourInverted ? '#000000' : '#ffffff';
+    context.fillRect(0, 0, prepared.width, prepared.height);
+
+    if (activeContourDoc) {
+      // Рисуем слои контурного документа через Path2D (кривые Bezier).
+      const highlightIdx = highlightColor !== null ? highlightColor : -1;
+      const isDimmed = (idx: number) => highlightIdx >= 0 && idx !== highlightIdx;
+
+      for (const layer of activeContourDoc.layers) {
+        const dimmed = isDimmed(layer.id ? parseInt(layer.id.split('-').pop() ?? '0', 10) : -1);
+        renderVectorLayer(context, layer, {
+          // Только линии контуров: без цветной заливки поверх белого листа.
+          fillColor: 'none',
+          strokeColor: contourInverted ? '#ffffff' : '#111827',
+          strokeWidth: contourThicknessPx,
+          // Ползунок толщины задаёт единую толщину: авто-шов и тонкие
+          // штрихи пути не должны её перекрывать.
+          forceStrokeWidth: true,
+          opacity: dimmed ? HIGHLIGHT_DIM_OPACITY : 1,
+          dim: false,
+        });
+      }
+    } else {
+      // Fallback: полилинии ContourPath.
+      drawContourPaths({
+        ctx: context,
+        paths: contourPaths ?? [],
+        width: prepared.width,
+        height: prepared.height,
+        thicknessPx: contourThicknessPx,
+        inverted: contourInverted,
+      });
+    }
   }, [
     prepared,
     viewMode,
@@ -315,6 +575,8 @@ export default function CanvasWorkspace(props: CanvasWorkspaceProps): ReactEleme
     contourThicknessPx,
     contourInverted,
     zoom,
+    activeContourDoc,
+    highlightColor,
   ]);
 
   useEffect(() => {
@@ -622,7 +884,9 @@ export default function CanvasWorkspace(props: CanvasWorkspaceProps): ReactEleme
     if (event.button === 0 && tool === 'eyedropper') {
       const point = screenToImage(event.clientX, event.clientY);
       if (point) {
-        onEyedropperClick(point.x, point.y);
+        // Alt + клик временно переключает в режим удаления.
+        const removeMode = event.altKey || eyedropperMode === 'remove';
+        onEyedropperClick(point.x, point.y, removeMode);
       }
     }
   };
@@ -640,8 +904,31 @@ export default function CanvasWorkspace(props: CanvasWorkspaceProps): ReactEleme
     }
     if ((tool === 'wand' || tool === 'eyedropper') && prepared) {
       setHover(screenToImage(event.clientX, event.clientY));
+      // Обновляем HUD пипетки: цвет пикселя под курсором с оригинала.
+      if (tool === 'eyedropper') {
+        const pt = screenToImage(event.clientX, event.clientY);
+        if (pt) {
+          const idx = pt.y * prepared.width + pt.x;
+          const off = idx * 4;
+          const data = prepared.imageData.data;
+          const hex = `#${[data[off], data[off + 1], data[off + 2]]
+            .map((v) => v.toString(16).padStart(2, '0'))
+            .join('')
+            .toUpperCase()}`;
+          setEyedropperHUD((prev) => ({
+            ...prev,
+            hex,
+            rgb: { r: data[off], g: data[off + 1], b: data[off + 2] },
+          }));
+        } else {
+          setEyedropperHUD((prev) => ({ ...prev, hex: null, rgb: null }));
+        }
+      }
     } else {
       setHover(null);
+      if (tool !== 'eyedropper') {
+        setEyedropperHUD((prev) => ({ ...prev, hex: null, rgb: null }));
+      }
     }
   };
 
@@ -707,6 +994,41 @@ export default function CanvasWorkspace(props: CanvasWorkspaceProps): ReactEleme
 
   /** Шаг сетки отличается от стандартных 5/10/15/20 см. */
   const gridStepIsCustom = guides !== null && !GUIDE_GRID_STEPS_CM.includes(guides.gridStepCm);
+
+  /* -------------------- Режим «Сравнение» (split) ----------------------- */
+
+  /* Экранные размеры изображения и позиция шторки: считаются в координатах
+     контейнера (поверх зеркального wrapper, чтобы подписи не зеркалились). */
+  const splitScreenW = prepared ? prepared.width * zoom : 0;
+  const splitScreenH = prepared ? prepared.height * zoom : 0;
+  const splitDividerLeft = `calc(50% + ${pan.x}px + ${((splitPct - 50) / 100) * splitScreenW}px)`;
+  const splitPlaqueTop = `calc(50% + ${pan.y}px - ${splitScreenH / 2}px + 8px)`;
+
+  /** Начало перетаскивания шторки: захватывает указатель на элементе. */
+  const beginSplitDrag = (event: ReactPointerEvent<HTMLDivElement>): void => {
+    event.preventDefault();
+    event.stopPropagation();
+    splitDragRef.current = true;
+    event.currentTarget.setPointerCapture(event.pointerId);
+  };
+
+  /** Перетаскивание шторки: % изображения по клиентской координате X. */
+  const moveSplitDrag = (event: ReactPointerEvent<HTMLDivElement>): void => {
+    if (!splitDragRef.current || !prepared || splitScreenW <= 0) return;
+    const rect = containerRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const imageLeft = rect.left + rect.width / 2 + pan.x - splitScreenW / 2;
+    const pct = ((event.clientX - imageLeft) / splitScreenW) * 100;
+    setSplitPct(clamp(pct, SPLIT_MIN_PCT, SPLIT_MAX_PCT));
+  };
+
+  /** Окончание перетаскивания шторки: освобождает указатель. */
+  const endSplitDrag = (event: ReactPointerEvent<HTMLDivElement>): void => {
+    splitDragRef.current = false;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+  };
 
   /* ------------------------------- Разметка ------------------------------ */
 
@@ -776,6 +1098,21 @@ export default function CanvasWorkspace(props: CanvasWorkspaceProps): ReactEleme
                 height={prepared.height}
                 className="absolute inset-0 h-full w-full"
               />
+              {/* Правая часть «Сравнения»: цвета пряжи вектором, обрезанные
+                  шторкой (с учётом зеркала — шторка всегда слева направо). */}
+              {viewMode === 'split' ? (
+                <canvas
+                  ref={splitCanvasRef}
+                  width={prepared.width}
+                  height={prepared.height}
+                  className="absolute inset-0 h-full w-full"
+                  style={{
+                    clipPath: isMirrored
+                      ? `inset(0 ${splitPct}% 0 0)`
+                      : `inset(0 0 0 ${splitPct}%)`,
+                  }}
+                />
+              ) : null}
               {showMask ? (
                 <canvas
                   ref={overlayCanvasRef}
@@ -817,18 +1154,52 @@ export default function CanvasWorkspace(props: CanvasWorkspaceProps): ReactEleme
         )}
       </div>
 
-      {/* Метка файла */}
+      {/* Шторка «Сравнение»: разделитель и плашки в экранных координатах
+          поверх зеркального wrapper (текст не зеркалится). */}
+      {hasImage && prepared && viewMode === 'split' ? (
+        <div className="pointer-events-none absolute inset-0 z-10">
+          <div
+            className="pointer-events-auto absolute inset-y-0 -ml-3 w-6 cursor-col-resize touch-none"
+            style={{ left: splitDividerLeft }}
+            onPointerDown={beginSplitDrag}
+            onPointerMove={moveSplitDrag}
+            onPointerUp={endSplitDrag}
+            onPointerCancel={endSplitDrag}
+            title="Перетащите шторку для сравнения"
+          >
+            <div className="absolute inset-y-0 left-1/2 w-px -translate-x-1/2 bg-white/80 shadow-[0_0_6px_rgba(0,0,0,0.85)]" />
+            <div className="absolute left-1/2 top-1/2 flex h-7 w-7 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-white/70 bg-slate-900/90 text-slate-200 shadow-lg">
+              <Columns2 className="h-3.5 w-3.5" />
+            </div>
+          </div>
+          <div
+            className="absolute rounded bg-slate-900/85 px-2 py-0.5 text-[10px] font-medium text-slate-300 ring-1 ring-white/10"
+            style={{
+              top: splitPlaqueTop,
+              left: splitDividerLeft,
+              transform: 'translate(calc(-100% - 10px), 0)',
+            }}
+          >
+            Оригинал
+          </div>
+          <div
+            className="absolute rounded bg-slate-900/85 px-2 py-0.5 text-[10px] font-medium text-sky-300 ring-1 ring-white/10"
+            style={{ top: splitPlaqueTop, left: splitDividerLeft, marginLeft: 10 }}
+          >
+            Вектор
+          </div>
+        </div>
+      ) : null}
+
+      {/* Единая верхняя панель инструментов без наложений */}
       {hideToolbar ? null : (
-        <div className="pointer-events-none absolute left-3 top-3 max-w-[45%] truncate rounded-md border border-slate-800 bg-slate-900/85 px-2.5 py-1.5 text-[11px] text-slate-400">
+        <div className="pointer-events-none absolute inset-x-3 top-3 z-20 flex flex-wrap items-center justify-between gap-2">
+        <div className="pointer-events-auto order-1 max-w-[220px] truncate rounded-md border border-slate-800 bg-slate-900/90 px-2.5 py-1.5 text-[11px] text-slate-400">
           {hasImage && prepared && fileName
             ? `${fileName} · ${prepared.originalWidth}×${prepared.originalHeight} px`
             : 'Холст пуст'}
         </div>
-      )}
-
-      {/* Панель масштаба */}
-      {hideToolbar ? null : (
-        <div className="absolute right-3 top-3 flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-900/85 p-1.5">
+        <div className="pointer-events-auto order-3 flex flex-wrap items-center gap-1 rounded-lg border border-slate-800 bg-slate-900/90 p-1">
         <button
           type="button"
           className="rounded p-1 text-slate-400 transition-colors hover:bg-slate-800 hover:text-slate-200 disabled:opacity-40"
@@ -911,11 +1282,8 @@ export default function CanvasWorkspace(props: CanvasWorkspaceProps): ReactEleme
           Подсветить маску
         </button>
         </div>
-      )}
-
-      {/* Переключатель режима просмотра + меню «Слои / Разметка» */}
-      {!hideToolbar && hasImage ? (
-        <div className="absolute left-1/2 top-3 flex -translate-x-1/2 items-center gap-1 rounded-lg border border-slate-800 bg-slate-900/85 p-1.5">
+        {hasImage ? (
+        <div className="pointer-events-auto order-2 flex flex-wrap items-center gap-1 rounded-lg border border-slate-800 bg-slate-900/90 p-1">
           {VIEW_MODES.map((mode) => {
             const active = viewMode === mode.key;
             return (
@@ -950,7 +1318,9 @@ export default function CanvasWorkspace(props: CanvasWorkspaceProps): ReactEleme
             Слои / Разметка
           </button>
         </div>
-      ) : null}
+        ) : null}
+        </div>
+      )}
 
       {/* Меню «Слои / Разметка»: слои выключены по умолчанию и комбинируются */}
       {!hideToolbar && hasImage && layersMenuOpen ? (
@@ -960,7 +1330,7 @@ export default function CanvasWorkspace(props: CanvasWorkspaceProps): ReactEleme
             onClick={() => setLayersMenuOpen(false)}
             aria-hidden="true"
           />
-          <div className="absolute left-1/2 top-12 z-40 w-[19rem] -translate-x-1/2 rounded-lg border border-slate-700 bg-[#0e131a] p-3 shadow-2xl">
+          <div className="absolute left-1/2 top-24 z-40 w-[19rem] -translate-x-1/2 rounded-lg border border-slate-700 bg-[#0e131a] p-3 shadow-2xl">
             <div className="mb-2 flex items-center justify-between">
               <span className="text-[9px] font-semibold uppercase tracking-wider text-slate-500">
                 Слои и разметка
@@ -1202,7 +1572,77 @@ export default function CanvasWorkspace(props: CanvasWorkspaceProps): ReactEleme
       ) : null}
       {hasImage && tool === 'eyedropper' ? (
         <div className="pointer-events-none absolute bottom-12 left-1/2 -translate-x-1/2 rounded-md border border-indigo-500/40 bg-indigo-500/10 px-3 py-1.5 text-center text-[11px] text-indigo-300">
-          Пипетка: клик по рисунку добавит этот оттенок в палитру
+          Пипетка: клик добавит оттенок в палитру VektorLab, Alt+клик — уберёт его
+        </div>
+      ) : null}
+
+      {/* Плавающее HUD пипетки: верх по центру холста. Панель показывается
+          всегда, пока активна пипетка, — кнопки режима и выход доступны
+          до первого движения курсора; цвет под курсором добавляется, когда
+          курсор над эскизом. */}
+      {hasImage && tool === 'eyedropper' ? (
+        <div
+          className="pointer-events-auto absolute bottom-24 left-1/2 -translate-x-1/2 z-50 flex flex-col items-center gap-1.5 rounded-xl border border-indigo-500/60 bg-indigo-500/10 px-3 py-2 shadow-2xl"
+          role="group"
+          aria-label="Пипетка оттенка"
+        >
+          {/* Цвет под курсором: квадратик + HEX */}
+          {eyedropperHUD.hex ? (
+            <div className="flex items-center gap-2">
+              <div
+                className="h-8 w-8 rounded border border-white/20 shadow-md"
+                style={{ backgroundColor: eyedropperHUD.hex }}
+              />
+              <span
+                className="font-mono text-xs text-slate-200"
+                style={{
+                  color: eyedropperHUD.hex,
+                }}
+              >
+                {eyedropperHUD.hex}
+              </span>
+            </div>
+          ) : (
+            <div className="text-[10px] text-indigo-200/70">
+              Наведите курсор на эскиз, чтобы увидеть оттенок
+            </div>
+          )}
+
+          {/* Режим: + Добавить с оригинала | − Удалить цвет */}
+          <div className="flex gap-0.5">
+            <button
+              type="button"
+              onClick={() => onEyedropperModeChange?.('add')}
+              className={`rounded px-2 py-1 text-[10px] transition-colors border ${
+                eyedropperMode === 'add'
+                  ? 'bg-indigo-500/30 text-indigo-200 border-indigo-500/50'
+                  : 'text-slate-500 border-transparent hover:text-slate-300 hover:bg-white/10'
+              }`}
+            >
+              + Добавить с оригинала
+            </button>
+            <button
+              type="button"
+              onClick={() => onEyedropperModeChange?.('remove')}
+              className={`rounded px-2 py-1 text-[10px] transition-colors border ${
+                eyedropperMode === 'remove'
+                  ? 'bg-rose-500/30 text-rose-200 border-rose-500/50'
+                  : 'text-slate-500 border-transparent hover:text-slate-300 hover:bg-white/10'
+              }`}
+              title="Alt + клик временно переключает в режим удаления"
+            >
+              − Удалить цвет
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={onCloseEyedropper}
+            className="rounded p-1 text-slate-500 hover:text-red-400 hover:bg-white/10 transition-colors"
+            title="Выход из пипетки (Esc)"
+          >
+            ×
+          </button>
         </div>
       ) : null}
 

@@ -32,6 +32,8 @@ import type {
   SavedProjectMeta,
 } from '../types';
 import type { PreparedImage } from '../engine/imageMask';
+import type { VectorDocument } from '../engine/vektor/types';
+import { subpathsToSvgPathD } from '../engine/vektor/geometry';
 import { composeRugPixels, edgeContourPixels, rasterizeContours } from '../engine/canvasRender';
 import { loadProject } from '../store/storage';
 import {
@@ -75,6 +77,8 @@ interface ProjectorControlModalProps {
   mask: Uint8Array | null;
   colorMap: Int16Array | null;
   yarnPalette: Rgb[] | null;
+  /** Векторный документ трассировки: слой «Цвета пряжи» растеризуется из слоёв Безье. */
+  vectorDoc?: VectorDocument | null;
   contourPaths: ContourPath[] | null;
   contourThicknessPx: number;
   /** Сохранённые проекты для кнопки «+ Из проектов». */
@@ -89,6 +93,38 @@ function pixelsToDataUrl(pixels: Uint8ClampedArray, width: number, height: numbe
   const context = canvas.getContext('2d');
   if (!context) return '';
   context.putImageData(new ImageData(new Uint8ClampedArray(pixels), width, height), 0, 0);
+  return canvas.toDataURL('image/png');
+}
+
+/** Векторный документ → data:URL (PNG): слои заливаются цветами палитры. */
+function vectorDocToDataUrl(doc: VectorDocument, width: number, height: number): string {
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext('2d');
+  if (!context) return '';
+  context.clearRect(0, 0, width, height);
+
+  for (const layer of doc.layers) {
+    if (!layer.visible) continue;
+    for (const path of layer.paths) {
+      const pathData = subpathsToSvgPathD(path.subpaths);
+      if (!pathData) continue;
+      const path2d = new Path2D(pathData);
+      if (path.fill && path.fill !== 'none') {
+        context.fillStyle = path.fill;
+        context.fill(path2d, 'evenodd');
+      }
+      if (path.stroke && path.stroke !== 'none' && path.strokeWidth > 0) {
+        context.strokeStyle = path.stroke;
+        context.lineWidth = path.strokeWidth;
+        context.lineJoin = 'round';
+        context.lineCap = 'round';
+        context.stroke(path2d);
+      }
+    }
+  }
+
   return canvas.toDataURL('image/png');
 }
 
@@ -144,6 +180,7 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
     mask,
     colorMap,
     yarnPalette,
+    vectorDoc = null,
     contourPaths,
     contourThicknessPx,
     projects,
@@ -248,20 +285,22 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
       width,
       height,
     );
-    const yarn = pixelsToDataUrl(
-      composeRugPixels({
-        source: prepared.imageData.data,
-        width,
-        height,
-        mask,
-        viewMode: 'yarn',
-        colorMap,
-        palette: yarnPalette,
-        highlightColor: null,
-      }),
-      width,
-      height,
-    );
+    const yarn = vectorDoc
+      ? vectorDocToDataUrl(vectorDoc, width, height)
+      : pixelsToDataUrl(
+          composeRugPixels({
+            source: prepared.imageData.data,
+            width,
+            height,
+            mask,
+            viewMode: 'yarn',
+            colorMap,
+            palette: yarnPalette,
+            highlightColor: null,
+          }),
+          width,
+          height,
+        );
     const dark = pixelsToDataUrl(
       rasterizeContours({
         paths: contourPaths ?? [],
@@ -293,7 +332,7 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
       });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, prepared, mask, colorMap, yarnPalette, contourPaths, contourThicknessPx]);
+  }, [open, prepared, mask, colorMap, yarnPalette, vectorDoc, contourPaths, contourThicknessPx]);
 
   /* ------------------------------ Слои -------------------------------- */
 

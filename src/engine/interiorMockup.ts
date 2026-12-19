@@ -597,3 +597,86 @@ export function mirrorMaskHorizontally(
   }
   return out;
 }
+
+/* ------------------------------------------------------------------ */
+/*  CSS matrix3d для аппаратного рендеринга превью                    */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Превращает матрицу 3×3 (гомографию) в строку CSS `matrix3d(...)`.
+ * Порядок аргументов — колонками: matrix3d(h0,h3,0,h6, h1,h4,0,h7, 0,0,1,0, h2,h5,0,h8).
+ * Точка (x, y, 0, 1) после трансформации делится по w = h6·x + h7·y + h8 —
+ * ровно так же, как applyMatrix3x3 работает с гомографией.
+ */
+export function homographyToMatrix3d(h: Matrix3x3): string {
+  const [h0, h1, h2, h3, h4, h5, h6, h7, h8] = h;
+  const values = [h0, h3, 0, h6, h1, h4, 0, h7, 0, 0, 1, 0, h2, h5, 0, h8];
+  return `matrix3d(${values.join(', ')})`;
+}
+
+/** Параметры CSS-трансформа ковра для предпросмотра. */
+export interface RugMatrix3dOptions {
+  /** Натуральная ширина изображения ковра, px. */
+  rugWidth: number;
+  /** Натуральная высота изображения ковра, px. */
+  rugHeight: number;
+  /** Четыре целевых угла ковра в координатах контейнера (px). */
+  corners: Point2D[];
+  /** Масштаб ковра (1.0 = натуральный размер в перспективе). */
+  scale: number;
+  /** Поворот ковра в градусах. */
+  rotationDeg: number;
+}
+
+/**
+ * Считает CSS `matrix3d(...)` для наложения ковра на четыре угла комнаты.
+ *
+ * Геометрия в точности повторяет renderRugInRoom: исходные углы ковра
+ * поворачиваются и масштабируются вокруг центра, затем гомография
+ * переводит их в целевые точки. Элемент-ковёр позиционируется в (0, 0)
+ * с transform-origin: 0 0, поэтому матрица применяется напрямую к
+ * пиксельным координатам изображения — предпросмотр (GPU, CSS) и экспорт
+ * (canvas) дают идентичную геометрию.
+ */
+export function computeRugMatrix3d(options: RugMatrix3dOptions): string {
+  const { rugWidth, rugHeight, corners, scale, rotationDeg } = options;
+  const center = { x: rugWidth / 2, y: rugHeight / 2 };
+  const srcCorners: Point2D[] = [
+    { x: 0, y: 0 },
+    { x: rugWidth, y: 0 },
+    { x: rugWidth, y: rugHeight },
+    { x: 0, y: rugHeight },
+  ];
+  const rotated = rotatePoints(srcCorners, center, rotationDeg);
+  const scaled = scalePoints(rotated, center, scale);
+  const H = computeHomography(scaled, corners);
+  return homographyToMatrix3d(H);
+}
+
+/**
+ * Накладывает процедурную текстуру ворса (детерминированный микро-шум)
+ * на RGBA-буфер ковра. Та же математика, что в renderRugInRoom, —
+ * используется для предпросмотра через CSS transform, где пиксельный
+ * шум нельзя получить фильтрами. Прозрачные пиксели (alpha < 10) не трогаются.
+ */
+export function applyPileTexture(
+  pixels: Uint8ClampedArray,
+  width: number,
+  height: number,
+  amountPercent: number,
+): void {
+  const amount = clamp(amountPercent, 0, 100) / 100;
+  if (amount <= 0) return;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const idx = (y * width + x) * 4;
+      if (pixels[idx + 3] < 10) continue;
+      const noise = deterministicNoise(x * 3 + y * 7, x * 5 - y * 3, 42);
+      const shift = Math.round((noise - 0.5) * amount * 25);
+      if (shift === 0) continue;
+      pixels[idx] = clamp(pixels[idx] + shift, 0, 255);
+      pixels[idx + 1] = clamp(pixels[idx + 1] + shift, 0, 255);
+      pixels[idx + 2] = clamp(pixels[idx + 2] + shift, 0, 255);
+    }
+  }
+}

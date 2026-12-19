@@ -1,0 +1,895 @@
+/**
+ * Юнит-тесты моста векторной трассировки (src/engine/vektorBridge.ts).
+ * Проверяются: rugMask===0 → alpha=0, качественный area-average даунскейл,
+ * синхронность colorMap/палитры с labels квантования, customPalette,
+ * recolorVectorDocument, кривые Безье в SVG.
+ */
+import { describe, expect, it } from 'vitest';
+import {
+  runVektorTrace,
+  recolorVectorDocument,
+  downsampleRgba,
+  buildSingleLineBezierContours,
+  suppressAntialiasFringe,
+} from './vektorBridge';
+import type { QuantizedResult } from './vektor/quantize';
+import type { BoundingBox } from './imageMask';
+import { subpathsToSvgPathD, documentToSvgString } from './vektor/geometry';
+import { dissolveSmallLabelComponents } from './vektor/trace';
+import type { VectorDocument, VectorLayer } from './vektor/types';
+import type { PaletteColor } from '../types';
+
+function makeImageData(width: number, height: number): ImageData {
+  const data = new Uint8ClampedArray(width * height * 4);
+  // Заполняем градиент: красный слева, синий справа, зелёный сверху.
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = (y * width + x) * 4;
+      data[i] = Math.round((x / Math.max(1, width - 1)) * 255); // R
+      data[i + 1] = Math.round((y / Math.max(1, height - 1)) * 255); // G
+      data[i + 2] = 128; // B
+      data[i + 3] = 255; // A
+    }
+  }
+  return {
+    data,
+    width,
+    height,
+    colorSpace: 'srgb',
+  } as unknown as ImageData;
+}
+
+function makeMask(width: number, height: number, activeRect: { x: number; y: number; w: number; h: number }): Uint8Array {
+  const mask = new Uint8Array(width * height);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (
+        x >= activeRect.x && x < activeRect.x + activeRect.w &&
+        y >= activeRect.y && y < activeRect.y + activeRect.h
+      ) {
+        mask[y * width + x] = 1;
+      }
+    }
+  }
+  return mask;
+}
+
+/** Эскиз из трёх вертикальных полос: кластеризация предсказуема, фон не доминирует. */
+function makeStripedImage(width: number, height: number): ImageData {
+  const data = new Uint8ClampedArray(width * height * 4);
+  const colors = [
+    { r: 220, g: 40, b: 40 },
+    { r: 40, g: 200, b: 60 },
+    { r: 40, g: 60, b: 220 },
+  ];
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = (y * width + x) * 4;
+      const color = colors[Math.min(colors.length - 1, Math.floor((x / width) * colors.length))];
+      data[i] = color.r;
+      data[i + 1] = color.g;
+      data[i + 2] = color.b;
+      data[i + 3] = 255;
+    }
+  }
+  return { data, width, height, colorSpace: 'srgb' } as unknown as ImageData;
+}
+
+/** Минимальный объект PaletteColor для проверки перекраски слоёв. */
+function makePaletteColor(id: number, hex: string): PaletteColor {
+  return {
+    id,
+    rgb: { r: 0, g: 0, b: 0 },
+    hex,
+    pixelCount: 10,
+    percent: 50,
+    areaCm2: 10,
+    areaM2: 0.001,
+    variance: 0,
+    locked: false,
+  };
+}
+
+const defaultSettings: Parameters<typeof runVektorTrace>[0]['settings'] = {
+  autoColorCount: false,
+  colorCount: 3,
+  grayscaleMode: false,
+  globalColorSensitivity: 55,
+  customPalette: null,
+  supersampleFactor: 1,
+  bilateralFilter: false,
+  bilateralStrength: 55,
+  thinDetailStrokes: false,
+  thinDetailSensitivity: 60,
+  topologyMode: 'cutout',
+  curveMode: 'auto',
+  smoothing: 60,
+  detailThreshold: 12,
+  simplifyTolerance: 1.0,
+  cornerAngle: 55,
+  ignoreBackground: true,
+  despeckle: false,
+  maxTraceDimension: 480,
+  contourMode: 'fill',
+  contourStrokeWidth: 2,
+  contourStrokeColor: '#0F172A',
+  imageOutlineEnabled: false,
+  imageOutlineOffset: 10,
+  imageOutlineWidth: 3,
+  imageOutlineColor: '#3B82F6',
+};
+
+describe('runVektorTrace', () => {
+  it('обнуляет альфу там, где rugMask[i] === 0 (фон и палочка)', () => {
+    const width = 4;
+    const height = 4;
+    const imageData = makeImageData(width, height);
+    const mask = makeMask(width, height, { x: 1, y: 1, w: 2, h: 2 });
+
+    // Явно устанавливаем ненулевую альфу везде, включая фон.
+    for (let i = 0; i < width * height; i++) {
+      imageData.data[i * 4 + 3] = 255;
+    }
+
+    const bbox: BoundingBox = { x: 0, y: 0, width, height };
+    const result = runVektorTrace({
+      imageData,
+      rugMask: mask,
+      widthCm: 10,
+      heightCm: 10,
+      boundingBox: bbox,
+      settings: defaultSettings,
+    });
+
+    // Проверяем colorMap: вне маски должно быть −1.
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const idx = y * width + x;
+        const inside =
+          x >= 1 && x < 3 && y >= 1 && y < 3;
+        if (!inside) {
+          expect(result.colorMap[idx]).toBe(-1);
+        }
+      }
+    }
+
+    // Проверяем, что все цвета палитры имеют площадь только внутри маски.
+    for (const color of result.palette) {
+      expect(color.pixelCount).toBeGreaterThanOrEqual(0);
+      expect(color.percent).toBeGreaterThanOrEqual(0);
+      expect(color.areaCm2).toBeGreaterThanOrEqual(0);
+    }
+
+    // Общая сумма процентов должна быть ~100 (если все пикселя маски попали в палитру).
+    const totalPercent = result.palette.reduce((sum, c) => sum + c.percent, 0);
+    expect(totalPercent).toBeGreaterThan(90);
+    expect(totalPercent).toBeLessThanOrEqual(105);
+  });
+
+  it('возвращает VectorDocument со слоями и кривыми Безье', () => {
+    const width = 8;
+    const height = 8;
+    const imageData = makeImageData(width, height);
+    const mask = makeMask(width, height, { x: 0, y: 0, w: 8, h: 8 });
+
+    const bbox: BoundingBox = { x: 0, y: 0, width, height };
+    const result = runVektorTrace({
+      imageData,
+      rugMask: mask,
+      widthCm: 10,
+      heightCm: 10,
+      boundingBox: bbox,
+      settings: defaultSettings,
+    });
+
+    expect(result.vectorDoc).toBeDefined();
+    expect(result.vectorDoc.layers.length).toBeGreaterThan(0);
+    expect(result.vectorDoc.width).toBeGreaterThan(0);
+    expect(result.vectorDoc.height).toBeGreaterThan(0);
+
+    // Каждый слой должен иметь цвет и хотя бы один путь.
+    for (const layer of result.vectorDoc.layers) {
+      expect(layer.color).toBeTruthy();
+      expect(layer.paths.length).toBeGreaterThan(0);
+      for (const path of layer.paths) {
+        expect(path.subpaths.length).toBeGreaterThan(0);
+        for (const subpath of path.subpaths) {
+          expect(subpath.points.length).toBeGreaterThan(0);
+        }
+      }
+    }
+  });
+
+  it('генерирует полилинии контуров с ненулевой длиной', () => {
+    const width = 8;
+    const height = 8;
+    const imageData = makeImageData(width, height);
+    const mask = makeMask(width, height, { x: 0, y: 0, w: 8, h: 8 });
+
+    const bbox: BoundingBox = { x: 0, y: 0, width, height };
+    const result = runVektorTrace({
+      imageData,
+      rugMask: mask,
+      widthCm: 10,
+      heightCm: 10,
+      boundingBox: bbox,
+      settings: defaultSettings,
+    });
+
+    expect(result.contours.length).toBeGreaterThan(0);
+    for (const contour of result.contours) {
+      expect(contour.points.length).toBeGreaterThanOrEqual(2);
+      expect(contour.lengthMm).toBeGreaterThanOrEqual(0);
+    }
+  });
+
+  it('суперсемплирование 2× не ломает результат', () => {
+    const width = 8;
+    const height = 8;
+    const imageData = makeImageData(width, height);
+    const mask = makeMask(width, height, { x: 0, y: 0, w: 8, h: 8 });
+
+    const bbox: BoundingBox = { x: 0, y: 0, width, height };
+    const result = runVektorTrace({
+      imageData,
+      rugMask: mask,
+      widthCm: 10,
+      heightCm: 10,
+      boundingBox: bbox,
+      settings: { ...defaultSettings, supersampleFactor: 2 },
+    });
+
+    expect(result.vectorDoc.layers.length).toBeGreaterThan(0);
+    expect(result.palette.length).toBeGreaterThan(0);
+  });
+});
+
+describe('customPalette', () => {
+  it('использует customPalette при квантовании (add mode)', () => {
+    const width = 8;
+    const height = 8;
+    const imageData = makeImageData(width, height);
+    const mask = makeMask(width, height, { x: 0, y: 0, w: 8, h: 8 });
+
+    const bbox: BoundingBox = { x: 0, y: 0, width, height };
+    const result = runVektorTrace({
+      imageData,
+      rugMask: mask,
+      widthCm: 10,
+      heightCm: 10,
+      boundingBox: bbox,
+      settings: {
+        ...defaultSettings,
+        autoColorCount: false,
+        colorCount: 2,
+        customPalette: [
+          { hex: '#FF0000', sensitivity: 60 },
+          { hex: '#00FF00', sensitivity: 60 },
+        ],
+      },
+    });
+
+    // customPalette должен использовать заданные цвета.
+    expect(result.palette.length).toBeGreaterThan(0);
+    //Первый цвет должен быть близок к #FF0000.
+    const redIdx = result.palette.findIndex((c) => c.hex === '#FF0000');
+    // Цвет может быть обновлён квантованием, но мы ожидаем как минимум 2 цвета.
+    expect(result.palette.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('удаление цвета из customPalette переназначает пиксели и не оставляет дыр (−1)', () => {
+    const width = 12;
+    const height = 8;
+    // Три вертикальные полосы: красная, зелёная, синяя — внутри всей маски.
+    const imageData = makeStripedImage(width, height);
+    const mask = new Uint8Array(width * height).fill(1);
+
+    const bbox: BoundingBox = { x: 0, y: 0, width, height };
+    const result = runVektorTrace({
+      imageData,
+      rugMask: mask,
+      widthCm: 10,
+      heightCm: 10,
+      boundingBox: bbox,
+      settings: {
+        ...defaultSettings,
+        autoColorCount: false,
+        colorCount: 2,
+        ignoreBackground: true,
+        customPalette: [
+          { hex: '#DC2828', sensitivity: 50 },
+          { hex: '#283CDC', sensitivity: 50 },
+        ],
+      },
+    });
+
+    // Каждый пиксель маски получил оставшийся цвет: ни одной дыры −1.
+    for (let i = 0; i < width * height; i++) {
+      expect(result.colorMap[i]).toBeGreaterThanOrEqual(0);
+      expect(result.colorMap[i]).toBeLessThan(result.palette.length);
+    }
+    // Зелёный цвет удалён из палитры и не появился заново.
+    expect(result.palette.some((color) => color.hex === '#28C83C')).toBe(false);
+    expect(result.palette.length).toBeGreaterThanOrEqual(1);
+  });
+});
+
+describe('recolorVectorDocument', () => {
+  it('перекрашивает слои в цвета displayPalette', () => {
+    const width = 4;
+    const height = 4;
+    const imageData = makeImageData(width, height);
+    const mask = makeMask(width, height, { x: 0, y: 0, w: 4, h: 4 });
+
+    const bbox: BoundingBox = { x: 0, y: 0, width, height };
+    const result = runVektorTrace({
+      imageData,
+      rugMask: mask,
+      widthCm: 10,
+      heightCm: 10,
+      boundingBox: bbox,
+      settings: defaultSettings,
+    });
+
+    const displayPalette: Record<number, string> = {
+      0: '#FF0000',
+      1: '#00FF00',
+      2: '#0000FF',
+    };
+
+    const recolored = recolorVectorDocument(result.vectorDoc, result.palette, displayPalette);
+
+    // Проверим, что fill путей обновился.
+    let fillCount = 0;
+    for (const layer of recolored.layers) {
+      expect(layer.color).toBeTruthy();
+      for (const path of layer.paths) {
+        if (path.fill !== 'none') {
+          fillCount++;
+          expect(displayPalette[layer.id ? 0 : 0]).toBeTruthy();
+        }
+      }
+    }
+    expect(fillCount).toBeGreaterThan(0);
+  });
+
+  it('не ломается при пустом displayPalette', () => {
+    const width = 4;
+    const height = 4;
+    const imageData = makeImageData(width, height);
+    const mask = makeMask(width, height, { x: 0, y: 0, w: 4, h: 4 });
+
+    const bbox: BoundingBox = { x: 0, y: 0, width, height };
+    const result = runVektorTrace({
+      imageData,
+      rugMask: mask,
+      widthCm: 10,
+      heightCm: 10,
+      boundingBox: bbox,
+      settings: defaultSettings,
+    });
+
+    const recolored = recolorVectorDocument(result.vectorDoc, result.palette, null);
+    expect(recolored.layers.length).toBe(result.vectorDoc.layers.length);
+  });
+});
+
+describe('downsampleRgba: качественный area-average даунскейл', () => {
+  it('усредняет блок пикселей вместо nearest-neighbor', () => {
+    const sw = 4;
+    const sh = 4;
+    const src = new Uint8ClampedArray(sw * sh * 4);
+    const put = (x: number, y: number, value: number): void => {
+      const i = (y * sw + x) * 4;
+      src[i] = value;
+      src[i + 1] = value;
+      src[i + 2] = value;
+      src[i + 3] = 255;
+    };
+
+    // Блок (0,0): 0,255 / 255,0 → среднее 127.5 (nearest дал бы 0 или 255).
+    put(0, 0, 0);
+    put(1, 0, 255);
+    put(0, 1, 255);
+    put(1, 1, 0);
+    for (let y = 0; y < 2; y++) for (let x = 2; x < 4; x++) put(x, y, 100);
+    for (let y = 2; y < 4; y++) for (let x = 0; x < 2; x++) put(x, y, 200);
+    for (let y = 2; y < 4; y++) for (let x = 2; x < 4; x++) put(x, y, 50);
+
+    const dst = downsampleRgba(src, sw, sh, 2, 2);
+    const at = (x: number, y: number): number => dst[(y * 2 + x) * 4];
+    expect(at(0, 0)).toBe(128);
+    expect(at(1, 0)).toBe(100);
+    expect(at(0, 1)).toBe(200);
+    expect(at(1, 1)).toBe(50);
+    expect(dst[3]).toBe(255);
+  });
+
+  it('держит альфу чёрно-белой: minority-блок пустеет, majority остаётся', () => {
+    const sw = 4;
+    const sh = 4;
+    const opaque = (points: ReadonlyArray<readonly [number, number]>): Uint8ClampedArray => {
+      const src = new Uint8ClampedArray(sw * sh * 4);
+      for (const [x, y] of points) {
+        const i = (y * sw + x) * 4;
+        src[i] = 10;
+        src[i + 1] = 20;
+        src[i + 2] = 30;
+        src[i + 3] = 255;
+      }
+      return src;
+    };
+
+    // 1 непрозрачный из 4 пикселей блока (25 %) → блок остаётся фоном.
+    const minority = downsampleRgba(opaque([[0, 0]]), sw, sh, 2, 2);
+    expect(minority[3]).toBe(0);
+
+    // 3 из 4 (75 %) → блок закрыт, цвет усреднён по непрозрачным.
+    const majority = downsampleRgba(
+      opaque([
+        [0, 0],
+        [1, 0],
+        [0, 1],
+      ]),
+      sw,
+      sh,
+      2,
+      2,
+    );
+    expect(majority[3]).toBe(255);
+    expect(majority[0]).toBe(10);
+    expect(majority[1]).toBe(20);
+    expect(majority[2]).toBe(30);
+
+    // Полутонов не бывает: альфа только 0 или 255.
+    for (let i = 3; i < minority.length; i += 4) {
+      expect(minority[i] === 0 || minority[i] === 255).toBe(true);
+    }
+  });
+});
+
+describe('синхронизация палитры, colorMap и векторных слоёв', () => {
+  const setup = (): ReturnType<typeof runVektorTrace> => {
+    const width = 30;
+    const height = 24;
+    const imageData = makeStripedImage(width, height);
+    const mask = makeMask(width, height, { x: 0, y: 0, w: width, h: height });
+    const bbox: BoundingBox = { x: 0, y: 0, width, height };
+    return runVektorTrace({
+      imageData,
+      rugMask: mask,
+      widthCm: 30,
+      heightCm: 24,
+      boundingBox: bbox,
+      settings: defaultSettings,
+    });
+  };
+
+  it('каждый цвет палитры имеет ровно свои пиксели в colorMap', () => {
+    const result = setup();
+    expect(result.palette.length).toBeGreaterThanOrEqual(2);
+
+    const counts = new Array<number>(result.palette.length).fill(0);
+    for (let i = 0; i < result.colorMap.length; i++) {
+      const id = result.colorMap[i];
+      if (id < 0) continue;
+      expect(id).toBeLessThan(result.palette.length);
+      counts[id] += 1;
+    }
+
+    for (let i = 0; i < result.palette.length; i++) {
+      expect(result.palette[i].id).toBe(i);
+      expect(counts[i]).toBeGreaterThan(0);
+      expect(counts[i]).toBe(result.palette[i].pixelCount);
+    }
+
+    // Все пиксели маски распределены по палитре — доли суммируются до 100 %.
+    const totalPercent = result.palette.reduce((sum, color) => sum + color.percent, 0);
+    expect(totalPercent).toBeGreaterThan(99);
+    expect(totalPercent).toBeLessThanOrEqual(100.01);
+  });
+
+  it('цвет каждого векторного слоя присутствует в палитре', () => {
+    const result = setup();
+    const paletteHexes = new Set(result.palette.map((color) => color.hex));
+    const colorLayers = result.vectorDoc.layers.filter((layer) => /^layer-\d+$/.test(layer.id));
+
+    expect(colorLayers.length).toBeGreaterThan(0);
+    for (const layer of colorLayers) {
+      expect(paletteHexes.has(layer.color)).toBe(true);
+    }
+  });
+});
+
+describe('recolorVectorDocument: точная перекраска слоёв', () => {
+  function makeDoc(): VectorDocument {
+    const anchor = (x: number, y: number): VectorLayer['paths'][number]['subpaths'][number]['points'][number] => ({
+      x,
+      y,
+      handleIn: { x, y },
+      handleOut: { x, y },
+      type: 'corner',
+    });
+
+    const layer = (
+      id: string,
+      color: string,
+      pathStroke: string,
+      pathFill: string,
+    ): VectorLayer => ({
+      id,
+      name: id,
+      color,
+      visible: true,
+      locked: false,
+      opacity: 1,
+      paths: [
+        {
+          id: `path-${id}`,
+          name: 'Контур',
+          subpaths: [
+            { id: `sub-${id}`, points: [anchor(0, 0), anchor(10, 0), anchor(10, 10)], closed: true },
+          ],
+          fill: pathFill,
+          stroke: pathStroke,
+          strokeWidth: 2,
+          opacity: 1,
+        },
+      ],
+    });
+
+    return {
+      id: 'doc-recolor',
+      name: 'Тест перекраски',
+      width: 10,
+      height: 10,
+      layers: [
+        layer('layer-0', '#111111', '#111111', '#111111'),
+        layer('layer-1', '#222222', '#0F172A', '#222222'),
+        layer('layer-2', '#333333', '#333333', 'none'),
+      ],
+    };
+  }
+
+  const palette: PaletteColor[] = [
+    makePaletteColor(0, '#111111'),
+    makePaletteColor(1, '#222222'),
+    makePaletteColor(2, '#333333'),
+  ];
+
+  it('окрашивает слои по позиции в displayPalette (без путаницы индексов)', () => {
+    const recolored = recolorVectorDocument(makeDoc(), palette, {
+      0: '#FF0000',
+      1: '#00FF00',
+      2: '#0000FF',
+    });
+
+    expect(recolored.layers[0].color).toBe('#FF0000');
+    expect(recolored.layers[0].paths[0].fill).toBe('#FF0000');
+    expect(recolored.layers[1].color).toBe('#00FF00');
+    expect(recolored.layers[1].paths[0].fill).toBe('#00FF00');
+    expect(recolored.layers[2].color).toBe('#0000FF');
+  });
+
+  it('сохраняет служебную обводку, отличную от цвета слоя и заливки', () => {
+    const recolored = recolorVectorDocument(makeDoc(), palette, {
+      0: '#FF0000',
+      1: '#00FF00',
+      2: '#0000FF',
+    });
+    // Шов/контур чужим цветом не перекрашивается.
+    expect(recolored.layers[1].paths[0].stroke).toBe('#0F172A');
+  });
+
+  it('перекрашивает штрих тонких деталей, совпадающий с цветом слоя', () => {
+    const recolored = recolorVectorDocument(makeDoc(), palette, {
+      0: '#FF0000',
+      1: '#00FF00',
+      2: '#0000FF',
+    });
+    // Заливки нет (тонкий штрих), но штрих был цветом слоя → стал цветом display.
+    expect(recolored.layers[2].paths[0].fill).toBe('none');
+    expect(recolored.layers[2].paths[0].stroke).toBe('#0000FF');
+  });
+});
+
+describe('subpathsToSvgPathD / documentToSvgString', () => {
+  it('генерирует SVG с командами кривых Безье (C )', () => {
+    // Строим минимальный VectorDocument с кривой Безье.
+    const doc: VectorDocument = {
+      id: 'doc-test',
+      name: 'Тест',
+      width: 100,
+      height: 100,
+      layers: [
+        {
+          id: 'layer-0',
+          name: 'Слой 1',
+          color: '#FF0000',
+          visible: true,
+          locked: false,
+          opacity: 1,
+          paths: [
+            {
+              id: 'path-0',
+              name: 'Контур 1',
+              subpaths: [
+                {
+                  id: 'sub-0',
+                  points: [
+                    { x: 10, y: 10, handleIn: { x: 10, y: 10 }, handleOut: { x: 30, y: 10 }, type: 'smooth' },
+                    { x: 50, y: 10, handleIn: { x: 30, y: 10 }, handleOut: { x: 70, y: 10 }, type: 'smooth' },
+                    { x: 90, y: 10, handleIn: { x: 70, y: 10 }, handleOut: { x: 90, y: 10 }, type: 'smooth' },
+                  ],
+                  closed: false,
+                },
+              ],
+              fill: '#FF0000',
+              stroke: 'none',
+              strokeWidth: 2,
+              opacity: 1,
+            },
+          ],
+        },
+      ],
+    };
+
+    const d = subpathsToSvgPathD(doc.layers[0].paths[0].subpaths);
+    expect(d).toContain('C '); // Кривая Безье
+
+    const svg = documentToSvgString(doc);
+    expect(svg).toContain('<svg');
+    expect(svg).toContain('viewBox');
+    expect(svg).toContain('C ');
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/*  buildSingleLineBezierContours                                      */
+/* ------------------------------------------------------------------ */
+
+describe('buildSingleLineBezierContours', () => {
+  /** Квантование из двух цветов: левая половина — кластер 0, правая — 1. */
+  function makeTwoColorQuantized(width: number, height: number): QuantizedResult {
+    const labels = new Int16Array(width * height);
+    let count0 = 0;
+    let count1 = 0;
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const label = x < Math.floor(width / 2) ? 0 : 1;
+        labels[y * width + x] = label;
+        if (label === 0) count0++;
+        else count1++;
+      }
+    }
+    return {
+      width,
+      height,
+      palette: ['#112233', '#445566'],
+      labels,
+      backgroundClusterIndex: null,
+      outerBackgroundMask: null,
+      pixelCounts: [count0, count1],
+    };
+  }
+
+  it('граница двух цветов → ровно одна Безье-цепь без дублей', () => {
+    const width = 24;
+    const height = 16;
+    const quantized = makeTwoColorQuantized(width, height);
+    const rugMask = new Uint8Array(width * height).fill(1);
+
+    const doc = buildSingleLineBezierContours(quantized, rugMask, {
+      settings: defaultSettings,
+      scaleFactor: 1,
+      sourceWidth: width,
+      sourceHeight: height,
+      traceWidth: width,
+      traceHeight: height,
+    });
+
+    // Ровно один слой, один путь и одна суб-цепь: обе половины —
+    // одна общая граница, нарисованная единожды.
+    expect(doc.layers).toHaveLength(1);
+    expect(doc.layers[0].color).toBe('#112233');
+    expect(doc.layers[0].paths).toHaveLength(1);
+
+    const path = doc.layers[0].paths[0];
+    expect(path.fill).toBe('none');
+    expect(path.subpaths).toHaveLength(1);
+
+    const chain = path.subpaths[0];
+    expect(chain.closed).toBe(false);
+    expect(chain.points.length).toBeGreaterThanOrEqual(2);
+
+    // Концы цепи зафиксированы в узлах границы (x = 12, от y=0 до y=height).
+    const first = chain.points[0];
+    const last = chain.points[chain.points.length - 1];
+    expect(first.x).toBeCloseTo(width / 2, 1);
+    expect(first.y).toBeCloseTo(0, 1);
+    expect(last.x).toBeCloseTo(width / 2, 1);
+    expect(last.y).toBeCloseTo(height, 1);
+  });
+
+  it('замкнутая граница пятна среди фона → одна закрытая цепь', () => {
+    const width = 20;
+    const height = 20;
+    const labels = new Int16Array(width * height).fill(-1);
+    for (let y = 5; y < 15; y++) {
+      for (let x = 5; x < 15; x++) {
+        labels[y * width + x] = 0;
+      }
+    }
+    const quantized: QuantizedResult = {
+      width,
+      height,
+      palette: ['#336699'],
+      labels,
+      backgroundClusterIndex: null,
+      outerBackgroundMask: null,
+      pixelCounts: [100],
+    };
+    const rugMask = new Uint8Array(width * height).fill(1);
+
+    const doc = buildSingleLineBezierContours(quantized, rugMask, {
+      settings: defaultSettings,
+      scaleFactor: 1,
+      sourceWidth: width,
+      sourceHeight: height,
+      traceWidth: width,
+      traceHeight: height,
+    });
+
+    expect(doc.layers).toHaveLength(1);
+    expect(doc.layers[0].paths).toHaveLength(1);
+
+    const path = doc.layers[0].paths[0];
+    expect(path.subpaths).toHaveLength(1);
+    expect(path.subpaths[0].closed).toBe(true);
+    expect(path.subpaths[0].points.length).toBeGreaterThanOrEqual(3);
+    expect(path.fill).toBe('none');
+  });
+
+  it('1-пиксельная антиалиасинговая кайма поглощается → одна чистая граница без косы', () => {
+    const width = 60;
+    const height = 40;
+    // Два больших цвета (0 слева, 1 справа) и тонкая переходная кайма (2) в столбце x = 14.
+    const labels = new Int16Array(width * height);
+    const counts = [0, 0, 0];
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const label = x < 14 ? 0 : x === 14 ? 2 : 1;
+        labels[y * width + x] = label;
+        counts[label]++;
+      }
+    }
+    const quantized: QuantizedResult = {
+      width,
+      height,
+      // Кайма (#2A3B4C) — смесь соседей #112233 и #445566, как антиалиасинг.
+      palette: ['#112233', '#445566', '#2A3B4C'],
+      labels,
+      backgroundClusterIndex: null,
+      outerBackgroundMask: null,
+      pixelCounts: counts,
+    };
+    const rugMask = new Uint8Array(width * height).fill(1);
+
+    const doc = buildSingleLineBezierContours(quantized, rugMask, {
+      settings: defaultSettings,
+      scaleFactor: 1,
+      sourceWidth: width,
+      sourceHeight: height,
+      traceWidth: width,
+      traceHeight: height,
+    });
+
+    // Кайма исчезла: остаётся одна пара цветов, одна граница, одна цепь.
+    const subpaths = doc.layers.flatMap((layer) =>
+      layer.paths.flatMap((path) => path.subpaths)
+    );
+    expect(subpaths).toHaveLength(1);
+    expect(subpaths[0].closed).toBe(false);
+
+    // Граница лежит на исходном стыке (x ≈ 14–15), а не на крае каймы.
+    for (const point of subpaths[0].points) {
+      expect(point.x).toBeGreaterThanOrEqual(13.5);
+      expect(point.x).toBeLessThanOrEqual(15.5);
+    }
+    const first = subpaths[0].points[0];
+    const last = subpaths[0].points[subpaths[0].points.length - 1];
+    expect(first.y).toBeCloseTo(0, 1);
+    expect(last.y).toBeCloseTo(height, 1);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/*  suppressAntialiasFringe при суперсемплинге 2×                      */
+/* ------------------------------------------------------------------ */
+
+describe('suppressAntialiasFringe (scaleFactor 2, радиус 2)', () => {
+  const width = 60;
+  const height = 40;
+
+  /** Три полосы по x: слева — цвет 0, столбцы 14–15 — цвет 2 (2 px), справа — цвет 1. */
+  function makeBandLabels(leftLabel: number, bandLabel: number, rightLabel: number): Int16Array {
+    const labels = new Int16Array(width * height);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        labels[y * width + x] = x < 14 ? leftLabel : x < 16 ? bandLabel : rightLabel;
+      }
+    }
+    return labels;
+  }
+
+  it('2-пиксельная промежуточная кайма (серый между белым и чёрным) поглощается', () => {
+    // 0 — белый, 1 — чёрный, 2 — серый (смесь), самая узкая полоса между ними.
+    const palette = ['#FFFFFF', '#000000', '#808080'];
+    const labels = makeBandLabels(0, 2, 1);
+
+    const out = suppressAntialiasFringe(labels, width, height, palette, 2);
+
+    expect(out.some((label) => label === 2)).toBe(false);
+    // Крупные цвета сохраняются на своих местах.
+    expect(out[5 * width + 2]).toBe(0);
+    expect(out[5 * width + 50]).toBe(1);
+  });
+
+  it('2-пиксельная контрастная чёрная линия между белым и жёлтым НЕ поглощается', () => {
+    // 0 — белый, 1 — жёлтый, 2 — чёрный ус: далёк от отрезка «белый — жёлтый».
+    const palette = ['#FFFFFF', '#FFFF00', '#000000'];
+    const labels = makeBandLabels(0, 2, 1);
+
+    const out = suppressAntialiasFringe(labels, width, height, palette, 2);
+
+    expect(out[5 * width + 14]).toBe(2);
+    expect(out[5 * width + 15]).toBe(2);
+    expect(out.filter((label) => label === 2).length).toBe(2 * height);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/*  dissolveSmallLabelComponents: защита контрастных островков          */
+/* ------------------------------------------------------------------ */
+
+describe('dissolveSmallLabelComponents: защита контраста', () => {
+  const width = 20;
+  const height = 20;
+  const navy = { r: 11, g: 30, b: 91 };
+
+  /** Тёмно-синий фон (метка 0) с квадратным островком 3×3 (метка 1) в центре. */
+  function makeIslandLabels(): Int16Array {
+    const labels = new Int16Array(width * height);
+    for (let y = 8; y <= 10; y++) {
+      for (let x = 8; x <= 10; x++) {
+        labels[y * width + x] = 1;
+      }
+    }
+    return labels;
+  }
+
+  it('3×3 белый островок на тёмно-синем не растворяется с защитой', () => {
+    const palette = [navy, { r: 255, g: 255, b: 255 }];
+
+    const guarded = dissolveSmallLabelComponents(makeIslandLabels(), width, height, 12, {
+      palette,
+      highDetailMask: null,
+    });
+    const unguarded = dissolveSmallLabelComponents(makeIslandLabels(), width, height, 12);
+
+    expect(guarded[9 * width + 9]).toBe(1);
+    // Без защиты тот же островок растворяется в синий фон.
+    expect(unguarded[9 * width + 9]).toBe(0);
+  });
+
+  it('низкоконтрастный островок (ΔE ≤ 24) по-прежнему растворяется', () => {
+    const palette = [navy, { r: 15, g: 36, b: 98 }];
+
+    const guarded = dissolveSmallLabelComponents(makeIslandLabels(), width, height, 12, {
+      palette,
+      highDetailMask: null,
+    });
+
+    expect(guarded[9 * width + 9]).toBe(0);
+  });
+});

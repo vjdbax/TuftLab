@@ -11,6 +11,7 @@ import type {
   ProjectorWindowMode,
   SavedProject,
   SavedProjectMeta,
+  SavedRoomTemplate,
   YarnCatalog,
 } from '../src/types';
 import { PEKHORKA_CATALOG } from '../src/data/pekhorkaCatalog';
@@ -500,6 +501,104 @@ function deleteProject(id: string): boolean {
 }
 
 /* ------------------------------------------------------------------ */
+/*  Фото-шаблоны комнат («Примерка в интерьере»)                       */
+/* ------------------------------------------------------------------ */
+
+/** Полный путь к базе шаблонов: <userData>/room-templates.json */
+function getRoomTemplatesPath(): string {
+  return path.join(app.getPath('userData'), 'room-templates.json');
+}
+
+/** Проверяет, что значение — точка с конечными координатами. */
+function isPoint(value: unknown): value is { x: number; y: number } {
+  if (typeof value !== 'object' || value === null) return false;
+  const point = value as { x?: unknown; y?: unknown };
+  return typeof point.x === 'number' && Number.isFinite(point.x)
+    && typeof point.y === 'number' && Number.isFinite(point.y);
+}
+
+/** Минимальная проверка структуры шаблона; битые записи отбрасываются. */
+function normalizeRoomTemplate(raw: unknown): SavedRoomTemplate | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const record = raw as Record<string, unknown>;
+  if (typeof record.id !== 'string' || sanitizeProjectId(record.id) === null) return null;
+  if (typeof record.name !== 'string' || record.name.trim().length === 0) return null;
+  if (record.mode !== 'floor' && record.mode !== 'wall') return null;
+  if (typeof record.imageDataUrl !== 'string' || !record.imageDataUrl.startsWith('data:')) {
+    return null;
+  }
+  const cornersRaw = record.corners;
+  if (!Array.isArray(cornersRaw) || cornersRaw.length !== 4 || !cornersRaw.every(isPoint)) {
+    return null;
+  }
+
+  const shadowIntensity =
+    typeof record.shadowIntensity === 'number' && Number.isFinite(record.shadowIntensity)
+      ? Math.min(100, Math.max(0, record.shadowIntensity))
+      : 40;
+  const brightness =
+    typeof record.brightness === 'number' && Number.isFinite(record.brightness)
+      ? Math.min(140, Math.max(60, record.brightness))
+      : 100;
+
+  return {
+    id: record.id,
+    name: record.name.slice(0, 120),
+    mode: record.mode,
+    imageDataUrl: record.imageDataUrl,
+    corners: cornersRaw.map((point) => ({ x: point.x, y: point.y })),
+    shadowIntensity,
+    brightness,
+  };
+}
+
+/** Читает базу шаблонов; повреждённый файл → пустой список. */
+function readRoomTemplates(): SavedRoomTemplate[] {
+  try {
+    const raw = fs.readFileSync(getRoomTemplatesPath(), 'utf8');
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map(normalizeRoomTemplate)
+      .filter((template): template is SavedRoomTemplate => template !== null);
+  } catch {
+    return [];
+  }
+}
+
+function writeRoomTemplates(templates: SavedRoomTemplate[]): void {
+  const file = getRoomTemplatesPath();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(templates, null, 2), 'utf8');
+}
+
+/** Создаёт или обновляет шаблон в базе (по id). */
+function saveRoomTemplate(template: SavedRoomTemplate): boolean {
+  const normalized = normalizeRoomTemplate(template);
+  if (normalized === null) return false;
+  const list = readRoomTemplates();
+  const index = list.findIndex((item) => item.id === normalized.id);
+  if (index >= 0) {
+    list[index] = normalized;
+  } else {
+    list.push(normalized);
+  }
+  writeRoomTemplates(list);
+  return true;
+}
+
+/** Удаляет шаблон по id; true, если найден и удалён. */
+function deleteRoomTemplate(id: string): boolean {
+  const safeId = sanitizeProjectId(id);
+  if (safeId === null) return false;
+  const list = readRoomTemplates();
+  const next = list.filter((item) => item.id !== safeId);
+  if (next.length === list.length) return false;
+  writeRoomTemplates(next);
+  return true;
+}
+
+/* ------------------------------------------------------------------ */
 /*  IPC                                                                */
 /* ------------------------------------------------------------------ */
 
@@ -532,6 +631,17 @@ function registerIpcHandlers(): void {
     },
   );
   ipcMain.handle('projects:delete', (_event, id: string): boolean => deleteProject(id));
+
+  /* ---- Фото-шаблоны комнат («Примерка в интерьере») ---- */
+  ipcMain.handle('rooms:list', (): SavedRoomTemplate[] => readRoomTemplates());
+  ipcMain.handle(
+    'rooms:save',
+    (_event, template: SavedRoomTemplate): boolean => {
+      if (typeof template !== 'object' || template === null) return false;
+      return saveRoomTemplate(template);
+    },
+  );
+  ipcMain.handle('rooms:delete', (_event, id: string): boolean => deleteRoomTemplate(id));
 
   /* ---- Многоэкранный проектор 2.0 ---- */
   ipcMain.handle('projector:getDisplays', (): ProjectorDisplayInfo[] => listProjectorDisplays());

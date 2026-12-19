@@ -5,6 +5,7 @@ import type {
   ProjectorOpenParams,
   ProjectorSceneState,
   SavedProject,
+  SavedRoomTemplate,
   YarnCatalog,
 } from '../src/types';
 
@@ -25,6 +26,10 @@ const api: ElectronApi = {
   saveProject: (project: SavedProject): Promise<boolean> =>
     ipcRenderer.invoke('projects:save', project),
   deleteProject: (id: string): Promise<boolean> => ipcRenderer.invoke('projects:delete', id),
+  roomsList: () => ipcRenderer.invoke('rooms:list'),
+  roomsSave: (template: SavedRoomTemplate): Promise<boolean> =>
+    ipcRenderer.invoke('rooms:save', template),
+  roomsDelete: (id: string): Promise<boolean> => ipcRenderer.invoke('rooms:delete', id),
 
   /* ---- Многоэкранный проектор 2.0 ---- */
   projectorGetDisplays: () => ipcRenderer.invoke('projector:getDisplays'),

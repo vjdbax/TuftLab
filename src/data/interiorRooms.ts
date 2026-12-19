@@ -1,12 +1,14 @@
 /**
- * Оффлайн-пресеты интерьеров для живой примерки ковра.
- * Все сцены генерируются локально на OffscreenCanvas без внешних URL,
- * чтобы приложение работало полностью оффлайн в .exe.
+ * Оффлайн-пресеты фонов для живой примерки ковра.
+ * Всего два нейтральных студийных фона (светлый и графитовый) —
+ * без нарисованных примитивов (треугольников, диванов), чтобы ковёр
+ * читался сам по себе. Фоны генерируются локально на OffscreenCanvas,
+ * приложение работает полностью оффлайн.
  */
 
 import type { Point2D } from '../engine/interiorMockup';
 
-/** Один пресет интерьера. */
+/** Один пресет фона комнаты. */
 export interface InteriorRoomPreset {
   /** Уникальный идентификатор пресета. */
   id: string;
@@ -21,257 +23,99 @@ export interface InteriorRoomPreset {
 }
 
 /* ------------------------------------------------------------------ */
-/*  Вспомогательные функции рисования                                 */
+/*  1. Светлая студия (нейтральный светлый градиент)                   */
 /* ------------------------------------------------------------------ */
 
-function drawRect(
-  ctx: OffscreenCanvasRenderingContext2D,
-  x: number,
-  y: number,
-  w: number,
-  h: number,
-  color: string,
-): void {
-  ctx.fillStyle = color;
-  ctx.fillRect(x, y, w, h);
-}
-
-function drawLinearGradientRect(
-  ctx: OffscreenCanvasRenderingContext2D,
-  x: number,
-  y: number,
-  w: number,
-  h: number,
-  color1: string,
-  color2: string,
-  x0 = 0,
-  y0 = 0,
-  x1 = 1,
-  y1 = 1,
-): void {
-  const grad = ctx.createLinearGradient(x0, y0, x1, y1);
-  grad.addColorStop(0, color1);
-  grad.addColorStop(1, color2);
-  ctx.fillStyle = grad;
-  ctx.fillRect(x, y, w, h);
-}
-
-function drawRadialGradientRect(
-  ctx: OffscreenCanvasRenderingContext2D,
-  x: number,
-  y: number,
-  w: number,
-  h: number,
-  color1: string,
-  color2: string,
-  cx: number,
-  cy: number,
-  r: number,
-): void {
-  const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, r);
-  grad.addColorStop(0, color1);
-  grad.addColorStop(1, color2);
-  ctx.fillStyle = grad;
-  ctx.fillRect(x, y, w, h);
-}
-
-/* ------------------------------------------------------------------ */
-/*  1. Сканди-гостиная (на полу)                                      */
-/* ------------------------------------------------------------------ */
-
-function renderScandiLivingRoom(canvas: OffscreenCanvas): void {
+function renderLightStudio(canvas: OffscreenCanvas): void {
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
   const w = canvas.width;
   const h = canvas.height;
 
-  // Светлый паркет в перспективе (пол).
-  drawLinearGradientRect(ctx, 0, h * 0.45, w, h * 0.55, '#f5f5f0', '#e8e5d8');
+  // Мягкий вертикальный градиент «полотна»: светлее сверху, чуть теплее снизу.
+  const base = ctx.createLinearGradient(0, 0, 0, h);
+  base.addColorStop(0, '#f7f7f5');
+  base.addColorStop(0.55, '#efeeea');
+  base.addColorStop(1, '#e6e4de');
+  ctx.fillStyle = base;
+  ctx.fillRect(0, 0, w, h);
 
-  // Плинтус у стены.
-  drawRect(ctx, 0, h * 0.42, w, h * 0.03, '#d4c7b8');
+  // Радиальное пятно рассеянного света сверху (без жёстких краёв).
+  const light = ctx.createRadialGradient(w * 0.5, h * 0.05, 0, w * 0.5, h * 0.05, h * 0.9);
+  light.addColorStop(0, 'rgba(255,255,255,0.55)');
+  light.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = light;
+  ctx.fillRect(0, 0, w, h);
 
-  // Стена за плинтусом (светло-серая).
-  drawLinearGradientRect(ctx, 0, 0, w, h * 0.42, '#fafafa', '#eeeeee');
-
-  // Край дивана в правом нижнем углу.
-  ctx.fillStyle = '#c0a080';
-  ctx.beginPath();
-  ctx.moveTo(w * 0.55, h * 0.85);
-  ctx.lineTo(w * 0.95, h * 0.88);
-  ctx.lineTo(w * 1.0, h * 0.95);
-  ctx.lineTo(w * 0.5, h * 1.0);
-  ctx.closePath();
-  ctx.fill();
-
-  // Тень от дивана.
-  ctx.fillStyle = 'rgba(0,0,0,0.15)';
-  ctx.beginPath();
-  ctx.moveTo(w * 0.55, h * 0.88);
-  ctx.lineTo(w * 0.95, h * 0.91);
-  ctx.lineTo(w, h * 0.98);
-  ctx.lineTo(w * 0.5, h);
-  ctx.closePath();
-  ctx.fill();
-
-  // Мягкий свет от окна (левая сторона).
-  drawRadialGradientRect(
-    ctx,
-    0,
-    0,
-    w * 0.4,
-    h * 0.4,
-    'rgba(255,255,255,0.25)',
-    'rgba(255,255,255,0)',
-    w * 0.1,
-    h * 0.1,
-    w * 0.5,
-  );
+  // Лёгкая виньетка по краям для глубины.
+  const vignette = ctx.createRadialGradient(w * 0.5, h * 0.5, h * 0.3, w * 0.5, h * 0.5, h);
+  vignette.addColorStop(0, 'rgba(0,0,0,0)');
+  vignette.addColorStop(1, 'rgba(0,0,0,0.10)');
+  ctx.fillStyle = vignette;
+  ctx.fillRect(0, 0, w, h);
 }
 
 /* ------------------------------------------------------------------ */
-/*  2. Лофт-студия (на полу)                                          */
+/*  2. Тёмный графит (нейтральный тёмный фон)                          */
 /* ------------------------------------------------------------------ */
 
-function renderLoftStudio(canvas: OffscreenCanvas): void {
+function renderDarkGraphite(canvas: OffscreenCanvas): void {
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
   const w = canvas.width;
   const h = canvas.height;
 
-  // Тёмный бетонный пол в перспективе.
-  drawLinearGradientRect(ctx, 0, h * 0.5, w, h * 0.5, '#3d3d3d', '#2a2a2a');
+  // Глубокий графитовый градиент.
+  const base = ctx.createLinearGradient(0, 0, w, h);
+  base.addColorStop(0, '#23252a');
+  base.addColorStop(0.5, '#1b1d21');
+  base.addColorStop(1, '#141619');
+  ctx.fillStyle = base;
+  ctx.fillRect(0, 0, w, h);
 
-  // Фактурная стена на фоне (кирпич/бетон).
-  drawLinearGradientRect(ctx, 0, 0, w, h * 0.5, '#5a5a5a', '#4a4a4a');
+  // Тёплое рассеянное пятно сверху (имитация софита).
+  const light = ctx.createRadialGradient(w * 0.5, h * 0.0, 0, w * 0.5, h * 0.0, h * 0.85);
+  light.addColorStop(0, 'rgba(255,236,210,0.16)');
+  light.addColorStop(1, 'rgba(255,236,210,0)');
+  ctx.fillStyle = light;
+  ctx.fillRect(0, 0, w, h);
 
-  // Линия раздела пол/стена.
-  drawRect(ctx, 0, h * 0.48, w, h * 0.04, '#1a1a1a');
-
-  // Окно или проём в правой части стены.
-  drawRect(ctx, w * 0.6, h * 0.05, w * 0.25, h * 0.2, '#2a2a2a');
-  ctx.strokeStyle = '#4a4a4a';
-  ctx.lineWidth = 3;
-  ctx.strokeRect(w * 0.6, h * 0.05, w * 0.25, h * 0.2);
+  // Виньетка.
+  const vignette = ctx.createRadialGradient(w * 0.5, h * 0.5, h * 0.25, w * 0.5, h * 0.5, h);
+  vignette.addColorStop(0, 'rgba(0,0,0,0)');
+  vignette.addColorStop(1, 'rgba(0,0,0,0.35)');
+  ctx.fillStyle = vignette;
+  ctx.fillRect(0, 0, w, h);
 }
 
 /* ------------------------------------------------------------------ */
-/*  3. Светлая стена (панно)                                          */
-/* ------------------------------------------------------------------ */
-
-function renderLightWall(canvas: OffscreenCanvas): void {
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return;
-  const w = canvas.width;
-  const h = canvas.height;
-
-  // Светлая интерьерная стена.
-  drawLinearGradientRect(ctx, 0, 0, w, h * 0.85, '#fdfdfd', '#f0f0f0');
-
-  // Полоса пола в нижней части.
-  drawRect(ctx, 0, h * 0.85, w, h * 0.15, '#e8e8e8');
-
-  // Плинтус.
-  drawRect(ctx, 0, h * 0.83, w, h * 0.02, '#d0d0d0');
-
-  // Мягкая верхняя подсветка (свет от потолка).
-  drawRadialGradientRect(
-    ctx,
-    0,
-    0,
-    w,
-    h * 0.3,
-    'rgba(255,255,255,0.35)',
-    'rgba(255,255,255,0)',
-    w * 0.5,
-    h * 0.05,
-    w * 0.6,
-  );
-}
-
-/* ------------------------------------------------------------------ */
-/*  4. Тёмная галерея (панно)                                         */
-/* ------------------------------------------------------------------ */
-
-function renderDarkGallery(canvas: OffscreenCanvas): void {
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return;
-  const w = canvas.width;
-  const h = canvas.height;
-
-  // Глубокий графитовый фон.
-  drawLinearGradientRect(ctx, 0, 0, w, h, '#1a1a1a', '#0f0f0f');
-
-  // Тёплое пятно спот-света сверху.
-  drawRadialGradientRect(
-    ctx,
-    0,
-    0,
-    w,
-    h * 0.5,
-    'rgba(255,210,160,0.15)',
-    'rgba(0,0,0,0)',
-    w * 0.5,
-    h * 0.05,
-    w * 0.4,
-  );
-
-  // Линия пола в нижней части (тёмная).
-  drawRect(ctx, 0, h * 0.9, w, h * 0.1, '#0a0a0a');
-}
-
-/* ------------------------------------------------------------------ */
-/*  Пресеты                                                           */
+/*  Пресеты                                                            */
 /* ------------------------------------------------------------------ */
 
 export const INTERIOR_ROOMS: InteriorRoomPreset[] = [
   {
-    id: 'scandi-floor',
-    label: 'Сканди-гостиная (на полу)',
+    id: 'studio-light',
+    label: 'Светлая студия (на полу)',
     mode: 'floor',
     defaultCorners: [
-      { x: 0.25, y: 0.55 },
-      { x: 0.75, y: 0.52 },
-      { x: 0.8, y: 0.9 },
-      { x: 0.2, y: 0.95 },
+      { x: 0.22, y: 0.52 },
+      { x: 0.78, y: 0.5 },
+      { x: 0.84, y: 0.92 },
+      { x: 0.16, y: 0.96 },
     ],
-    renderBackground: renderScandiLivingRoom,
+    renderBackground: renderLightStudio,
   },
   {
-    id: 'loft-floor',
-    label: 'Лофт-студия (на полу)',
-    mode: 'floor',
-    defaultCorners: [
-      { x: 0.2, y: 0.55 },
-      { x: 0.8, y: 0.52 },
-      { x: 0.85, y: 0.95 },
-      { x: 0.15, y: 0.98 },
-    ],
-    renderBackground: renderLoftStudio,
-  },
-  {
-    id: 'light-wall',
-    label: 'Светлая стена (панно)',
+    id: 'graphite-dark',
+    label: 'Тёмный графит (на стене)',
     mode: 'wall',
     defaultCorners: [
-      { x: 0.2, y: 0.2 },
-      { x: 0.8, y: 0.18 },
-      { x: 0.82, y: 0.82 },
-      { x: 0.18, y: 0.85 },
+      { x: 0.18, y: 0.18 },
+      { x: 0.82, y: 0.16 },
+      { x: 0.84, y: 0.84 },
+      { x: 0.16, y: 0.87 },
     ],
-    renderBackground: renderLightWall,
-  },
-  {
-    id: 'dark-wall',
-    label: 'Тёмная галерея (панно)',
-    mode: 'wall',
-    defaultCorners: [
-      { x: 0.15, y: 0.15 },
-      { x: 0.85, y: 0.12 },
-      { x: 0.88, y: 0.88 },
-      { x: 0.12, y: 0.9 },
-    ],
-    renderBackground: renderDarkGallery,
+    renderBackground: renderDarkGraphite,
   },
 ];
 

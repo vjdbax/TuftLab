@@ -1,6 +1,6 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import type { ReactElement } from 'react';
-import { Coins, Palette, Plus, Ruler, Trash2, X } from 'lucide-react';
+import { Coins, Database, Download, Palette, Plus, Ruler, Trash2, Upload, X } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import type {
   AppSettings,
@@ -9,7 +9,24 @@ import type {
   YarnLine,
   YarnShade,
 } from '../types';
-import { computeYarnGramsPerM2 } from '../engine/yarnAndCost';
+import { applyLineBasePrice, computeYarnGramsPerM2 } from '../engine/yarnAndCost';
+import {
+  applyCsvToLine,
+  createLineFromCsv,
+  exportCatalogToCsv,
+  exportFullBackupJson,
+  mergeMissingShades,
+  parseFullBackupJson,
+  parsePekhorkaCsv,
+} from '../engine/catalogIo';
+import type { CsvImportMode, CsvLineMeta, ParsedShadeRow } from '../engine/catalogIo';
+import { PEKHORKA_CATALOG } from '../data/pekhorkaCatalog';
+import {
+  listRoomTemplates,
+  loadAllProjects,
+  persistProject,
+  persistRoomTemplate,
+} from '../store/storage';
 
 const INPUT_CLS =
   'w-full rounded-md border border-slate-700 bg-[#0b1119] px-2 py-1.5 text-sm text-slate-200 ' +
@@ -20,12 +37,32 @@ const SMALL_INPUT_CLS =
   'min-w-0 rounded border border-slate-700 bg-[#0b1119] px-1.5 py-1 text-[11px] text-slate-300 ' +
   'outline-none transition focus:border-indigo-500 disabled:opacity-50';
 
-type SettingsTab = 'yarn' | 'materials' | 'currency';
+type SettingsTab = 'yarn' | 'materials' | 'currency' | 'db';
 
 const TABS: readonly { key: SettingsTab; label: string; icon: LucideIcon }[] = [
   { key: 'yarn', label: 'Пряжа и Пехорка', icon: Palette },
   { key: 'materials', label: 'Ткань, клей и работа', icon: Ruler },
   { key: 'currency', label: 'Валюта и курсы', icon: Coins },
+  { key: 'db', label: 'Импорт / Экспорт БД', icon: Database },
+];
+
+/** Режимы импорта CSV в справочник пряжи. */
+const CSV_MODES: readonly { key: CsvImportMode; label: string; description: string }[] = [
+  {
+    key: 'merge',
+    label: 'Обновить/дополнить текущую линейку',
+    description: 'Существующие коды обновятся из файла, новые добавятся',
+  },
+  {
+    key: 'replace',
+    label: 'Заменить оттенки линейки',
+    description: 'Все оттенки выбранной линейки заменяются на файловые',
+  },
+  {
+    key: 'create',
+    label: 'Создать новую линейку из CSV',
+    description: 'Новая линейка с указанными названием, весом, длиной и ценой',
+  },
 ];
 
 const CURRENCY_CODES: readonly CurrencyCode[] = ['BYN', 'RUB', 'USD'];
@@ -36,6 +73,38 @@ let uidCounter = 0;
 function uid(prefix: string): string {
   uidCounter += 1;
   return `${prefix}-${Date.now().toString(36)}-${uidCounter}`;
+}
+
+/** Скачивает текстовый файл через временный URL (офлайн, без сети). */
+function downloadText(text: string, filename: string, mime: string): void {
+  const blob = new Blob([text], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.download = filename;
+  link.href = url;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
+
+/** Читает файл как UTF-8 текст. */
+function readTextFile(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+    reader.onerror = () => reject(reader.error ?? new Error('Не удалось прочитать файл.'));
+    reader.readAsText(file, 'utf-8');
+  });
+}
+
+/** Подсказка «где купить»: группа цвета и магазины РБ. */
+function buildShadeHint(shade: YarnShade): string {
+  const parts: string[] = [];
+  if (shade.group) parts.push(shade.group);
+  if (shade.buyUrl) parts.push(`купить: ${shade.buyUrl}`);
+  if (shade.otherShops) parts.push(`ещё: ${shade.otherShops}`);
+  return parts.join(' · ');
 }
 
 /** Нормализует HEX к виду #rrggbb (для input[type=color]). */
@@ -163,6 +232,21 @@ export default function SettingsModal({
   const [tab, setTab] = useState<SettingsTab>('yarn');
   const [editingLineId, setEditingLineId] = useState(settings.selectedLineId);
 
+  /* ---- Импорт / Экспорт БД ---- */
+  const csvFileRef = useRef<HTMLInputElement | null>(null);
+  const backupFileRef = useRef<HTMLInputElement | null>(null);
+  const [csvRows, setCsvRows] = useState<ParsedShadeRow[] | null>(null);
+  const [csvFileName, setCsvFileName] = useState('');
+  const [csvMode, setCsvMode] = useState<CsvImportMode>('merge');
+  const [importStatus, setImportStatus] = useState<string | null>(null);
+  const [backupStatus, setBackupStatus] = useState<string | null>(null);
+  const [newLineName, setNewLineName] = useState('Импорт из CSV');
+  const [newLineWeight, setNewLineWeight] = useState(100);
+  const [newLineLength, setNewLineLength] = useState(200);
+  const [newLinePrice, setNewLinePrice] = useState(8.5);
+  /* Статус действий с каталогом (глобальная цена, обновление Пехорки). */
+  const [catalogStatus, setCatalogStatus] = useState<string | null>(null);
+
   if (!open) return null;
 
   const patch = (partial: Partial<AppSettings>): void => {
@@ -192,6 +276,28 @@ export default function SettingsModal({
           : line,
       ),
     });
+  };
+
+  /** Глобальная цена: устанавливает базовую цену линейки всем её оттенкам. */
+  const handleApplyBasePriceToAll = (): void => {
+    if (!editingLine) return;
+    const next = applyLineBasePrice(editingLine, editingLine.basePriceByn);
+    updateLine(editingLine.id, { basePriceByn: next.basePriceByn, shades: next.shades });
+    setCatalogStatus(
+      `Цена ${next.basePriceByn.toFixed(2)} BYN применена к ${next.shades.length} оттенкам линейки «${next.name}».`,
+    );
+  };
+
+  /** Доливает недостающие оттенки эталонного каталога Пехорки (271 цвет РБ). */
+  const handleRefreshPekhorkaCatalog = (): void => {
+    const result = mergeMissingShades(catalog, PEKHORKA_CATALOG);
+    const total = result.catalog.lines.reduce((sum, line) => sum + line.shades.length, 0);
+    if (result.added === 0) {
+      setCatalogStatus(`Каталог Пехорки уже полный: ${total} оттенков, обновление не требуется.`);
+      return;
+    }
+    onCatalogChange(result.catalog);
+    setCatalogStatus(`Каталог обновлён: добавлено ${result.added} оттенков, всего ${total}.`);
   };
 
   const handleAddShade = (): void => {
@@ -250,6 +356,121 @@ export default function SettingsModal({
   };
 
   const gramsPerM2 = computeYarnGramsPerM2(settings);
+
+  /* ------------------------------------------------------------------ */
+  /*  Импорт CSV                                                        */
+  /* ------------------------------------------------------------------ */
+
+  const handleCsvFile = (event: React.ChangeEvent<HTMLInputElement>): void => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    void readTextFile(file)
+      .then((text) => {
+        const rows = parsePekhorkaCsv(text, editingLine?.basePriceByn ?? 4.5);
+        setCsvRows(rows);
+        setCsvFileName(file.name);
+        setImportStatus(
+          rows.length > 0
+            ? null
+            : 'Не удалось распознать строки: проверьте колонки (Код; Название; HEX; Цена; …) и разделитель.',
+        );
+      })
+      .catch(() => {
+        setCsvRows(null);
+        setImportStatus('Не удалось прочитать файл.');
+      });
+  };
+
+  const handleApplyImport = (): void => {
+    if (!csvRows || csvRows.length === 0) return;
+
+    if (csvMode === 'create') {
+      const meta: CsvLineMeta = {
+        name: newLineName.trim() || 'Импорт из CSV',
+        skeinWeightG: Math.max(1, newLineWeight),
+        skeinLengthM: Math.max(1, newLineLength),
+        strandRange: '1–2',
+        basePriceByn: Math.max(0, newLinePrice),
+      };
+      const lineId = uid('line');
+      const line = createLineFromCsv(lineId, meta, csvRows);
+      onCatalogChange({ ...catalog, lines: [...catalog.lines, line] });
+      setEditingLineId(lineId);
+      setImportStatus(`Создана линейка «${line.name}»: оттенков — ${line.shades.length}.`);
+      setCsvRows(null);
+      return;
+    }
+
+    if (!editingLine) return;
+    const next = applyCsvToLine(editingLine, csvRows, csvMode);
+    onCatalogChange({
+      ...catalog,
+      lines: catalog.lines.map((line) => (line.id === next.id ? next : line)),
+    });
+    setImportStatus(
+      `${csvMode === 'replace' ? 'Заменены' : 'Обновлены'} оттенки линейки «${next.name}»: всего — ${next.shades.length}.`,
+    );
+    setCsvRows(null);
+  };
+
+  /* ------------------------------------------------------------------ */
+  /*  Экспорт линейки и полный бэкап                                    */
+  /* ------------------------------------------------------------------ */
+
+  const handleExportCsv = (): void => {
+    if (!editingLine) return;
+    downloadText(exportCatalogToCsv(editingLine), `line_${editingLine.id}.csv`, 'text/csv;charset=utf-8');
+    setBackupStatus(`Линейка «${editingLine.name}» выгружена в CSV (${editingLine.shades.length} оттенков).`);
+  };
+
+  const handleBackupDownload = (): void => {
+    void (async () => {
+      try {
+        const [projects, roomTemplates] = await Promise.all([loadAllProjects(), listRoomTemplates()]);
+        const json = exportFullBackupJson({ settings, catalog, projects, roomTemplates });
+        downloadText(
+          json,
+          `tuftlab_backup_${new Date().toISOString().slice(0, 10)}.json`,
+          'application/json;charset=utf-8',
+        );
+        setBackupStatus(
+          `Бэкап сохранён: линеек — ${catalog.lines.length}, проектов — ${projects.length}, шаблонов комнат — ${roomTemplates.length}.`,
+        );
+      } catch {
+        setBackupStatus('Не удалось сформировать бэкап.');
+      }
+    })();
+  };
+
+  const handleRestoreFile = (event: React.ChangeEvent<HTMLInputElement>): void => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    void readTextFile(file)
+      .then(async (text) => {
+        const backup = parseFullBackupJson(text);
+        if (!backup) {
+          setBackupStatus('Файл не распознан как бэкап TuftLab (нет метки версии формата).');
+          return;
+        }
+        if (backup.settings) onSettingsChange(backup.settings);
+        if (backup.catalog && backup.catalog.lines.length > 0) onCatalogChange(backup.catalog);
+
+        let restoredProjects = 0;
+        for (const project of backup.projects) {
+          if (await persistProject(project)) restoredProjects++;
+        }
+        let restoredRooms = 0;
+        for (const template of backup.roomTemplates) {
+          if (await persistRoomTemplate(template)) restoredRooms++;
+        }
+        setBackupStatus(
+          `Восстановлено: настроек — ${backup.settings ? 1 : 0}, каталогов — ${backup.catalog ? 1 : 0}, проектов — ${restoredProjects}, шаблонов комнат — ${restoredRooms}.`,
+        );
+      })
+      .catch(() => setBackupStatus('Не удалось прочитать файл бэкапа.'));
+  };
 
   return (
     <div
@@ -406,17 +627,34 @@ export default function SettingsModal({
 
               {/* Каталог Пехорки */}
               <div className="border-t border-slate-800 pt-4">
-                <div className="mb-2 flex items-center justify-between">
+                <div className="mb-2 flex items-center justify-between gap-2">
                   <SectionTitle>Каталог пряжи (редактируемый)</SectionTitle>
-                  <button
-                    type="button"
-                    className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800/60 px-2 py-1 text-[11px] text-slate-300 transition-colors hover:border-slate-600 hover:text-slate-100"
-                    onClick={handleAddLine}
-                  >
-                    <Plus className="h-3 w-3" />
-                    Линейка
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800/60 px-2 py-1 text-[11px] text-slate-300 transition-colors hover:border-indigo-500/60 hover:text-indigo-300"
+                      onClick={handleRefreshPekhorkaCatalog}
+                      title="Долить недостающие оттенки эталонного каталога, не трогая ваши правки"
+                    >
+                      <Database className="h-3 w-3" />
+                      Обновить каталог Пехорки (271 цвет РБ)
+                    </button>
+                    <button
+                      type="button"
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800/60 px-2 py-1 text-[11px] text-slate-300 transition-colors hover:border-slate-600 hover:text-slate-100"
+                      onClick={handleAddLine}
+                    >
+                      <Plus className="h-3 w-3" />
+                      Линейка
+                    </button>
+                  </div>
                 </div>
+
+                {catalogStatus ? (
+                  <p className="mb-2 rounded-md border border-slate-800 bg-[#0b1119] px-2 py-1.5 text-[11px] text-slate-400">
+                    {catalogStatus}
+                  </p>
+                ) : null}
 
                 <div className="mb-3 flex items-center gap-2">
                   <select
@@ -500,6 +738,16 @@ export default function SettingsModal({
                       />
                     </div>
 
+                    <button
+                      type="button"
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800/60 px-2 py-1 text-[11px] text-slate-300 transition-colors hover:border-indigo-500/60 hover:text-indigo-300"
+                      onClick={handleApplyBasePriceToAll}
+                      title="Установить текущую базовую цену всем оттенкам этой линейки"
+                    >
+                      <Coins className="h-3 w-3" />
+                      Применить ко всем оттенкам
+                    </button>
+
                     <div className="flex items-center justify-between">
                       <span className="text-[11px] text-slate-500">
                         Оттенков: {editingLine.shades.length}
@@ -516,60 +764,64 @@ export default function SettingsModal({
 
                     <div className="space-y-1.5">
                       {editingLine.shades.map((shade) => (
-                        <div
-                          key={shade.id}
-                          className="flex items-center gap-1.5 rounded-md border border-slate-800 bg-[#0b1119] px-2 py-1.5"
-                        >
-                          <input
-                            className={`${SMALL_INPUT_CLS} w-14 shrink-0`}
-                            value={shade.number}
-                            placeholder="№"
-                            title="Заводской номер"
-                            onChange={(event) =>
-                              updateShade(editingLine.id, shade.id, { number: event.target.value })
-                            }
-                          />
-                          <input
-                            className={`${SMALL_INPUT_CLS} flex-1`}
-                            value={shade.name}
-                            placeholder="Название оттенка"
-                            onChange={(event) =>
-                              updateShade(editingLine.id, shade.id, { name: event.target.value })
-                            }
-                          />
-                          <input
-                            type="color"
-                            className="h-7 w-8 shrink-0 cursor-pointer rounded border border-slate-700 bg-slate-800 p-0.5"
-                            value={normalizeHex(shade.hex)}
-                            title="HEX-код оттенка"
-                            onChange={(event) =>
-                              updateShade(editingLine.id, shade.id, { hex: event.target.value })
-                            }
-                          />
-                          <input
-                            type="number"
-                            className={`${SMALL_INPUT_CLS} w-16 shrink-0`}
-                            value={shade.priceByn}
-                            min={0}
-                            step={0.1}
-                            title="Цена мотка, BYN"
-                            onChange={(event) => {
-                              if (event.target.value === '') return;
-                              const price = Number(event.target.value);
-                              if (Number.isFinite(price) && price >= 0) {
-                                updateShade(editingLine.id, shade.id, { priceByn: price });
+                        <div key={shade.id} className="rounded-md border border-slate-800 bg-[#0b1119] px-2 py-1.5">
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              className={`${SMALL_INPUT_CLS} w-14 shrink-0`}
+                              value={shade.number}
+                              placeholder="№"
+                              title="Заводской номер"
+                              onChange={(event) =>
+                                updateShade(editingLine.id, shade.id, { number: event.target.value })
                               }
-                            }}
-                          />
-                          <button
-                            type="button"
-                            className="shrink-0 rounded p-1 text-slate-600 transition-colors hover:text-rose-300 disabled:opacity-30"
-                            onClick={() => handleRemoveShade(shade.id)}
-                            disabled={editingLine.shades.length <= 1}
-                            title="Удалить оттенок"
-                          >
-                            <Trash2 className="h-3 w-3" />
-                          </button>
+                            />
+                            <input
+                              className={`${SMALL_INPUT_CLS} flex-1`}
+                              value={shade.name}
+                              placeholder="Название оттенка"
+                              onChange={(event) =>
+                                updateShade(editingLine.id, shade.id, { name: event.target.value })
+                              }
+                            />
+                            <input
+                              type="color"
+                              className="h-7 w-8 shrink-0 cursor-pointer rounded border border-slate-700 bg-slate-800 p-0.5"
+                              value={normalizeHex(shade.hex)}
+                              title="HEX-код оттенка"
+                              onChange={(event) =>
+                                updateShade(editingLine.id, shade.id, { hex: event.target.value })
+                              }
+                            />
+                            <input
+                              type="number"
+                              className={`${SMALL_INPUT_CLS} w-16 shrink-0`}
+                              value={shade.priceByn}
+                              min={0}
+                              step={0.1}
+                              title="Цена мотка, BYN"
+                              onChange={(event) => {
+                                if (event.target.value === '') return;
+                                const price = Number(event.target.value);
+                                if (Number.isFinite(price) && price >= 0) {
+                                  updateShade(editingLine.id, shade.id, { priceByn: price });
+                                }
+                              }}
+                            />
+                            <button
+                              type="button"
+                              className="shrink-0 rounded p-1 text-slate-600 transition-colors hover:text-rose-300 disabled:opacity-30"
+                              onClick={() => handleRemoveShade(shade.id)}
+                              disabled={editingLine.shades.length <= 1}
+                              title="Удалить оттенок"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </div>
+                          {shade.group || shade.buyUrl || shade.otherShops ? (
+                            <div className="mt-1 truncate text-[10px] leading-tight text-slate-600" title={buildShadeHint(shade)}>
+                              {buildShadeHint(shade)}
+                            </div>
+                          ) : null}
                         </div>
                       ))}
                     </div>
@@ -817,6 +1069,186 @@ export default function SettingsModal({
                   в выбранной валюте. Все цены в настройках всегда вводятся в BYN, пересчёт в RUB
                   и USD происходит только при отображении.
                 </p>
+              </div>
+            </>
+          ) : null}
+
+          {/* -------- Вкладка 4: Импорт / Экспорт БД -------- */}
+          {tab === 'db' ? (
+            <>
+              <div className="space-y-3">
+                <SectionTitle>Импорт CSV (оттенки пряжи)</SectionTitle>
+                <p className="text-[10px] leading-relaxed text-slate-600">
+                  Колонки: Код; Название цвета; HEX; Цена; Группа оттенка; Где купить в Беларуси;
+                  Другие магазины РБ. Разделители «,», «;» и табуляция, кавычки поддерживаются,
+                  цена «4,5» и пустая цена тоже. Однозначный код «1» дополняется до «01».
+                </p>
+
+                <input
+                  ref={csvFileRef}
+                  type="file"
+                  accept=".csv,.tsv,.txt,text/csv,text/plain"
+                  className="hidden"
+                  onChange={handleCsvFile}
+                />
+                <button
+                  type="button"
+                  className="inline-flex items-center gap-2 rounded-md border border-slate-700 bg-slate-800/60 px-3 py-2 text-xs text-slate-300 transition-colors hover:border-slate-600 hover:text-slate-100"
+                  onClick={() => csvFileRef.current?.click()}
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  Импорт CSV
+                </button>
+
+                {csvRows !== null ? (
+                  <div className="space-y-2.5 rounded-lg border border-slate-800 bg-[#0b1119] p-3">
+                    <div className="text-xs text-slate-300">
+                      Распознано оттенков: <b className="text-indigo-300">{csvRows.length}</b>
+                      {csvFileName ? <span className="text-slate-500"> · {csvFileName}</span> : null}
+                    </div>
+
+                    <div className="space-y-1.5">
+                      {CSV_MODES.map((mode) => (
+                        <button
+                          key={mode.key}
+                          type="button"
+                          className={`w-full rounded-md border px-2.5 py-2 text-left transition-colors ${
+                            csvMode === mode.key
+                              ? 'border-indigo-500/60 bg-indigo-500/15'
+                              : 'border-slate-700 bg-slate-800/40 hover:border-slate-600'
+                          }`}
+                          onClick={() => setCsvMode(mode.key)}
+                        >
+                          <span
+                            className={`block text-xs ${csvMode === mode.key ? 'text-indigo-200' : 'text-slate-300'}`}
+                          >
+                            {mode.label}
+                          </span>
+                          <span className="mt-0.5 block text-[10px] leading-tight text-slate-600">
+                            {mode.description}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+
+                    {csvMode === 'create' ? (
+                      <div className="grid grid-cols-2 gap-2">
+                        <label className="col-span-2 block">
+                          <span className="mb-1 block text-[11px] text-slate-400">Название линейки</span>
+                          <input
+                            className={SMALL_INPUT_CLS}
+                            value={newLineName}
+                            onChange={(event) => setNewLineName(event.target.value)}
+                          />
+                        </label>
+                        <label className="block">
+                          <span className="mb-1 block text-[11px] text-slate-400">Вес мотка, г</span>
+                          <input
+                            type="number"
+                            min={1}
+                            className={SMALL_INPUT_CLS}
+                            value={newLineWeight}
+                            onChange={(event) => setNewLineWeight(Number(event.target.value) || 1)}
+                          />
+                        </label>
+                        <label className="block">
+                          <span className="mb-1 block text-[11px] text-slate-400">Длина мотка, м</span>
+                          <input
+                            type="number"
+                            min={1}
+                            className={SMALL_INPUT_CLS}
+                            value={newLineLength}
+                            onChange={(event) => setNewLineLength(Number(event.target.value) || 1)}
+                          />
+                        </label>
+                        <label className="block">
+                          <span className="mb-1 block text-[11px] text-slate-400">Цена, BYN</span>
+                          <input
+                            type="number"
+                            min={0}
+                            step={0.1}
+                            className={SMALL_INPUT_CLS}
+                            value={newLinePrice}
+                            onChange={(event) => setNewLinePrice(Number(event.target.value) || 0)}
+                          />
+                        </label>
+                        <div className="flex items-end text-[10px] text-slate-600">
+                          Сложение: 1–2
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="text-[11px] text-slate-500">
+                        Целевая линейка: {editingLine ? editingLine.name : '—'}
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      className="w-full rounded-md bg-indigo-500 px-3 py-2 text-xs font-medium text-white transition-colors hover:bg-indigo-400 disabled:opacity-50"
+                      disabled={csvRows.length === 0 || (csvMode !== 'create' && !editingLine)}
+                      onClick={handleApplyImport}
+                    >
+                      Применить импорт
+                    </button>
+                  </div>
+                ) : null}
+
+                {importStatus ? (
+                  <div className="rounded-md border border-slate-800 bg-slate-900/60 px-3 py-2 text-[11px] text-slate-400">
+                    {importStatus}
+                  </div>
+                ) : null}
+              </div>
+
+              <div className="space-y-3 border-t border-slate-800 pt-4">
+                <SectionTitle>Экспорт и полный бэкап</SectionTitle>
+                <div className="space-y-2">
+                  <button
+                    type="button"
+                    className="inline-flex w-full items-center gap-2 rounded-md border border-slate-700 bg-slate-800/60 px-3 py-2 text-xs text-slate-300 transition-colors hover:border-slate-600 hover:text-slate-100 disabled:opacity-50"
+                    disabled={!editingLine}
+                    onClick={handleExportCsv}
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Экспорт линейки в CSV{editingLine ? ` (${editingLine.name})` : ''}
+                  </button>
+
+                  <button
+                    type="button"
+                    className="inline-flex w-full items-center gap-2 rounded-md border border-slate-700 bg-slate-800/60 px-3 py-2 text-xs text-slate-300 transition-colors hover:border-slate-600 hover:text-slate-100"
+                    onClick={handleBackupDownload}
+                  >
+                    <Database className="h-3.5 w-3.5" />
+                    Скачать полный бэкап (.json)
+                  </button>
+
+                  <input
+                    ref={backupFileRef}
+                    type="file"
+                    accept=".json,application/json"
+                    className="hidden"
+                    onChange={handleRestoreFile}
+                  />
+                  <button
+                    type="button"
+                    className="inline-flex w-full items-center gap-2 rounded-md border border-slate-700 bg-slate-800/60 px-3 py-2 text-xs text-slate-300 transition-colors hover:border-rose-500/50 hover:text-rose-200"
+                    onClick={() => backupFileRef.current?.click()}
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    Восстановить из бэкапа (.json)
+                  </button>
+                </div>
+
+                <p className="text-[10px] leading-relaxed text-slate-600">
+                  В бэкап входят настройки, каталог пряжи, все проекты и фото-шаблоны комнат.
+                  Восстановление перезаписывает текущие настройки и каталог.
+                </p>
+
+                {backupStatus ? (
+                  <div className="rounded-md border border-slate-800 bg-slate-900/60 px-3 py-2 text-[11px] text-slate-400">
+                    {backupStatus}
+                  </div>
+                ) : null}
               </div>
             </>
           ) : null}

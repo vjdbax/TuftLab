@@ -2,6 +2,7 @@
  * Общие типы проекта TuftLab.
  * Модуль импортируется и рендер-процессом (src/), и main-процессом Electron (electron/).
  */
+import type { Point2D } from '../engine/interiorMockup';
 
 /** Поддерживаемые валюты отображения. */
 export type CurrencyCode = 'BYN' | 'RUB' | 'USD';
@@ -120,7 +121,7 @@ export type BackgroundMode = 'auto' | 'rectangle';
 export type CanvasTool = 'hand' | 'wand' | 'eyedropper';
 
 /** Режим просмотра холста. */
-export type ViewMode = 'original' | 'yarn' | 'contours' | 'complexity';
+export type ViewMode = 'original' | 'split' | 'yarn' | 'contours' | 'complexity';
 
 /** Точка полилинии контура в пиксельных координатах. */
 export interface ContourPoint {
@@ -193,6 +194,12 @@ export interface YarnShade {
   hex: string;
   /** Цена мотка, BYN. */
   priceByn: number;
+  /** Группа цвета (например «Синие / голубые») — подсказка в справочнике. */
+  group?: string;
+  /** Ссылка на покупку в Беларуси. */
+  buyUrl?: string;
+  /** Другие магазины РБ через « / » (подсказка «где купить»). */
+  otherShops?: string;
 }
 
 /** Линейка пряжи в каталоге. */
@@ -312,8 +319,8 @@ export interface ProjectRestoreParams {
   gunWidthMm: number;
   /** Минимальная площадь мелкой детали, мм². */
   minIslandAreaMm2: number;
-  /** Сглаживание контуров, 0..5. */
-  contourSmoothing: number;
+  /** Сглаживание контуров, 0..5 (устарело: контуры строятся из кривых Безье). */
+  contourSmoothing?: number;
   /** Толщина линий контура, px. */
   lineThicknessPx: number;
   /** Инверсия контуров (белые линии на чёрном). */
@@ -348,6 +355,27 @@ export interface SavedProject {
   yarnMatches: YarnMatch[];
   /** Снимок итоговой сметы (в BYN). */
   estimate: EstimateResult | null;
+}
+
+/**
+ * Сохранённый фото-шаблон комнаты для «Примерки в интерьере».
+ * Хранится в <userData>/room-templates.json (или localStorage в браузере).
+ */
+export interface SavedRoomTemplate {
+  /** Уникальный строковый идентификатор. */
+  id: string;
+  /** Название шаблона, например «Гостиная у окна». */
+  name: string;
+  /** Режим размещения ковра: на полу или на стене. */
+  mode: 'floor' | 'wall';
+  /** Фото комнаты (data:URL, PNG/JPG/WebP). */
+  imageDataUrl: string;
+  /** Четыре нормализованных угла размещения ковра (0..1). */
+  corners: Point2D[];
+  /** Интенсивность тени ковра, % (0–100). */
+  shadowIntensity: number;
+  /** Яркость ковра, % (60–140). */
+  brightness: number;
 }
 
 /** Краткая карточка проекта для списка. */
@@ -391,11 +419,107 @@ export interface PaletteColor {
   locked: boolean;
 }
 
+/* ------------------------------------------------------------------ */
+/*  Настройки векторной трассировки (движок vektor)                   */
+/* ------------------------------------------------------------------ */
+
+/** Режим подгонки кривых Безье. */
+export type CurveFitMode = 'auto' | 'smooth' | 'tight' | 'poly';
+
+/** Коэффициент суперсемплирования. */
+export type SupersampleFactor = 1 | 2 | 4;
+
+/** Режим топологии слоёв контуров. */
+export type LayerTopologyMode = 'cutout' | 'stacking';
+
+/** Режим отрисовки контура. */
+export type ContourRenderMode = 'fill' | 'fill-stroke' | 'stroke-only';
+
+/** Параметры векторной трассировки (клонируются из DEFAULT_VEKTOR_TRACE_SETTINGS). */
+export interface VektorTraceSettings {
+  autoColorCount: boolean;
+  colorCount: number;
+  grayscaleMode: boolean;
+  globalColorSensitivity: number;
+  customPalette: { hex: string; sensitivity: number }[] | null;
+  supersampleFactor: SupersampleFactor;
+  bilateralFilter: boolean;
+  bilateralStrength: number;
+  thinDetailStrokes: boolean;
+  thinDetailSensitivity: number;
+  topologyMode: LayerTopologyMode;
+  curveMode: CurveFitMode;
+  smoothing: number;
+  detailThreshold: number;
+  simplifyTolerance: number;
+  cornerAngle: number;
+  ignoreBackground: boolean;
+  despeckle: boolean;
+  maxTraceDimension: number;
+  /** Защита мелких логотипов, надписей и редких акцентных цветов. */
+  preserveSmallDetails: boolean;
+  contourMode: ContourRenderMode;
+  contourStrokeWidth: number;
+  contourStrokeColor: string;
+  imageOutlineEnabled: boolean;
+  imageOutlineOffset: number;
+  imageOutlineWidth: number;
+  imageOutlineColor: string;
+}
+
+/** Результат работы моста трассировки. */
+export interface VektorTraceResult {
+  /** Векторный документ со слоями и кривыми Безье. */
+  vectorDoc: import('../engine/vektor/types').VectorDocument;
+  /** Единый контурный документ: одна Безье-цепь на границу двух цветов. */
+  contourVectorDoc: import('../engine/vektor/types').VectorDocument;
+  /** Синхронизированная палитра с процентами и площадями внутри rugMask. */
+  palette: PaletteColor[];
+  /** Карта цветов в координатах рабочего изображения (−1 вне маски). */
+  colorMap: Int16Array;
+  /** Гладкие полилинии, дискретизированные из contourVectorDoc. */
+  contours: ContourPath[];
+}
+
+/** Значения по умолчанию для настроек трассировки. */
+export const DEFAULT_VEKTOR_TRACE_SETTINGS: VektorTraceSettings = {
+  autoColorCount: true,
+  colorCount: 5,
+  grayscaleMode: false,
+  globalColorSensitivity: 55,
+  customPalette: null,
+  supersampleFactor: 2,
+  bilateralFilter: true,
+  bilateralStrength: 55,
+  thinDetailStrokes: true,
+  thinDetailSensitivity: 60,
+  topologyMode: 'stacking',
+  curveMode: 'auto',
+  smoothing: 60,
+  detailThreshold: 12,
+  simplifyTolerance: 1.0,
+  cornerAngle: 55,
+  ignoreBackground: true,
+  despeckle: true,
+  maxTraceDimension: 640,
+  preserveSmallDetails: true,
+  contourMode: 'fill',
+  contourStrokeWidth: 2,
+  contourStrokeColor: '#0F172A',
+  imageOutlineEnabled: false,
+  imageOutlineOffset: 10,
+  imageOutlineWidth: 3,
+  imageOutlineColor: '#3B82F6',
+};
+
 /** Тип листа для печати 1:1. */
 export type PdfPaperFormat = 'A4' | 'A3';
 
 /** Ориентация листа. */
 export type PdfOrientation = 'portrait' | 'landscape' | 'auto';
+
+/** Режим содержимого листов PDF-трафарета. */
+export type PdfContentMode = 'contours' | 'yarn-colors' | 'original';
 
 /** Настройки генерации PDF-трафарета. */
 export interface PdfExportOptions {
@@ -405,8 +529,8 @@ export interface PdfExportOptions {
   marginMm: number;
   /** Нахлёст листов для склейки, мм. */
   overlapMm: number;
-  /** Режим содержимого: только векторные контуры или цвета + контуры. */
-  contentMode: 'contours' | 'yarn-colors';
+  /** Режим содержимого: контуры, цвета + контуры или оригинальный снимок. */
+  contentMode: PdfContentMode;
   /** Отзеркалить по горизонтали. */
   mirrored: boolean;
   /** Добавить первую страницу со схемой сборки. */
@@ -576,6 +700,12 @@ export interface ElectronApi {
   loadProject: (id: string) => Promise<SavedProject | null>;
   saveProject: (project: SavedProject) => Promise<boolean>;
   deleteProject: (id: string) => Promise<boolean>;
+  /** Список фото-шаблонов комнат для примерки. */
+  roomsList: () => Promise<SavedRoomTemplate[]>;
+  /** Создаёт или обновляет фото-шаблон комнаты. */
+  roomsSave: (template: SavedRoomTemplate) => Promise<boolean>;
+  /** Удаляет фото-шаблон комнаты; true, если удалён. */
+  roomsDelete: (id: string) => Promise<boolean>;
   /** Список подключённых дисплеев. */
   projectorGetDisplays: () => Promise<ProjectorDisplayInfo[]>;
   /** Создаёт (или обновляет) окно проекции на выбранном дисплее. */

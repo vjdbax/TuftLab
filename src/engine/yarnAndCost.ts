@@ -61,6 +61,50 @@ export function findShade(
   return null;
 }
 
+/** Максимальная длина короткого префикса линейки (бейдж в списках). */
+export const YARN_LINE_PREFIX_MAX = 4;
+
+/**
+ * Генерирует короткий префикс линейки из первых букв слов названия:
+ * «Пехорка Детская новинка» → «ПДН», «Пехорка Удачный выбор» → «ПУВ»,
+ * «Пехорка Бисерная» → «ПБ». Слова, начинающиеся не с буквы, пропускаются;
+ * при пустом результате возвращается пустая строка.
+ */
+export function yarnLinePrefix(lineName: string): string {
+  const words = lineName.trim().split(/\s+/);
+  let prefix = '';
+  for (const word of words) {
+    const first = word.charAt(0);
+    if (!/^[A-Za-zА-Яа-яЁё]$/.test(first)) continue;
+    prefix += first.toUpperCase();
+    if (prefix.length >= YARN_LINE_PREFIX_MAX) break;
+  }
+  return prefix;
+}
+
+/**
+ * Обновляет базовую цену линейки и оттенки.
+ * `onlyMatchedPrice` (обычно прежняя базовая цена) — пересчитываются только
+ * оттенки с этой ценой; без него цена ставится всем оттенкам линейки.
+ * Чистая функция: исходная линейка не изменяется.
+ */
+export function applyLineBasePrice(
+  line: YarnLine,
+  newBasePrice: number,
+  onlyMatchedPrice?: number,
+): YarnLine {
+  const price = Math.max(0, newBasePrice);
+  return {
+    ...line,
+    basePriceByn: price,
+    shades: line.shades.map((shade) =>
+      onlyMatchedPrice === undefined || shade.priceByn === onlyMatchedPrice
+        ? { ...shade, priceByn: price }
+        : shade,
+    ),
+  };
+}
+
 /**
  * Сопоставляет каждый цвет палитры эскиза с ближайшим оттенком пряжи
  * по перцептивной разнице ΔE (CIELAB). Ручное переопределение применяется

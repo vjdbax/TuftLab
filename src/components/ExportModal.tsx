@@ -22,12 +22,14 @@ import type {
   CurrencyCode,
   EstimateResult,
   ExchangeRates,
+  PdfContentMode,
   PdfExportOptions,
   ViewMode,
   YarnCatalog,
 } from '../types';
 import type { PreparedImage } from '../engine/imageMask';
 import type { BoundingBox } from '../engine/imageMask';
+import type { VectorDocument } from '../engine/vektor/types';
 import {
   calculatePdfTileGrid,
   formatClientQuoteText,
@@ -56,6 +58,8 @@ interface ExportModalProps {
   onToggleMirrored: () => void;
   yarnPalette: { r: number; g: number; b: number }[] | null;
   colorMap: Int16Array | null;
+  /** Векторный документ трассировки: при наличии SVG строится из слоёв Безье. */
+  vectorDoc?: VectorDocument | null;
   estimate: EstimateResult | null;
   settings: { currency: CurrencyCode; exchangeRates: ExchangeRates };
   /** Каталог пряжи для списков закупки (полные названия линеек и оттенков). */
@@ -108,6 +112,7 @@ export default function ExportModal(props: ExportModalProps): ReactElement | nul
     onToggleMirrored,
     yarnPalette,
     colorMap,
+    vectorDoc = null,
     estimate,
     settings,
     catalog,
@@ -126,7 +131,7 @@ export default function ExportModal(props: ExportModalProps): ReactElement | nul
   const [pdfOrientation, setPdfOrientation] = useState<'portrait' | 'landscape' | 'auto'>('auto');
   const [pdfMargin, setPdfMargin] = useState(10);
   const [pdfOverlap, setPdfOverlap] = useState(5);
-  const [pdfContentMode, setPdfContentMode] = useState<'contours' | 'yarn-colors'>('contours');
+  const [pdfContentMode, setPdfContentMode] = useState<PdfContentMode>('contours');
   const [pdfMirrored, setPdfMirrored] = useState(isMirrored);
   const [pdfIncludeMap, setPdfIncludeMap] = useState(true);
   const [pdfGrid, setPdfGrid] = useState<ReturnType<typeof calculatePdfTileGrid> | null>(null);
@@ -164,22 +169,21 @@ export default function ExportModal(props: ExportModalProps): ReactElement | nul
     if (!prepared || !contourPaths || !pdfGrid) return;
     setPdfDownloading(true);
     try {
-      // Растровый слой для режима «цвета пряжи»: рисуем ковёр в цветах
-      // выбранной пряжи (или оригинальных цветах эскиза при выключенном
-      // режиме), а не исходное изображение.
-      let yarnImageData: ImageData | undefined;
-      if (pdfContentMode === 'yarn-colors') {
+      // Растровый слой для режимов «цвета пряжи» и «оригинал»: рисуем ковёр
+      // в цветах выбранной пряжи либо исходный снимок (с удалённым фоном).
+      let rasterImageData: ImageData | undefined;
+      if (pdfContentMode === 'yarn-colors' || pdfContentMode === 'original') {
         const pixels = composeRugPixels({
           source: prepared.imageData.data,
           width: prepared.width,
           height: prepared.height,
           mask,
-          viewMode: 'yarn',
+          viewMode: pdfContentMode === 'original' ? 'original' : 'yarn',
           colorMap,
           palette: yarnPalette,
           highlightColor: null,
         });
-        yarnImageData = new ImageData(
+        rasterImageData = new ImageData(
           new Uint8ClampedArray(pixels),
           prepared.width,
           prepared.height,
@@ -193,7 +197,7 @@ export default function ExportModal(props: ExportModalProps): ReactElement | nul
         heightCm,
         paths: contourPaths,
         bbox,
-        yarnImageData,
+        rasterImageData,
       });
       downloadBlob(blob, `trapeciya_${widthCm}x${heightCm}cm_1to1.pdf`);
     } finally {
@@ -206,17 +210,18 @@ export default function ExportModal(props: ExportModalProps): ReactElement | nul
   const [pngDownloading, setPngDownloading] = useState(false);
 
   const svgContent = useMemo((): string => {
-    if (!prepared || !contourPaths) return '';
+    if (!prepared || (!contourPaths && !vectorDoc)) return '';
     return generateContoursSvg({
       widthCm,
       heightCm,
-      paths: contourPaths,
+      paths: contourPaths ?? [],
       thicknessMm: contourThicknessPx / prepared.width * (widthCm * 10),
       mirrored: pdfMirrored,
-      backgroundColor: '#ffffff',
+      backgroundColor: contourInverted ? '#000000' : '#ffffff',
       lineColor: contourInverted ? '#ffffff' : '#000000',
+      vectorDoc,
     });
-  }, [prepared, contourPaths, widthCm, heightCm, contourThicknessPx, pdfMirrored, contourInverted]);
+  }, [prepared, contourPaths, vectorDoc, widthCm, heightCm, contourThicknessPx, pdfMirrored, contourInverted]);
 
   const handleDownloadSvg = useCallback((): void => {
     if (!svgContent) return;
@@ -280,7 +285,9 @@ export default function ExportModal(props: ExportModalProps): ReactElement | nul
 
   const yarnListText = useMemo((): string => {
     if (!estimate) return '';
-    return formatYarnShoppingListText(catalog, selectedLineId, estimate);
+    return formatYarnShoppingListText(catalog, selectedLineId, estimate, {
+      includeShopHints: true,
+    });
   }, [catalog, selectedLineId, estimate]);
 
   /* ---- Превью раскладки: миниатюра эскиза/контуров под сеткой листов ---- */
@@ -314,7 +321,12 @@ export default function ExportModal(props: ExportModalProps): ReactElement | nul
             width,
             height,
             mask,
-            viewMode: pdfContentMode === 'yarn-colors' ? 'yarn' : viewMode,
+            viewMode:
+              pdfContentMode === 'yarn-colors'
+                ? 'yarn'
+                : pdfContentMode === 'original'
+                  ? 'original'
+                  : viewMode,
             colorMap,
             palette: yarnPalette,
             highlightColor: null,
@@ -505,25 +517,29 @@ export default function ExportModal(props: ExportModalProps): ReactElement | nul
                     />
                   </div>
                 </div>
-                <div className="flex items-center gap-2 mb-2">
-                  <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-400">
-                    <input
-                      type="checkbox"
-                      className="h-3.5 w-3.5 accent-indigo-500"
-                      checked={pdfContentMode === 'yarn-colors'}
-                      onChange={() => setPdfContentMode('yarn-colors')}
-                    />
-                    Цвета + контуры
-                  </label>
-                  <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-400">
-                    <input
-                      type="checkbox"
-                      className="h-3.5 w-3.5 accent-indigo-500"
-                      checked={pdfContentMode === 'contours'}
-                      onChange={() => setPdfContentMode('contours')}
-                    />
-                    Только контуры
-                  </label>
+                <div className="mb-2 space-y-1.5">
+                  <span className="block text-xs text-slate-400">Содержимое листов</span>
+                  {(
+                    [
+                      { value: 'original', label: 'Оригинал (снимок 1:1)' },
+                      { value: 'yarn-colors', label: 'Цвета пряжи + контуры' },
+                      { value: 'contours', label: 'Только контуры' },
+                    ] as { value: PdfContentMode; label: string }[]
+                  ).map((option) => (
+                    <label
+                      key={option.value}
+                      className="flex cursor-pointer items-center gap-2 text-xs text-slate-400"
+                    >
+                      <input
+                        type="radio"
+                        name="pdf-content-mode"
+                        className="h-3.5 w-3.5 accent-indigo-500"
+                        checked={pdfContentMode === option.value}
+                        onChange={() => setPdfContentMode(option.value)}
+                      />
+                      {option.label}
+                    </label>
+                  ))}
                 </div>
                 <div className="flex items-center gap-2">
                   <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-400">
@@ -610,7 +626,7 @@ export default function ExportModal(props: ExportModalProps): ReactElement | nul
                 <div className="grid grid-cols-2 gap-3">
                   <button
                     type="button"
-                    disabled={!contourPaths || svgDownloading}
+                    disabled={(!contourPaths && !vectorDoc) || svgDownloading}
                     onClick={handleDownloadSvg}
                     className={`w-full rounded-md border px-3 py-2 text-xs transition-colors disabled:opacity-50 ${
                       svgDownloading
