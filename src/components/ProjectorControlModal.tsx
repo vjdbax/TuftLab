@@ -18,11 +18,13 @@ import {
   Monitor,
   Plus,
   RefreshCcw,
+  RotateCcw,
   Trash2,
   X,
 } from 'lucide-react';
 import type {
   ContourPath,
+  ProjectorCalibrationState,
   ProjectorDisplayInfo,
   ProjectorLayer,
   ProjectorLayerViewMode,
@@ -54,6 +56,15 @@ import type {
   ProjectorImageEntry,
   ProjectorView,
 } from '../engine/projectorScene';
+import {
+  moveProjectorCorner,
+  normalizeProjectorCalibration,
+  projectorWarpCssTransform,
+  resetProjectorCalibration,
+  screenPointToSourcePoint,
+  setProjectorCalibrationEnabled,
+  setProjectorCalibrationGrid,
+} from '../engine/projectorCalibration';
 
 /** Идентификатор автоматического слоя №1 (текущий эскиз TuftLab). */
 const BASE_LAYER_ID = 'layer-1';
@@ -193,18 +204,22 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
   const [projectsListOpen, setProjectsListOpen] = useState(false);
   /** Выделять контур добавляемого файла по яркости (быстрый трафарет). */
   const [edgeForFiles, setEdgeForFiles] = useState(false);
+  /** Режим настройки четырёх углов калибровки (локальный режим пульта). */
+  const [calibrationAdjusting, setCalibrationAdjusting] = useState(false);
 
   const sceneRef = useRef(scene);
   sceneRef.current = scene;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   /* Превью: камера, кэш изображений, перетаскивание слоя. */
+  const previewContainerRef = useRef<HTMLDivElement | null>(null);
   const previewRef = useRef<HTMLCanvasElement | null>(null);
   const [previewSize, setPreviewSize] = useState({ width: 0, height: 0 });
   const [previewScale, setPreviewScale] = useState(1);
   const [imagesVersion, setImagesVersion] = useState(0);
   const imagesRef = useRef<Map<string, ProjectorImageEntry>>(new Map());
   const previewDragRef = useRef<{ layerId: string; offsetX: number; offsetY: number } | null>(null);
+  const cornerDragRef = useRef<number | null>(null);
   /** Плотность пикселей экрана (для чёткости превью и линий разметки). */
   const dpr = window.devicePixelRatio || 1;
 
@@ -344,6 +359,13 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
     onSceneChange(next);
   };
 
+  const calibration = normalizeProjectorCalibration(scene.calibration);
+
+  const updateCalibration = (next: ProjectorCalibrationState): void => {
+    const normalized = normalizeProjectorCalibration(next);
+    patchScene({ ...sceneRef.current, calibration: normalized });
+  };
+
   const patchActiveLayer = (patch: Partial<Omit<ProjectorLayer, 'id'>>): void => {
     if (!activeLayer) return;
     patchScene(updateProjectorLayer(sceneRef.current, activeLayer.id, patch));
@@ -445,10 +467,15 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
   }, []);
 
   useEffect(() => {
-    const canvas = previewRef.current;
-    if (!canvas || !open) return;
+    if (!open) {
+      setCalibrationAdjusting(false);
+      cornerDragRef.current = null;
+      return;
+    }
+    const container = previewContainerRef.current;
+    if (!container) return;
     const update = (): void => {
-      const rect = canvas.getBoundingClientRect();
+      const rect = container.getBoundingClientRect();
       const width = Math.max(1, Math.round(rect.width));
       const height = Math.max(1, Math.round(rect.height));
       setPreviewSize((previous) =>
@@ -459,6 +486,12 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
     window.addEventListener('resize', update);
     return () => window.removeEventListener('resize', update);
   }, [open]);
+
+  const previewWarpTransform = projectorWarpCssTransform(
+    calibration,
+    previewSize.width,
+    previewSize.height,
+  );
 
   const previewView: ProjectorView = {
     zoom:
@@ -503,26 +536,40 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
     y: (cssY - previewSize.height / 2) / previewView.zoom,
   });
 
+  const previewPointerToSource = (
+    clientX: number,
+    clientY: number,
+  ): { x: number; y: number } | null => {
+    const container = previewContainerRef.current;
+    if (!container || previewSize.width <= 0 || previewSize.height <= 0) return null;
+    const rect = container.getBoundingClientRect();
+    return screenPointToSourcePoint(
+      sceneRef.current.calibration,
+      { x: clientX - rect.left, y: clientY - rect.top },
+      previewSize.width,
+      previewSize.height,
+    );
+  };
+
   const handlePreviewPointerDown = (event: ReactPointerEvent<HTMLCanvasElement>): void => {
-    if (event.button !== 0) return;
-    const rect = event.currentTarget.getBoundingClientRect();
-    const cssX = event.clientX - rect.left;
-    const cssY = event.clientY - rect.top;
+    if (event.button !== 0 || calibrationAdjusting) return;
+    const source = previewPointerToSource(event.clientX, event.clientY);
+    if (!source) return;
     const hit = hitTestProjectorLayer({
       scene: sceneRef.current,
       width: previewSize.width,
       height: previewSize.height,
       view: previewView,
       imageFor: getImage,
-      px: cssX,
-      py: cssY,
+      px: source.x,
+      py: source.y,
     });
     if (!hit) return;
     event.currentTarget.setPointerCapture(event.pointerId);
     if (hit.id !== sceneRef.current.activeLayerId) {
       patchScene(setActiveProjectorLayer(sceneRef.current, hit.id));
     }
-    const point = previewToScene(cssX, cssY);
+    const point = previewToScene(source.x, source.y);
     previewDragRef.current = {
       layerId: hit.id,
       offsetX: point.x - hit.x,
@@ -533,8 +580,9 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
   const handlePreviewPointerMove = (event: ReactPointerEvent<HTMLCanvasElement>): void => {
     const drag = previewDragRef.current;
     if (!drag) return;
-    const rect = event.currentTarget.getBoundingClientRect();
-    const point = previewToScene(event.clientX - rect.left, event.clientY - rect.top);
+    const source = previewPointerToSource(event.clientX, event.clientY);
+    if (!source) return;
+    const point = previewToScene(source.x, source.y);
     patchScene(
       updateProjectorLayer(sceneRef.current, drag.layerId, {
         x: point.x - drag.offsetX,
@@ -546,6 +594,39 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
   const handlePreviewPointerUp = (event: ReactPointerEvent<HTMLCanvasElement>): void => {
     if (!previewDragRef.current) return;
     previewDragRef.current = null;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+  };
+
+  const handleCornerPointerDown = (
+    index: number,
+    event: ReactPointerEvent<HTMLButtonElement>,
+  ): void => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    cornerDragRef.current = index;
+  };
+
+  const handleCornerPointerMove = (event: ReactPointerEvent<HTMLButtonElement>): void => {
+    const index = cornerDragRef.current;
+    if (index === null) return;
+    const container = previewContainerRef.current;
+    if (!container) return;
+    const rect = container.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const next = moveProjectorCorner(sceneRef.current.calibration, index, {
+      x: (event.clientX - rect.left) / rect.width,
+      y: (event.clientY - rect.top) / rect.height,
+    });
+    if (next !== sceneRef.current.calibration) updateCalibration(next);
+  };
+
+  const handleCornerPointerUp = (event: ReactPointerEvent<HTMLButtonElement>): void => {
+    if (cornerDragRef.current === null) return;
+    cornerDragRef.current = null;
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
@@ -600,20 +681,74 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
             <div className="text-xs font-semibold uppercase tracking-wider text-slate-500">
               Превью сцены (перетаскивайте слои мышкой)
             </div>
-            <div className="relative overflow-hidden rounded-lg border border-slate-800 bg-black">
-              <canvas
-                ref={previewRef}
-                className="block h-56 w-full cursor-grab touch-none active:cursor-grabbing"
-                onPointerDown={handlePreviewPointerDown}
-                onPointerMove={handlePreviewPointerMove}
-                onPointerUp={handlePreviewPointerUp}
-                onPointerCancel={handlePreviewPointerUp}
-                onWheel={(event) => {
-                  event.preventDefault();
-                  const factor = Math.exp(-event.deltaY * 0.0015);
-                  setPreviewScale((current) => Math.min(3, Math.max(0.3, current * factor)));
+            <div ref={previewContainerRef} className="relative h-56 w-full">
+              <div
+                className="absolute inset-0 overflow-hidden rounded-lg border border-slate-800"
+                style={{
+                  backgroundColor: scene.background === 'white' ? '#ffffff' : '#000000',
                 }}
-              />
+              >
+                <div
+                  className="absolute inset-0"
+                  style={{
+                    transformOrigin: '0 0',
+                    transform: previewWarpTransform ?? undefined,
+                  }}
+                >
+                  <canvas
+                    ref={previewRef}
+                    className="block h-full w-full cursor-grab touch-none active:cursor-grabbing"
+                    onPointerDown={handlePreviewPointerDown}
+                    onPointerMove={handlePreviewPointerMove}
+                    onPointerUp={handlePreviewPointerUp}
+                    onPointerCancel={handlePreviewPointerUp}
+                    onWheel={(event) => {
+                      event.preventDefault();
+                      const factor = Math.exp(-event.deltaY * 0.0015);
+                      setPreviewScale((current) => Math.min(3, Math.max(0.3, current * factor)));
+                    }}
+                  />
+                </div>
+              </div>
+              {calibrationAdjusting ? (
+                <div className="pointer-events-none absolute inset-0 z-10">
+                  <svg
+                    className="absolute inset-0 h-full w-full overflow-visible"
+                    viewBox="0 0 100 100"
+                    preserveAspectRatio="none"
+                    aria-hidden="true"
+                  >
+                    <polygon
+                      points={calibration.corners
+                        .map((corner) => `${corner.x * 100},${corner.y * 100}`)
+                        .join(' ')}
+                      fill="none"
+                      stroke="rgba(56, 189, 248, 0.9)"
+                      strokeWidth={1.5}
+                      vectorEffect="non-scaling-stroke"
+                    />
+                  </svg>
+                  {calibration.corners.map((corner, index) => (
+                    <button
+                      key={index}
+                      type="button"
+                      aria-label={`Угол калибровки ${index + 1}`}
+                      title={
+                        ['Верхний левый угол', 'Верхний правый угол', 'Нижний правый угол', 'Нижний левый угол'][index]
+                      }
+                      className="pointer-events-auto absolute h-4 w-4 -translate-x-1/2 -translate-y-1/2 cursor-grab touch-none rounded-full border-2 border-white bg-indigo-500 shadow-md active:cursor-grabbing"
+                      style={{
+                        left: `${corner.x * 100}%`,
+                        top: `${corner.y * 100}%`,
+                      }}
+                      onPointerDown={(event) => handleCornerPointerDown(index, event)}
+                      onPointerMove={handleCornerPointerMove}
+                      onPointerUp={handleCornerPointerUp}
+                      onPointerCancel={handleCornerPointerUp}
+                    />
+                  ))}
+                </div>
+              ) : null}
             </div>
 
             {/* Список слоёв */}
@@ -980,6 +1115,79 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
               />
               Показать разметку (сетку/крест/круги)
             </label>
+
+            <div className="h-px bg-slate-800" />
+
+            <div className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+              Коррекция проектора (Keystone)
+            </div>
+            <label className="flex cursor-pointer items-center gap-2 text-[11px] text-slate-400">
+              <input
+                type="checkbox"
+                className="h-3.5 w-3.5 accent-indigo-500"
+                checked={calibration.enabled}
+                onChange={(event) =>
+                  updateCalibration(
+                    setProjectorCalibrationEnabled(
+                      sceneRef.current.calibration,
+                      event.target.checked,
+                    ),
+                  )
+                }
+              />
+              Коррекция перспективы включена
+            </label>
+            <label className="flex cursor-pointer items-center gap-2 text-[11px] text-slate-400">
+              <input
+                type="checkbox"
+                className="h-3.5 w-3.5 accent-indigo-500"
+                checked={calibrationAdjusting}
+                onChange={(event) => {
+                  const checked = event.target.checked;
+                  setCalibrationAdjusting(checked);
+                  if (checked && !sceneRef.current.calibration.enabled) {
+                    updateCalibration(
+                      setProjectorCalibrationEnabled(sceneRef.current.calibration, true),
+                    );
+                  }
+                }}
+              />
+              Настройка углов (перетаскивание в превью)
+            </label>
+            <label className="flex cursor-pointer items-center gap-2 text-[11px] text-slate-400">
+              <input
+                type="checkbox"
+                className="h-3.5 w-3.5 accent-indigo-500"
+                checked={calibration.showGrid}
+                onChange={(event) =>
+                  updateCalibration(
+                    setProjectorCalibrationGrid(
+                      sceneRef.current.calibration,
+                      event.target.checked,
+                    ),
+                  )
+                }
+              />
+              Показать калибровочную сетку
+            </label>
+            <button
+              type="button"
+              className="flex items-center justify-center gap-1.5 rounded-md border border-slate-700 px-3 py-1.5 text-[11px] text-slate-300 transition-colors hover:bg-slate-800 hover:text-slate-100"
+              onClick={() => {
+                setCalibrationAdjusting(false);
+                cornerDragRef.current = null;
+                updateCalibration(resetProjectorCalibration(sceneRef.current.calibration));
+              }}
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Сбросить калибровку
+            </button>
+            {calibrationAdjusting ? (
+              <div className="text-[10px] leading-relaxed text-cyan-300/80">
+                Перетаскивайте четыре угла в превью слева. Порядок: верхний левый, верхний
+                правый, нижний правый, нижний левый.
+              </div>
+            ) : null}
 
             <div className="rounded-lg border border-slate-800 bg-[#0b1119] p-2.5 text-[10px] leading-relaxed text-slate-500">
               Слой №1 создаётся из текущего эскиза TuftLab (контуры и цвета пряжи обновляются

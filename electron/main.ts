@@ -15,6 +15,7 @@ import type {
   YarnCatalog,
 } from '../src/types';
 import { PEKHORKA_CATALOG } from '../src/data/pekhorkaCatalog';
+import { normalizeProjectorCalibration } from '../src/engine/projectorCalibration';
 
 /** URL Vite dev-сервера (задаётся скриптом dev:electron). */
 const DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL;
@@ -318,6 +319,7 @@ function normalizeSettings(raw: Partial<AppSettings>): AppSettings {
     }
     settings.exchangeRates.BYN = 1;
   }
+  settings.projectorCalibration = normalizeProjectorCalibration(source.projectorCalibration);
   return settings;
 }
 

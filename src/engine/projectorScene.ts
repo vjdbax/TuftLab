@@ -16,6 +16,10 @@ import type {
 } from '../types';
 import { buildGuideGeometry, createDefaultGuideSettings, drawGuideGeometry, normalizeGuideSettings } from './guideOverlay';
 import type { GuideBox } from './guideOverlay';
+import {
+  createDefaultProjectorCalibration,
+  normalizeProjectorCalibration,
+} from './projectorCalibration';
 
 /* ------------------------------------------------------------------ */
 /*  Создание и изменение слоёв                                         */
@@ -68,6 +72,7 @@ export function createEmptyProjectorScene(): ProjectorSceneState {
     guides: createDefaultGuideSettings(),
     guidesBoxCm: { widthCm: 0, heightCm: 0 },
     guidesRugNorm: { x: 0, y: 0, width: 1, height: 1 },
+    calibration: createDefaultProjectorCalibration(),
     layers: [],
     activeLayerId: null,
   };
@@ -286,6 +291,7 @@ export function normalizeProjectorScene(raw: unknown): ProjectorSceneState | nul
       width: rugNorm ? Math.min(1, Math.max(0.01, normNumber(rugNorm.width, 1))) : 1,
       height: rugNorm ? Math.min(1, Math.max(0.01, normNumber(rugNorm.height, 1))) : 1,
     },
+    calibration: normalizeProjectorCalibration(scene.calibration),
     layers,
     activeLayerId,
   };
@@ -371,6 +377,41 @@ export function projectorGuidesBox(
   return { x: -width / 2, y: -height / 2, width, height, widthCm, heightCm };
 }
 
+/** Калибровочная сетка поверх исходного кадра (до перспективной коррекции). */
+function drawProjectorCalibrationGrid(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+): void {
+  if (width <= 0 || height <= 0) return;
+  ctx.save();
+  const divisions = 8;
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
+  ctx.beginPath();
+  for (let i = 1; i < divisions; i++) {
+    const t = i / divisions;
+    ctx.moveTo(t * width, 0);
+    ctx.lineTo(t * width, height);
+    ctx.moveTo(0, t * height);
+    ctx.lineTo(width, t * height);
+  }
+  ctx.stroke();
+
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.3)';
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.lineTo(width, height);
+  ctx.moveTo(width, 0);
+  ctx.lineTo(0, height);
+  ctx.stroke();
+
+  ctx.strokeStyle = 'rgba(248, 250, 252, 0.9)';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(1, 1, Math.max(0, width - 2), Math.max(0, height - 2));
+  ctx.restore();
+}
+
 /**
  * Рисует сцену: фон, затем каждый видимый слой (сдвиг → поворот → масштаб
  * → зеркало) с общим видом-камерой. Один и тот же рисунок получают
@@ -441,6 +482,10 @@ export function drawProjectorScene(params: ProjectorDrawParams): void {
   }
 
   ctx.restore();
+
+  if (scene.calibration?.showGrid === true) {
+    drawProjectorCalibrationGrid(ctx, width, height);
+  }
 }
 
 /** Параметры теста попадания. */

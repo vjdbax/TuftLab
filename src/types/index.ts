@@ -80,6 +80,8 @@ export interface AppSettings {
   hourlyRate: number;
   /** Наценка / маржа, % (по умолчанию 30). */
   markupPercent: number;
+  /** Сохранённая калибровка проектора (keystone); отсутствует в старых settings.json. */
+  projectorCalibration?: ProjectorCalibrationState;
 }
 
 /** Значения по умолчанию, используются при отсутствии или повреждении settings.json. */
@@ -109,6 +111,16 @@ export const DEFAULT_SETTINGS: AppSettings = {
   laborFixedHours: 1.5,
   hourlyRate: 20,
   markupPercent: 30,
+  projectorCalibration: {
+    enabled: false,
+    showGrid: false,
+    corners: [
+      { x: 0, y: 0 },
+      { x: 1, y: 0 },
+      { x: 1, y: 1 },
+      { x: 0, y: 1 },
+    ],
+  },
 };
 
 /** Статус связи рендер-процесса с локальной JSON-базой Electron. */
@@ -641,6 +653,33 @@ export interface ProjectorLayer {
   contoursLightDataUrl: string;
 }
 
+/** Точка калибровки проектора в нормализованных координатах (0..1). */
+export interface ProjectorCalibrationPoint {
+  x: number;
+  y: number;
+}
+
+/**
+ * Четыре угла калибровки в порядке: top-left, top-right, bottom-right,
+ * bottom-left. Исходный прямоугольник — [0,0], [1,0], [1,1], [0,1].
+ */
+export type ProjectorCalibrationCorners = [
+  ProjectorCalibrationPoint,
+  ProjectorCalibrationPoint,
+  ProjectorCalibrationPoint,
+  ProjectorCalibrationPoint,
+];
+
+/** Состояние четырёхточечной перспективной калибровки проектора. */
+export interface ProjectorCalibrationState {
+  /** Применять ли коррекцию к итоговой проекции. */
+  enabled: boolean;
+  /** Показывать ли калибровочную сетку поверх проекции. */
+  showGrid: boolean;
+  /** Углы выходного кадра: TL, TR, BR, BL (нормализовано 0..1). */
+  corners: ProjectorCalibrationCorners;
+}
+
 /** Полное сериализуемое состояние сцены проектора. */
 export interface ProjectorSceneState {
   /** Цвет фона сцены. */
@@ -658,6 +697,8 @@ export interface ProjectorSceneState {
    * разметка привязывается к реальным габаритам ковра, а не к краям картинки.
    */
   guidesRugNorm: { x: number; y: number; width: number; height: number };
+  /** Четырёхточечная калибровка (keystone) итоговой проекции. */
+  calibration: ProjectorCalibrationState;
   /** Слои-картинки (нижний в массиве — верхний визуально). */
   layers: ProjectorLayer[];
   /** Выделенный слой (для пульта) или null. */

@@ -25,6 +25,7 @@ import {
 } from './projectorScene';
 import type { ProjectorImageEntry } from './projectorScene';
 import { createDefaultGuideSettings } from './guideOverlay';
+import { createDefaultProjectorCalibration } from './projectorCalibration';
 import type { ProjectorLayer, ProjectorSceneState } from '../types';
 
 /** Фиксированный резолвер изображений 100×100 px для hit-тестов. */
@@ -218,6 +219,7 @@ describe('normalizeProjectorScene', () => {
       guides: createDefaultGuideSettings(),
       guidesBoxCm: { widthCm: 0, heightCm: 0 },
       guidesRugNorm: { x: 0, y: 0, width: 1, height: 1 },
+      calibration: createDefaultProjectorCalibration(),
       layers: [makeLayer({ id: 'layer-1', x: 5, rotationDeg: 15 })],
       activeLayerId: 'layer-1',
     };

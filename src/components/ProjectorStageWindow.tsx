@@ -30,6 +30,10 @@ import type {
   ProjectorImageEntry,
   ProjectorView,
 } from '../engine/projectorScene';
+import {
+  projectorWarpCssTransform,
+  screenPointToSourcePoint,
+} from '../engine/projectorCalibration';
 
 /** Состояние перетаскивания: слой (со смещением) или панорамирование вида. */
 type DragState =
@@ -50,6 +54,7 @@ export default function ProjectorStageWindow(): ReactElement {
   /** Плотность пикселей экрана (для чёткости линий разметки). */
   const dpr = window.devicePixelRatio || 1;
 
+  const stageContainerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const imagesRef = useRef<Map<string, ProjectorImageEntry>>(new Map());
   const dragRef = useRef<DragState | null>(null);
@@ -183,11 +188,29 @@ export default function ProjectorStageWindow(): ReactElement {
 
   /* ------------------------ Перетаскивание --------------------------- */
 
+  const warpTransform = projectorWarpCssTransform(scene.calibration, size.width, size.height);
+
   /** Точка указателя в координатах сцены (центр экрана = 0,0). */
   const toScenePoint = (cssX: number, cssY: number): { x: number; y: number } => ({
     x: (cssX - size.width / 2 - view.panX) / view.zoom,
     y: (cssY - size.height / 2 - view.panY) / view.zoom,
   });
+
+  /** Экранные координаты указателя в неискажённом кадре (с учётом keystone). */
+  const pointerToSource = (
+    clientX: number,
+    clientY: number,
+  ): { x: number; y: number } | null => {
+    const rect = stageContainerRef.current?.getBoundingClientRect();
+    const cssX = clientX - (rect?.left ?? 0);
+    const cssY = clientY - (rect?.top ?? 0);
+    return screenPointToSourcePoint(
+      sceneRef.current.calibration,
+      { x: cssX, y: cssY },
+      size.width,
+      size.height,
+    );
+  };
 
   const schedulePush = (): void => {
     if (pushQueuedRef.current) return;
@@ -198,7 +221,7 @@ export default function ProjectorStageWindow(): ReactElement {
     });
   };
 
-  const handlePointerDown = (event: ReactPointerEvent<HTMLCanvasElement>): void => {
+  const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>): void => {
     if (event.button !== 0) return;
     event.currentTarget.setPointerCapture(event.pointerId);
     pulseUi();
@@ -206,25 +229,28 @@ export default function ProjectorStageWindow(): ReactElement {
     const rect = event.currentTarget.getBoundingClientRect();
     const cssX = event.clientX - rect.left;
     const cssY = event.clientY - rect.top;
+    const sourcePoint = pointerToSource(event.clientX, event.clientY);
 
-    const hit = hitTestProjectorLayer({
-      scene: sceneRef.current,
-      width: size.width,
-      height: size.height,
-      view,
-      imageFor: getImage,
-      px: cssX,
-      py: cssY,
-    });
+    const hit = sourcePoint
+      ? hitTestProjectorLayer({
+          scene: sceneRef.current,
+          width: size.width,
+          height: size.height,
+          view,
+          imageFor: getImage,
+          px: sourcePoint.x,
+          py: sourcePoint.y,
+        })
+      : null;
 
-    if (hit) {
+    if (hit && sourcePoint) {
       if (hit.id !== sceneRef.current.activeLayerId) {
         const selected = setActiveProjectorLayer(sceneRef.current, hit.id);
         sceneRef.current = selected;
         setScene(selected);
         bridge.push(selected);
       }
-      const point = toScenePoint(cssX, cssY);
+      const point = toScenePoint(sourcePoint.x, sourcePoint.y);
       dragRef.current = {
         kind: 'layer',
         layerId: hit.id,
@@ -243,7 +269,7 @@ export default function ProjectorStageWindow(): ReactElement {
     setDragging(true);
   };
 
-  const handlePointerMove = (event: ReactPointerEvent<HTMLCanvasElement>): void => {
+  const handlePointerMove = (event: ReactPointerEvent<HTMLDivElement>): void => {
     const drag = dragRef.current;
     if (!drag) return;
     const rect = event.currentTarget.getBoundingClientRect();
@@ -259,7 +285,9 @@ export default function ProjectorStageWindow(): ReactElement {
       return;
     }
 
-    const point = toScenePoint(cssX, cssY);
+    const sourcePoint = pointerToSource(event.clientX, event.clientY);
+    if (!sourcePoint) return;
+    const point = toScenePoint(sourcePoint.x, sourcePoint.y);
     const next = updateProjectorLayer(sceneRef.current, drag.layerId, {
       x: point.x - drag.offsetX,
       y: point.y - drag.offsetY,
@@ -269,7 +297,7 @@ export default function ProjectorStageWindow(): ReactElement {
     schedulePush();
   };
 
-  const handlePointerUp = (event: ReactPointerEvent<HTMLCanvasElement>): void => {
+  const handlePointerUp = (event: ReactPointerEvent<HTMLDivElement>): void => {
     if (!dragRef.current) return;
     dragRef.current = null;
     setDragging(false);
@@ -294,9 +322,9 @@ export default function ProjectorStageWindow(): ReactElement {
       style={{ background: scene.background === 'white' ? '#ffffff' : '#000000' }}
       onMouseMove={pulseUi}
     >
-      <canvas
-        ref={canvasRef}
-        className="absolute inset-0 h-full w-full touch-none"
+      <div
+        ref={stageContainerRef}
+        className="absolute inset-0 touch-none"
         style={{ cursor: dragging ? 'grabbing' : 'grab' }}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
@@ -309,13 +337,26 @@ export default function ProjectorStageWindow(): ReactElement {
             zoom: nextZoomOnWheel(current.zoom, event.deltaY),
           }));
         }}
-      />
+      >
+        <div
+          className="absolute inset-0"
+          style={{
+            transformOrigin: '0 0',
+            transform: warpTransform ?? undefined,
+          }}
+        >
+          <canvas
+            ref={canvasRef}
+            className="pointer-events-none block h-full w-full"
+          />
+        </div>
+      </div>
 
       {showMenuButton ? (
         <button
           type="button"
           onClick={toggleOverlayUi}
-          className="absolute right-4 top-4 flex items-center gap-2 rounded-lg border border-white/15 bg-black/70 px-3 py-2 text-xs text-slate-200 backdrop-blur-sm transition-colors hover:bg-black/90"
+          className="absolute right-4 top-4 z-10 flex items-center gap-2 rounded-lg border border-white/15 bg-black/70 px-3 py-2 text-xs text-slate-200 backdrop-blur-sm transition-colors hover:bg-black/90"
         >
           <MousePointer2 className="h-3.5 w-3.5" />
           {scene.hideOverlayUi ? 'Показать меню' : 'Скрыть меню'}

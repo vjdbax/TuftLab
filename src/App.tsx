@@ -68,6 +68,10 @@ import ProjectorOverlay from './components/ProjectorOverlay';
 import SettingsModal from './components/SettingsModal';
 import ProjectsModal from './components/ProjectsModal';
 import { createEmptyProjectorScene, createProjectorBridge, normalizeProjectorScene } from './engine/projectorScene';
+import {
+  normalizeProjectorCalibration,
+  sameProjectorCalibration,
+} from './engine/projectorCalibration';
 import { createDefaultGuideSettings } from './engine/guideOverlay';
 import type { GuideBox } from './engine/guideOverlay';
 import type { BoundingBox, MagicWandMode, PreparedImage } from './engine/imageMask';
@@ -676,6 +680,18 @@ export default function App(): ReactElement {
     projectorBridge.sync(projectorScene);
   }, [projectorBridge, projectorScene]);
 
+  /* Персист калибровки проектора в settings.json через существующий механизм
+     настроек: сцена остаётся источником истины для окна проекции, а на диск
+     сохраняется только её калибровочная часть. */
+  useEffect(() => {
+    if (!settingsHydratedRef.current) return;
+    const calibration = normalizeProjectorCalibration(projectorScene.calibration);
+    if (sameProjectorCalibration(settings.projectorCalibration, calibration)) return;
+    const next: AppSettings = { ...settings, projectorCalibration: calibration };
+    setSettings(next);
+    void persistSettings(next);
+  }, [projectorScene.calibration, settings]);
+
   /* ---- Пряжа, смета и проекты (Этап 4) ---- */
   /** Каталог пряжи (Пехорка + пользовательские линейки). */
   const [catalog, setCatalog] = useState<YarnCatalog>(PEKHORKA_CATALOG);
@@ -698,6 +714,8 @@ export default function App(): ReactElement {
   const sourceDataUrlRef = useRef<string | null>(null);
   /** Каталог загружен — можно начинать сохранять его изменения. */
   const catalogLoadedRef = useRef(false);
+  /** Настройки загружены из хранилища — можно сохранять калибровку проектора. */
+  const settingsHydratedRef = useRef(false);
 
   /** Контуры и эскиз (SVG / PNG) */
   const [exportOpen, setExportOpen] = useState(false);
@@ -762,12 +780,19 @@ export default function App(): ReactElement {
       }
       if (cancelled) return;
       if (loadedSettings) {
-        setSettings({
+        const mergedSettings: AppSettings = {
           ...DEFAULT_SETTINGS,
           ...loadedSettings,
           exchangeRates: { ...DEFAULT_SETTINGS.exchangeRates, ...loadedSettings.exchangeRates },
-        });
+          projectorCalibration: normalizeProjectorCalibration(loadedSettings.projectorCalibration),
+        };
+        setSettings(mergedSettings);
+        setProjectorScene((previous) => ({
+          ...previous,
+          calibration: normalizeProjectorCalibration(mergedSettings.projectorCalibration),
+        }));
       }
+      settingsHydratedRef.current = true;
       setStatus(window.api ? 'connected' : 'browser');
 
       try {
@@ -810,8 +835,16 @@ export default function App(): ReactElement {
 
   /** Полное обновление настроек (из модального окна). */
   function handleSettingsChange(next: AppSettings): void {
-    setSettings(next);
-    void persistSettings(next);
+    const normalized: AppSettings = {
+      ...next,
+      projectorCalibration: normalizeProjectorCalibration(next.projectorCalibration),
+    };
+    setSettings(normalized);
+    setProjectorScene((previous) => ({
+      ...previous,
+      calibration: normalizeProjectorCalibration(normalized.projectorCalibration),
+    }));
+    void persistSettings(normalized);
   }
 
   /** Точечное обновление параметров векторной трассировки VektorLab. */
