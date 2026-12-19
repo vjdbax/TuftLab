@@ -28,6 +28,8 @@ import {
   isFramelessProjectorMode,
   type ProjectorWindowHost,
 } from '../src/engine/projectorWindowTransaction';
+import { closeProjectorWindowGracefully } from '../src/engine/projectorWindowCleanup';
+import { createProjectorWindowHost } from '../src/engine/projectorWindowHost';
 
 /** URL Vite dev-сервера (задаётся скриптом dev:electron). */
 const DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL;
@@ -256,32 +258,23 @@ function attachProjectorWindowHandlers(window: BrowserWindow): void {
  * состояние окна проекции в main-процессе.
  */
 function createProjectorTransactionHost(): ProjectorWindowHost<BrowserWindow> {
-  return {
-    get window() {
-      return projectorWindow;
+  return createProjectorWindowHost<BrowserWindow>({
+    getWindow: () => projectorWindow,
+    setWindow: (window) => {
+      projectorWindow = window;
     },
-    set window(value) {
-      projectorWindow = value;
+    getDisplayId: () => projectorDisplayId,
+    setDisplayId: (displayId) => {
+      projectorDisplayId = displayId;
     },
-    get displayId() {
-      return projectorDisplayId;
+    getMode: () => projectorMode,
+    setMode: (mode) => {
+      projectorMode = mode;
     },
-    set displayId(value) {
-      projectorDisplayId = value;
+    getFrameless: () => projectorFrameless,
+    setFrameless: (frameless) => {
+      projectorFrameless = frameless;
     },
-    get mode() {
-      return projectorMode;
-    },
-    set mode(value) {
-      projectorMode = value;
-    },
-    get frameless() {
-      return projectorFrameless;
-    },
-    set frameless(value) {
-      projectorFrameless = value;
-    },
-    isDestroyed: (window) => window.isDestroyed(),
     create: (displayId, mode) => createProjectorBrowserWindow(displayId, mode),
     attach: (window) => attachProjectorWindowHandlers(window),
     load: (window) => loadProjectorContent(window),
@@ -295,12 +288,9 @@ function createProjectorTransactionHost(): ProjectorWindowHost<BrowserWindow> {
       }
     },
     closeSilently: (window) => closeProjectorWindowSilently(window),
-    close: (window) => {
-      if (!window.isDestroyed()) window.close();
-    },
     notifyMode: (mode) => notifyProjectorModeChanged(mode),
     notifyClosed: () => notifyProjectorClosed(),
-  };
+  });
 }
 
 /**
@@ -328,28 +318,9 @@ async function closeProjectorWindowSilently(target: BrowserWindow): Promise<void
 
   silentProjectorClosures.add(target);
   try {
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      let timer: NodeJS.Timeout | null = null;
-      function finish(): void {
-        if (settled) return;
-        settled = true;
-        if (timer !== null) clearTimeout(timer);
-        target.removeListener('closed', onClosed);
-        resolve();
-      }
-      function onClosed(): void {
-        finish();
-      }
-      target.once('closed', onClosed);
-      // Страховка: если событие closed не придёт, продолжаем работу пульта.
-      timer = setTimeout(finish, 2000);
-      try {
-        target.close();
-      } catch {
-        finish();
-      }
-    });
+    await closeProjectorWindowGracefully(target);
+  } catch {
+    // close() выбросил — ниже выполним принудительное уничтожение.
   } finally {
     silentProjectorClosures.delete(target);
   }

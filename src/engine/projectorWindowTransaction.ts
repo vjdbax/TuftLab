@@ -47,8 +47,14 @@ export interface ProjectorWindowHost<W> {
   sendState(window: W): void;
   /** Закрывает старое окно при пересоздании, не уведомляя пульт. */
   closeSilently(window: W): Promise<void>;
-  /** Закрывает окно, которое больше не является актуальным. */
-  close(window: W): void;
+  /**
+   * Инициирует штатное закрытие и ждёт результата:
+   * true — окно закрыто, false — закрытие не завершилось за таймаут
+   * (нужен принудительный destroy()). Может отклонить промис/выбросить.
+   */
+  close(window: W): Promise<boolean>;
+  /** Принудительно уничтожает окно (Electron BrowserWindow.destroy()). */
+  destroy(window: W): void;
 
   /** Уведомляет пульт о фактическом режиме живого окна. */
   notifyMode(mode: ProjectorWindowMode): void;
@@ -99,22 +105,37 @@ function resetProjectorWindowState<W>(host: ProjectorWindowHost<W>): void {
 }
 
 /**
- * Закрывает окно, операция с которым не удалась. Сначала окно отвязывается
- * от состояния, чтобы его событие closed не сбросило состояние следующего окна.
+ * Гарантированно убирает окно, операция с которым не удалась.
+ *
+ * Сначала окно отвязывается от состояния, чтобы позднее событие closed
+ * не сбросило состояние следующего окна и не отправило дублирующий
+ * projector:closed. Затем выполняется штатное закрытие; если close()
+ * выбросил/отклонил или не завершился за таймаут — принудительный destroy().
+ * Ошибки close/destroy поглощаются: cleanup не должен приводить к
+ * необработанному rejection, состояние приложения уже согласовано.
  */
-function closeFailedProjectorWindow<W>(
+async function closeFailedProjectorWindow<W>(
   host: ProjectorWindowHost<W>,
   window: W,
-): void {
+): Promise<void> {
   if (host.window === window) {
     resetProjectorWindowState(host);
   }
-  if (!host.isDestroyed(window)) {
-    try {
-      host.close(window);
-    } catch {
-      // Окно уже недоступно — ссылки и флаги всё равно уже сброшены.
-    }
+  if (host.isDestroyed(window)) return;
+
+  let closed = false;
+  try {
+    closed = await host.close(window);
+  } catch {
+    closed = false;
+  }
+  if (closed || host.isDestroyed(window)) return;
+
+  try {
+    host.destroy(window);
+  } catch {
+    // destroy() тоже может выбросить (например, окно уже недоступно).
+    // Ссылки/флаги уже сброшены, вызывающий отправит projector:closed один раз.
   }
 }
 
@@ -139,12 +160,12 @@ function attemptProjectorRollback<W>(
  * фактическим состоянием только после успешного выполнения всех шагов.
  * При ошибке выполняется rollback; если он невозможен — окно закрывается.
  */
-function updateExistingProjectorWindow<W>(
+async function updateExistingProjectorWindow<W>(
   host: ProjectorWindowHost<W>,
   window: W,
   displayId: string,
   nextMode: ProjectorWindowMode,
-): boolean {
+): Promise<boolean> {
   const previousDisplayId = host.displayId ?? displayId;
   const previousMode = host.mode;
 
@@ -160,7 +181,7 @@ function updateExistingProjectorWindow<W>(
       // в прежнем фактическом режиме и на прежнем дисплее.
       return false;
     }
-    closeFailedProjectorWindow(host, window);
+    await closeFailedProjectorWindow(host, window);
     host.notifyClosed();
     return false;
   }
@@ -194,7 +215,7 @@ async function createProjectorWindow<W>(
     host.sendState(created);
   } catch {
     if (created !== null) {
-      closeFailedProjectorWindow(host, created);
+      await closeFailedProjectorWindow(host, created);
     } else {
       resetProjectorWindowState(host);
     }
