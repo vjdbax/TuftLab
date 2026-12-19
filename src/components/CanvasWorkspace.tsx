@@ -30,6 +30,13 @@ import type {
   ViewMode,
 } from '../types';
 import type { PreparedImage } from '../engine/imageMask';
+import {
+  MAX_ZOOM,
+  MIN_ZOOM,
+  applyScreenPanDelta,
+  computeWheelZoom,
+  screenOffsetToImagePixel,
+} from '../engine/canvasViewport';
 import { composeComplexityPixels, composeRugPixels, drawContourPaths } from '../engine/canvasRender';
 import type { VectorDocument } from '../engine/vektor/types';
 import { subpathsToSvgPathD } from '../engine/vektor/geometry';
@@ -41,9 +48,6 @@ import {
   drawGuideGeometry,
 } from '../engine/guideOverlay';
 import type { GuideBox } from '../engine/guideOverlay';
-
-const MIN_ZOOM = 0.1;
-const MAX_ZOOM = 8;
 
 /** Яркий контрастный цвет контура подсветки выбранного цвета. */
 const HIGHLIGHT_STROKE = '#38BDF8';
@@ -741,16 +745,20 @@ export default function CanvasWorkspace(props: CanvasWorkspaceProps): ReactEleme
       const rect = container.getBoundingClientRect();
       const sx = event.clientX - rect.left - rect.width / 2;
       const sy = event.clientY - rect.top - rect.height / 2;
-      const factor = clamp(Math.exp(-event.deltaY * 0.0016), 0.25, 4);
-      const nextZoom = clamp(zoom * factor, MIN_ZOOM, MAX_ZOOM);
-      const cx = (sx - pan.x) / zoom;
-      const cy = (sy - pan.y) / zoom;
-      setZoom(nextZoom);
-      setPan({ x: sx - cx * nextZoom, y: sy - cy * nextZoom });
+      const next = computeWheelZoom({
+        zoom,
+        pan,
+        screenOffsetX: sx,
+        screenOffsetY: sy,
+        deltaY: event.deltaY,
+        mirrored: isMirrored,
+      });
+      setZoom(next.zoom);
+      setPan(next.pan);
     };
     container.addEventListener('wheel', handleWheel, { passive: false });
     return () => container.removeEventListener('wheel', handleWheel);
-  }, [zoom, pan, prepared]);
+  }, [zoom, pan, prepared, isMirrored]);
 
   const zoomBy = (factor: number): void => {
     setZoom((current) => clamp(current * factor, MIN_ZOOM, MAX_ZOOM));
@@ -844,15 +852,16 @@ export default function CanvasWorkspace(props: CanvasWorkspaceProps): ReactEleme
       return null;
     }
     const rect = container.getBoundingClientRect();
-    let sx = clientX - rect.left - rect.width / 2;
+    const sx = clientX - rect.left - rect.width / 2;
     const sy = clientY - rect.top - rect.height / 2;
-    if (isMirrored) sx = -sx;
-    const imageX = Math.floor(prepared.width / 2 + (sx - pan.x) / zoom);
-    const imageY = Math.floor(prepared.height / 2 + (sy - pan.y) / zoom);
-    if (imageX < 0 || imageY < 0 || imageX >= prepared.width || imageY >= prepared.height) {
-      return null;
-    }
-    return { x: imageX, y: imageY };
+    return screenOffsetToImagePixel(sx, sy, {
+      width: prepared.width,
+      height: prepared.height,
+      zoom,
+      panX: pan.x,
+      panY: pan.y,
+      mirrored: isMirrored,
+    });
   };
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>): void => {
@@ -894,12 +903,11 @@ export default function CanvasWorkspace(props: CanvasWorkspaceProps): ReactEleme
   const handlePointerMove = (event: ReactPointerEvent<HTMLDivElement>): void => {
     const drag = dragRef.current;
     if (drag && drag.pointerId === event.pointerId) {
-      let dx = event.clientX - drag.lastX;
+      const dx = event.clientX - drag.lastX;
       const dy = event.clientY - drag.lastY;
-      if (isMirrored) dx = -dx;
       drag.lastX = event.clientX;
       drag.lastY = event.clientY;
-      setPan((current) => ({ x: current.x + dx, y: current.y + dy }));
+      setPan((current) => applyScreenPanDelta(current, dx, dy));
       return;
     }
     if ((tool === 'wand' || tool === 'eyedropper') && prepared) {
