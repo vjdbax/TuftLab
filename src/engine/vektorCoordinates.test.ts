@@ -12,7 +12,7 @@ import { scaleVectorDocument } from './vektor/geometry';
 import { mapContourPointToMm } from './exportEngine';
 import type { BoundingBox } from './imageMask';
 import type { ContourPath } from '../types';
-import type { VectorDocument } from './vektor/types';
+import type { VectorDocument, VectorLayer } from './vektor/types';
 
 interface Rect {
   x: number;
@@ -158,6 +158,82 @@ function totalContourLengthMm(paths: ContourPath[]): number {
   let total = 0;
   for (const path of paths) total += path.lengthMm;
   return total;
+}
+
+/** Находит слой vectorDoc, соответствующий красной фигуре (а не синему фону). */
+function findShapeLayer(result: ReturnType<typeof runVektorTrace>): VectorLayer {
+  const shapeColor = result.palette.find((color) => color.rgb.r > color.rgb.b);
+  expect(shapeColor).toBeDefined();
+  const layer = result.vectorDoc.layers.find(
+    (item) =>
+      item.id.startsWith('layer-') &&
+      item.color.toUpperCase() === shapeColor!.hex.toUpperCase()
+  );
+  expect(layer).toBeDefined();
+  return layer!;
+}
+
+/** Границы anchor-точек слоя (без контрольных точек Безье). */
+function layerAnchorBounds(layer: VectorLayer): {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+  count: number;
+} {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let count = 0;
+  for (const path of layer.paths) {
+    for (const subpath of path.subpaths) {
+      for (const pt of subpath.points) {
+        count++;
+        if (pt.x < minX) minX = pt.x;
+        if (pt.x > maxX) maxX = pt.x;
+        if (pt.y < minY) minY = pt.y;
+        if (pt.y > maxY) maxY = pt.y;
+      }
+    }
+  }
+  return { minX, minY, maxX, maxY, count };
+}
+
+/** Границы всех опорных и контрольных точек (anchor + handleIn/handleOut) слоя. */
+function layerAllPointBounds(layer: VectorLayer): {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+  anchors: number;
+  handles: number;
+} {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let anchors = 0;
+  let handles = 0;
+  const include = (x: number, y: number): void => {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  };
+  for (const path of layer.paths) {
+    for (const subpath of path.subpaths) {
+      for (const pt of subpath.points) {
+        anchors++;
+        include(pt.x, pt.y);
+        handles += 2;
+        include(pt.handleIn.x, pt.handleIn.y);
+        include(pt.handleOut.x, pt.handleOut.y);
+      }
+    }
+  }
+  return { minX, minY, maxX, maxY, anchors, handles };
 }
 
 function mappedMmMetrics(
@@ -372,6 +448,182 @@ describe('BUG-01: координаты геометрии VektorLab при су�
       expect(bounds.minY).toBeGreaterThanOrEqual(bbox.y - 2);
       expect(bounds.maxY).toBeLessThanOrEqual(bbox.y + bbox.height + 2);
       expect(Math.abs(totalContourLengthMm(result.contours) - expectedMm)).toBeLessThanOrEqual(6);
+    }
+  });
+});
+
+describe('BUG-01: дополнительные регрессионные сценарии', () => {
+  it('downsampling + supersampling: ss=1/2/4 возвращают геометрию в координатах исходного растра', () => {
+    // Исходник 640×320 больше maxTraceDimension=200, поэтому трассировка идёт
+    // через downsample (200×100), а затем через фактический prep-scale 1/2/4.
+    const W = 640;
+    const H = 320;
+    const rect: Rect = { x: 120, y: 80, w: 300, h: 150 };
+    const bbox: BoundingBox = { x: rect.x, y: rect.y, width: rect.w, height: rect.h };
+    const widthCm = 30;
+    const heightCm = 15;
+    const expectedMm = 2 * (rect.w + rect.h); // 900 мм при 1 мм/px
+    // Одна трассировочная точка ≈ 640/200 = 3.2 px рабочего растра.
+    const downsampleTolerancePx = 8;
+    const lengths: number[] = [];
+
+    for (const ss of [1, 2, 4] as const) {
+      const imageData = makeScene(W, H, rect);
+      const mask = new Uint8Array(W * H).fill(1);
+      const result = runVektorTrace({
+        imageData,
+        rugMask: mask,
+        widthCm,
+        heightCm,
+        boundingBox: bbox,
+        settings: {
+          ...baseSettings,
+          // preserveSmallDetails=false гарантирует лимит maxTraceDimension=200
+          // и для ss=1/2 (иначе мелкие детали поднимают потолок до 800).
+          preserveSmallDetails: false,
+          maxTraceDimension: 200,
+          supersampleFactor: ss,
+        },
+      });
+
+      // Документы всегда в координатах рабочего (исходного) растра,
+      // независимо от downsampling и фактически достигнутого prep-scale.
+      expect(result.vectorDoc.width).toBe(W);
+      expect(result.vectorDoc.height).toBe(H);
+      expect(result.contourVectorDoc.width).toBe(W);
+      expect(result.contourVectorDoc.height).toBe(H);
+
+      const anchorBounds = collectAnchorBounds(result.contourVectorDoc);
+      expect(anchorBounds.count).toBeGreaterThan(0);
+      expect(anchorBounds.minX).toBeGreaterThanOrEqual(bbox.x - downsampleTolerancePx);
+      expect(anchorBounds.maxX).toBeLessThanOrEqual(bbox.x + bbox.width + downsampleTolerancePx);
+      expect(anchorBounds.minY).toBeGreaterThanOrEqual(bbox.y - downsampleTolerancePx);
+      expect(anchorBounds.maxY).toBeLessThanOrEqual(bbox.y + bbox.height + downsampleTolerancePx);
+
+      const contourBounds = collectContourBounds(result.contours);
+      expect(result.contours.length).toBeGreaterThan(0);
+      expect(contourBounds.minX).toBeGreaterThanOrEqual(bbox.x - downsampleTolerancePx);
+      expect(contourBounds.maxX).toBeLessThanOrEqual(bbox.x + bbox.width + downsampleTolerancePx);
+      expect(contourBounds.minY).toBeGreaterThanOrEqual(bbox.y - downsampleTolerancePx);
+      expect(contourBounds.maxY).toBeLessThanOrEqual(bbox.y + bbox.height + downsampleTolerancePx);
+      for (const path of result.contours) {
+        for (const pt of path.points) {
+          expect(pt.x).toBeGreaterThanOrEqual(0);
+          expect(pt.x).toBeLessThanOrEqual(W);
+          expect(pt.y).toBeGreaterThanOrEqual(0);
+          expect(pt.y).toBeLessThanOrEqual(H);
+        }
+      }
+
+      // Слой фигуры в vectorDoc тоже остаётся около смещённого bbox.
+      const shapeLayer = findShapeLayer(result);
+      const shapeBounds = layerAnchorBounds(shapeLayer);
+      expect(shapeBounds.count).toBeGreaterThan(0);
+      expect(shapeBounds.minX).toBeGreaterThanOrEqual(bbox.x - downsampleTolerancePx);
+      expect(shapeBounds.maxX).toBeLessThanOrEqual(bbox.x + bbox.width + downsampleTolerancePx);
+      expect(shapeBounds.minY).toBeGreaterThanOrEqual(bbox.y - downsampleTolerancePx);
+      expect(shapeBounds.maxY).toBeLessThanOrEqual(bbox.y + bbox.height + downsampleTolerancePx);
+
+      // Физическая длина с допуском на downsample/антиалиасинг, но без
+      // пропорционального ss-увеличения.
+      const total = totalContourLengthMm(result.contours);
+      expect(total).toBeGreaterThan(expectedMm * 0.85);
+      expect(total).toBeLessThan(expectedMm * 1.15);
+      lengths.push(total);
+    }
+
+    expect(Math.max(...lengths) / Math.min(...lengths)).toBeLessThan(1.2);
+  });
+
+  it('Bezier auto: anchor и handleIn/handleOut в рабочем растре, масштаб не растёт с ss', () => {
+    const W = 200;
+    const H = 120;
+    const rect: Rect = { x: 40, y: 30, w: 100, h: 50 };
+    const bbox: BoundingBox = { x: 40, y: 30, width: 100, height: 50 };
+    const expectedMm = 2 * (rect.w + rect.h); // 300 мм при 1 мм/px
+    const lengths: number[] = [];
+
+    for (const ss of [1, 2, 4] as const) {
+      const imageData = makeScene(W, H, rect);
+      const mask = new Uint8Array(W * H).fill(1);
+      const result = runVektorTrace({
+        imageData,
+        rugMask: mask,
+        widthCm: 10,
+        heightCm: 5,
+        boundingBox: bbox,
+        settings: {
+          ...baseSettings,
+          curveMode: 'auto',
+          supersampleFactor: ss,
+        },
+      });
+
+      expect(result.vectorDoc.width).toBe(W);
+      expect(result.vectorDoc.height).toBe(H);
+      expect(result.contourVectorDoc.width).toBe(W);
+      expect(result.contourVectorDoc.height).toBe(H);
+
+      // Все anchor- и handle-точки слоя фигуры — в рабочем растре и около bbox.
+      const shapeLayer = findShapeLayer(result);
+      const shapeGeometry = layerAllPointBounds(shapeLayer);
+      expect(shapeGeometry.anchors).toBeGreaterThanOrEqual(3);
+      expect(shapeGeometry.handles).toBeGreaterThan(0);
+      expect(shapeGeometry.minX).toBeGreaterThanOrEqual(bbox.x - 4);
+      expect(shapeGeometry.maxX).toBeLessThanOrEqual(bbox.x + bbox.width + 4);
+      expect(shapeGeometry.minY).toBeGreaterThanOrEqual(bbox.y - 4);
+      expect(shapeGeometry.maxY).toBeLessThanOrEqual(bbox.y + bbox.height + 4);
+      expect(shapeGeometry.minX).toBeGreaterThanOrEqual(0);
+      expect(shapeGeometry.maxX).toBeLessThanOrEqual(W);
+      expect(shapeGeometry.minY).toBeGreaterThanOrEqual(0);
+      expect(shapeGeometry.maxY).toBeLessThanOrEqual(H);
+
+      // Контрольные точки контурного документа также не выходят за рабочий растр.
+      for (const layer of result.contourVectorDoc.layers) {
+        const bounds = layerAllPointBounds(layer);
+        expect(bounds.minX).toBeGreaterThanOrEqual(Math.min(0, bbox.x - 4));
+        expect(bounds.maxX).toBeLessThanOrEqual(Math.max(W, bbox.x + bbox.width + 4));
+        expect(bounds.minY).toBeGreaterThanOrEqual(Math.min(0, bbox.y - 4));
+        expect(bounds.maxY).toBeLessThanOrEqual(Math.max(H, bbox.y + bbox.height + 4));
+      }
+
+      const total = totalContourLengthMm(result.contours);
+      // Форма Безье между ss может немного отличаться, но физический масштаб
+      // должен оставаться тем же (ошибка BUG-01 давала бы ×2/×4).
+      expect(Math.abs(total - expectedMm)).toBeLessThanOrEqual(12);
+      lengths.push(total);
+    }
+
+    const baseLength = lengths[0];
+    expect(lengths[1]).toBeLessThan(baseLength * 1.15);
+    expect(lengths[2]).toBeLessThan(baseLength * 1.15);
+  });
+
+  it('vectorDoc: anchor-точки слоя фигуры не сдвигаются при смещённом bbox (ss=1/2/4)', () => {
+    const W = 200;
+    const H = 120;
+    const rect: Rect = { x: 40, y: 30, w: 100, h: 50 };
+    const bbox: BoundingBox = { x: 40, y: 30, width: 100, height: 50 };
+
+    for (const ss of [1, 2, 4] as const) {
+      const result = traceRect(W, H, rect, undefined, 10, 5, ss);
+      expect(result.vectorDoc.width).toBe(W);
+      expect(result.vectorDoc.height).toBe(H);
+
+      const shapeLayer = findShapeLayer(result);
+      const bounds = layerAnchorBounds(shapeLayer);
+      expect(bounds.count).toBeGreaterThanOrEqual(3);
+      // Старая ошибка сдвигала/масштабировала anchor-точки (x=80..280 вместо 40..140).
+      expect(bounds.minX).toBeGreaterThanOrEqual(bbox.x - 1);
+      expect(bounds.maxX).toBeLessThanOrEqual(bbox.x + bbox.width + 1);
+      expect(bounds.minY).toBeGreaterThanOrEqual(bbox.y - 1);
+      expect(bounds.maxY).toBeLessThanOrEqual(bbox.y + bbox.height + 1);
+
+      // Размеры геометрии слоя в пикселях рабочего растра ~ 100×50, а не ×ss.
+      expect(bounds.maxX - bounds.minX).toBeGreaterThan(bbox.width - 3);
+      expect(bounds.maxX - bounds.minX).toBeLessThanOrEqual(bbox.width + 1);
+      expect(bounds.maxY - bounds.minY).toBeGreaterThan(bbox.height - 3);
+      expect(bounds.maxY - bounds.minY).toBeLessThanOrEqual(bbox.height + 1);
     }
   });
 });
