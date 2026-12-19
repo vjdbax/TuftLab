@@ -578,6 +578,43 @@ describe('BUG-01: дополнительные регрессионные сце
       expect(shapeGeometry.minY).toBeGreaterThanOrEqual(0);
       expect(shapeGeometry.maxY).toBeLessThanOrEqual(H);
 
+      // Явная проверка каждой контрольной точки каждого anchor: конечность,
+      // границы рабочего растра и близость к смещённому bbox.
+      let checkedHandles = 0;
+      let nonIdentityHandles = 0;
+      for (const path of shapeLayer.paths) {
+        for (const subpath of path.subpaths) {
+          for (const anchor of subpath.points) {
+            const handles = [
+              { name: 'handleIn', x: anchor.handleIn.x, y: anchor.handleIn.y },
+              { name: 'handleOut', x: anchor.handleOut.x, y: anchor.handleOut.y },
+            ];
+            for (const handle of handles) {
+              checkedHandles++;
+              expect(Number.isFinite(handle.x), `${handle.name}.x должен быть конечным`).toBe(true);
+              expect(Number.isFinite(handle.y), `${handle.name}.y должен быть конечным`).toBe(true);
+              expect(handle.x).toBeGreaterThanOrEqual(0);
+              expect(handle.x).toBeLessThanOrEqual(W);
+              expect(handle.y).toBeGreaterThanOrEqual(0);
+              expect(handle.y).toBeLessThanOrEqual(H);
+              expect(handle.x).toBeGreaterThanOrEqual(bbox.x - 4);
+              expect(handle.x).toBeLessThanOrEqual(bbox.x + bbox.width + 4);
+              expect(handle.y).toBeGreaterThanOrEqual(bbox.y - 4);
+              expect(handle.y).toBeLessThanOrEqual(bbox.y + bbox.height + 4);
+              if (
+                Math.abs(handle.x - anchor.x) > 1e-9 ||
+                Math.abs(handle.y - anchor.y) > 1e-9
+              ) {
+                nonIdentityHandles++;
+              }
+            }
+          }
+        }
+      }
+      expect(checkedHandles).toBeGreaterThan(0);
+      // Handles действительно задают кривизну, а не просто дублируют anchor-точки.
+      expect(nonIdentityHandles).toBeGreaterThan(0);
+
       // Контрольные точки контурного документа также не выходят за рабочий растр.
       for (const layer of result.contourVectorDoc.layers) {
         const bounds = layerAllPointBounds(layer);
