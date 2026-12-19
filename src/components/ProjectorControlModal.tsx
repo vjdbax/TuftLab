@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import type {
   ContourPath,
+  GuideSettings,
   ProjectorCalibrationState,
   ProjectorDisplayInfo,
   ProjectorLayer,
@@ -65,6 +66,12 @@ import {
   setProjectorCalibrationEnabled,
   setProjectorCalibrationGrid,
 } from '../engine/projectorCalibration';
+import {
+  computeCanvasSizes,
+  formatAspectRatio,
+  getDisplayAspectRatio,
+  normalizeProjectorDisplayInfo,
+} from '../engine/projectorDisplay';
 
 /** Идентификатор автоматического слоя №1 (текущий эскиз TuftLab). */
 const BASE_LAYER_ID = 'layer-1';
@@ -94,6 +101,9 @@ interface ProjectorControlModalProps {
   contourThicknessPx: number;
   /** Сохранённые проекты для кнопки «+ Из проектов». */
   projects: SavedProjectMeta[];
+  /** Общие настройки разметки (синхронизированы с App и CanvasWorkspace). */
+  guides: GuideSettings;
+  onGuidesChange: (settings: GuideSettings) => void;
 }
 
 /** Пиксели → data:URL (PNG) через скрытый canvas. */
@@ -195,6 +205,8 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
     contourPaths,
     contourThicknessPx,
     projects,
+    guides,
+    onGuidesChange,
   } = props;
 
   const [displays, setDisplays] = useState<ProjectorDisplayInfo[]>([]);
@@ -245,6 +257,18 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
   useEffect(() => {
     if (open) void refreshDisplays();
   }, [open, refreshDisplays]);
+
+  useEffect(() => {
+    if (!open) return;
+    return bridge.onDisplaysChanged(() => {
+      void refreshDisplays();
+    });
+  }, [open, bridge, refreshDisplays]);
+
+  const selectedDisplay = normalizeProjectorDisplayInfo(
+    displays.find((display) => display.id === displayId) ?? displays[0] ?? null,
+  );
+  const selectedDisplayAspect = selectedDisplay ? getDisplayAspectRatio(selectedDisplay) : 16 / 9;
 
   /* ------------------- Слой №1: текущий эскиз TuftLab ----------------- */
 
@@ -366,6 +390,23 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
     patchScene({ ...sceneRef.current, calibration: normalized });
   };
 
+  const applyGuides = (nextGuides: GuideSettings, showGuides?: boolean): void => {
+    const nextShow = showGuides ?? sceneRef.current.showGuides;
+    patchScene({ ...sceneRef.current, showGuides: nextShow, guides: nextGuides });
+    onGuidesChange(nextGuides);
+  };
+
+  const handleToggleShowGuides = (checked: boolean): void => {
+    const anyEnabled =
+      guides.gridEnabled ||
+      guides.crossEnabled ||
+      guides.circlesEnabled ||
+      guides.angledEnabled;
+    const nextGuides =
+      checked && !anyEnabled ? { ...guides, gridEnabled: true } : guides;
+    applyGuides(nextGuides, checked);
+  };
+
   const patchActiveLayer = (patch: Partial<Omit<ProjectorLayer, 'id'>>): void => {
     if (!activeLayer) return;
     patchScene(updateProjectorLayer(sceneRef.current, activeLayer.id, patch));
@@ -483,8 +524,14 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
       );
     };
     update();
+    const observer =
+      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(update) : null;
+    observer?.observe(container);
     window.addEventListener('resize', update);
-    return () => window.removeEventListener('resize', update);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', update);
+    };
   }, [open]);
 
   const previewWarpTransform = projectorWarpCssTransform(
@@ -493,12 +540,16 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
     previewSize.height,
   );
 
+  // Виртуальная сцена превью соответствует логическому размеру окна на
+  // выбранном дисплее (bounds в DIP), а не фиксированному 16:9.
+  const previewStageWidth = selectedDisplay?.bounds.width ?? PREVIEW_STAGE_WIDTH;
+  const previewStageHeight = selectedDisplay?.bounds.height ?? PREVIEW_STAGE_HEIGHT;
   const previewView: ProjectorView = {
     zoom:
       previewSize.width > 0 && previewSize.height > 0
         ? Math.min(
-            previewSize.width / PREVIEW_STAGE_WIDTH,
-            previewSize.height / PREVIEW_STAGE_HEIGHT,
+            previewSize.width / previewStageWidth,
+            previewSize.height / previewStageHeight,
           ) * previewScale
         : 0.1,
     panX: 0,
@@ -510,24 +561,23 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
     if (!canvas || previewSize.width <= 0 || previewSize.height <= 0) return;
     const context = canvas.getContext('2d');
     if (!context) return;
-    const pixelWidth = Math.round(previewSize.width * dpr);
-    const pixelHeight = Math.round(previewSize.height * dpr);
-    if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
-      canvas.width = pixelWidth;
-      canvas.height = pixelHeight;
+    const metrics = computeCanvasSizes(previewSize.width, previewSize.height, dpr);
+    if (canvas.width !== metrics.pixelWidth || canvas.height !== metrics.pixelHeight) {
+      canvas.width = metrics.pixelWidth;
+      canvas.height = metrics.pixelHeight;
     }
     context.setTransform(1, 0, 0, 1, 0, 0);
-    context.clearRect(0, 0, pixelWidth, pixelHeight);
-    context.setTransform(dpr, 0, 0, dpr, 0, 0);
+    context.clearRect(0, 0, metrics.pixelWidth, metrics.pixelHeight);
+    context.setTransform(metrics.dpr, 0, 0, metrics.dpr, 0, 0);
     drawProjectorScene({
       ctx: context,
       scene,
-      width: previewSize.width,
-      height: previewSize.height,
+      width: metrics.cssWidth,
+      height: metrics.cssHeight,
       view: previewView,
       imageFor: getImage,
       highlightActive: true,
-      dpr,
+      dpr: metrics.dpr,
     });
   }, [scene, previewSize, previewView.zoom, imagesVersion, getImage, dpr]);
 
@@ -634,6 +684,21 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
 
   /* --------------------------- Управление ----------------------------- */
 
+  const moveOpenWindowTo = (nextDisplayId: string, nextMode: ProjectorWindowMode): void => {
+    if (!windowOpen) return;
+    void bridge.open({ displayId: nextDisplayId, windowMode: nextMode });
+  };
+
+  const handleDisplayChange = (nextDisplayId: string): void => {
+    setDisplayId(nextDisplayId);
+    moveOpenWindowTo(nextDisplayId, windowMode);
+  };
+
+  const handleWindowModeChange = (nextMode: ProjectorWindowMode): void => {
+    setWindowMode(nextMode);
+    moveOpenWindowTo(displayId, nextMode);
+  };
+
   const handleOpenOnDisplay = async (): Promise<void> => {
     const ok = await bridge.open({ displayId, windowMode });
     if (ok) {
@@ -679,9 +744,13 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
           {/* Левая колонка: превью сцены + слои */}
           <div className="flex min-w-0 flex-col gap-3">
             <div className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-              Превью сцены (перетаскивайте слои мышкой)
+              Превью сцены ({selectedDisplay ? formatAspectRatio(selectedDisplay) : '16:9'} · перетаскивайте слои мышкой)
             </div>
-            <div ref={previewContainerRef} className="relative h-56 w-full">
+            <div
+              ref={previewContainerRef}
+              className="relative w-full"
+              style={{ aspectRatio: String(selectedDisplayAspect) }}
+            >
               <div
                 className="absolute inset-0 overflow-hidden rounded-lg border border-slate-800"
                 style={{
@@ -985,7 +1054,7 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
               <select
                 className="min-w-0 flex-1 rounded-md border border-slate-700 bg-[#0b1119] px-2 py-1.5 text-xs text-slate-200 outline-none focus:border-indigo-500"
                 value={displayId}
-                onChange={(event) => setDisplayId(event.target.value)}
+                onChange={(event) => handleDisplayChange(event.target.value)}
               >
                 {displays.length === 0 ? (
                   <option value="">Экраны не найдены</option>
@@ -993,8 +1062,8 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
                   displays.map((display, index) => (
                     <option key={display.id} value={display.id}>
                       {display.label || `Экран ${index + 1}`}
-                      {display.isPrimary ? ' (основной)' : ''} · {display.bounds.width}×
-                      {display.bounds.height}
+                      {display.isPrimary ? ' (основной)' : ''} · {display.size.width}×
+                      {display.size.height}
                     </option>
                   ))
                 )}
@@ -1008,6 +1077,31 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
                 <RefreshCcw className="h-3.5 w-3.5" />
               </button>
             </div>
+            {selectedDisplay ? (
+              <div className="rounded-md border border-slate-800 bg-[#0b1119] px-2.5 py-2 text-[10px] leading-relaxed text-slate-400">
+                <div>
+                  Размер дисплея:{' '}
+                  <span className="tabular-nums text-slate-300">
+                    {selectedDisplay.size.width}×{selectedDisplay.size.height}
+                  </span>{' '}
+                  · {formatAspectRatio(selectedDisplay)}
+                </div>
+                <div>
+                  Границы (DIP):{' '}
+                  <span className="tabular-nums text-slate-300">
+                    {selectedDisplay.bounds.x},{selectedDisplay.bounds.y} ·{' '}
+                    {selectedDisplay.bounds.width}×{selectedDisplay.bounds.height}
+                  </span>
+                </div>
+                <div>
+                  Масштаб: <span className="tabular-nums text-slate-300">{Math.round(selectedDisplay.scaleFactor * 100)}%</span>{' '}
+                  (DPR {selectedDisplay.scaleFactor}) · рабочая область{' '}
+                  <span className="tabular-nums text-slate-300">
+                    {selectedDisplay.workArea.width}×{selectedDisplay.workArea.height}
+                  </span>
+                </div>
+              </div>
+            ) : null}
 
             <div className="flex gap-1">
               {WINDOW_MODES.map((mode) => (
@@ -1019,7 +1113,7 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
                       ? 'bg-indigo-500 text-white'
                       : 'bg-slate-800 text-slate-400 hover:text-slate-200'
                   }`}
-                  onClick={() => setWindowMode(mode.key)}
+                  onClick={() => handleWindowModeChange(mode.key)}
                 >
                   {mode.label}
                 </button>
@@ -1031,9 +1125,17 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
                 type="button"
                 className="rounded-md bg-indigo-500 px-3 py-2 text-xs font-medium text-white transition-colors hover:bg-indigo-400"
                 onClick={() => void handleOpenOnDisplay()}
+                title="Открыть окно проекции на выбранном дисплее или перенести уже открытое окно на него"
               >
-                {windowOpen ? 'Обновить окно проекции' : 'Вывести на экран'}
+                {windowOpen ? 'Переместить / обновить окно' : 'Вывести на экран'}
               </button>
+              <div className="text-[10px] leading-relaxed text-slate-500">
+                {windowMode === 'windowed'
+                  ? 'Оконный режим: окно можно перемещать за системную строку заголовка; пропорции полотна сохраняются.'
+                  : windowMode === 'borderless'
+                    ? 'Без рамки: окно занимает выбранный дисплей. Перемещайте его за плашку «Перетащить окно» сверху на экране проекции или верните кнопкой «В окно».'
+                    : 'Полноэкранный режим: окно занимает выбранный дисплей целиком. Esc выходит из полноэкранного режима.'}
+              </div>
               <div className="flex gap-1.5">
                 <button
                   type="button"
@@ -1109,17 +1211,69 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
                 type="checkbox"
                 className="h-3.5 w-3.5 accent-indigo-500"
                 checked={scene.showGuides}
-                onChange={(event) =>
-                  patchScene({ ...sceneRef.current, showGuides: event.target.checked })
-                }
+                onChange={(event) => handleToggleShowGuides(event.target.checked)}
               />
-              Показать разметку (сетку/крест/круги)
+              Показать разметку на проекции (сетка/крест/круги)
             </label>
+            {scene.showGuides ? (
+              <div className="rounded-md border border-slate-800 bg-[#0b1119] px-2.5 py-2">
+                <div className="grid grid-cols-2 gap-x-3 gap-y-1">
+                  <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-400">
+                    <input
+                      type="checkbox"
+                      className="h-3.5 w-3.5 accent-indigo-500"
+                      checked={guides.gridEnabled}
+                      onChange={(event) =>
+                        applyGuides({ ...guides, gridEnabled: event.target.checked })
+                      }
+                    />
+                    Сетка
+                  </label>
+                  <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-400">
+                    <input
+                      type="checkbox"
+                      className="h-3.5 w-3.5 accent-indigo-500"
+                      checked={guides.crossEnabled}
+                      onChange={(event) =>
+                        applyGuides({ ...guides, crossEnabled: event.target.checked })
+                      }
+                    />
+                    Крест и диагонали
+                  </label>
+                  <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-400">
+                    <input
+                      type="checkbox"
+                      className="h-3.5 w-3.5 accent-indigo-500"
+                      checked={guides.circlesEnabled}
+                      onChange={(event) =>
+                        applyGuides({ ...guides, circlesEnabled: event.target.checked })
+                      }
+                    />
+                    Окружности
+                  </label>
+                  <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-400">
+                    <input
+                      type="checkbox"
+                      className="h-3.5 w-3.5 accent-indigo-500"
+                      checked={guides.angledEnabled}
+                      onChange={(event) =>
+                        applyGuides({ ...guides, angledEnabled: event.target.checked })
+                      }
+                    />
+                    Наклонные
+                  </label>
+                </div>
+                <div className="mt-1.5 text-[10px] leading-tight text-slate-600">
+                  Шаг, угол и цвет разметки настраиваются в меню «Слои / Разметка» на холсте.
+                  Разметка проходит через ту же перспективную коррекцию, что и изображение.
+                </div>
+              </div>
+            ) : null}
 
             <div className="h-px bg-slate-800" />
 
             <div className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-              Коррекция проектора (Keystone)
+              Настройка проектора (Keystone)
             </div>
             <label className="flex cursor-pointer items-center gap-2 text-[11px] text-slate-400">
               <input
@@ -1135,7 +1289,7 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
                   )
                 }
               />
-              Коррекция перспективы включена
+              Коррекция перспективы (keystone) включена
             </label>
             <label className="flex cursor-pointer items-center gap-2 text-[11px] text-slate-400">
               <input
@@ -1152,7 +1306,7 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
                   }
                 }}
               />
-              Настройка углов (перетаскивание в превью)
+              Настройка проектора: перетаскивать углы в превью
             </label>
             <label className="flex cursor-pointer items-center gap-2 text-[11px] text-slate-400">
               <input
@@ -1168,26 +1322,46 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
                   )
                 }
               />
-              Показать калибровочную сетку
+              Калибровочная сетка (превью и проекция)
             </label>
-            <button
-              type="button"
-              className="flex items-center justify-center gap-1.5 rounded-md border border-slate-700 px-3 py-1.5 text-[11px] text-slate-300 transition-colors hover:bg-slate-800 hover:text-slate-100"
-              onClick={() => {
-                setCalibrationAdjusting(false);
-                cornerDragRef.current = null;
-                updateCalibration(resetProjectorCalibration(sceneRef.current.calibration));
-              }}
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-              Сбросить калибровку
-            </button>
+            <div className="flex gap-1.5">
+              {calibrationAdjusting ? (
+                <button
+                  type="button"
+                  className="flex flex-1 items-center justify-center gap-1.5 rounded-md border border-indigo-500/60 bg-indigo-500/15 px-3 py-1.5 text-[11px] text-indigo-200 transition-colors hover:bg-indigo-500/25"
+                  onClick={() => {
+                    setCalibrationAdjusting(false);
+                    cornerDragRef.current = null;
+                  }}
+                >
+                  Завершить настройку
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="flex flex-1 items-center justify-center gap-1.5 rounded-md border border-slate-700 px-3 py-1.5 text-[11px] text-slate-300 transition-colors hover:bg-slate-800 hover:text-slate-100"
+                onClick={() => {
+                  setCalibrationAdjusting(false);
+                  cornerDragRef.current = null;
+                  updateCalibration(resetProjectorCalibration(sceneRef.current.calibration));
+                }}
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                Сбросить углы
+              </button>
+            </div>
             {calibrationAdjusting ? (
               <div className="text-[10px] leading-relaxed text-cyan-300/80">
                 Перетаскивайте четыре угла в превью слева. Порядок: верхний левый, верхний
-                правый, нижний правый, нижний левый.
+                правый, нижний правый, нижний левый. Для выравнивания включите калибровочную
+                сетку; после настройки нажмите «Завершить настройку».
               </div>
-            ) : null}
+            ) : (
+              <div className="text-[10px] leading-relaxed text-slate-500">
+                Для обычной проекции режим настройки углов и сетку можно выключить — коррекция
+                перспективы продолжит работать.
+              </div>
+            )}
 
             <div className="rounded-lg border border-slate-800 bg-[#0b1119] p-2.5 text-[10px] leading-relaxed text-slate-500">
               Слой №1 создаётся из текущего эскиза TuftLab (контуры и цвета пряжи обновляются

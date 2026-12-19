@@ -13,6 +13,7 @@ import type {
   ProjectorLayerViewMode,
   ProjectorOpenParams,
   ProjectorSceneState,
+  ProjectorWindowMode,
 } from '../types';
 import { buildGuideGeometry, createDefaultGuideSettings, drawGuideGeometry, normalizeGuideSettings } from './guideOverlay';
 import type { GuideBox } from './guideOverlay';
@@ -546,6 +547,8 @@ export interface ProjectorBridge {
   getDisplays: () => Promise<ProjectorDisplayInfo[]>;
   /** Открыть/обновить окно проекции. */
   open: (params: ProjectorOpenParams) => Promise<boolean>;
+  /** Переключить режим уже открытого окна проекции. */
+  setWindowMode: (mode: ProjectorWindowMode) => Promise<boolean>;
   /** Пульт → окно проекции: новое состояние сцены. */
   sync: (state: ProjectorSceneState) => void;
   /** Окно проекции → пульт: состояние изменилось перетаскиванием/зумом. */
@@ -566,6 +569,8 @@ export interface ProjectorBridge {
   onRequest: (handler: () => void) => () => void;
   /** Подписка на «закрой окно проекции» (в браузере; в Electron закрывает main). */
   onCloseRequest: (handler: () => void) => () => void;
+  /** Подписка на изменение списка/параметров дисплеев. */
+  onDisplaysChanged: (handler: () => void) => () => void;
   /** Сообщает пульту, что окно проекции закрылось (в браузере). */
   notifyClosed: () => void;
 }
@@ -598,6 +603,7 @@ export function createProjectorBridge(): ProjectorBridge {
     return {
       getDisplays: () => api.projectorGetDisplays(),
       open: (params) => api.projectorOpen(params),
+      setWindowMode: (mode) => api.projectorSetWindowMode(mode),
       sync: (state) => void api.projectorSyncState(state),
       push: (state) => void api.projectorPushState(state),
       requestState: () => void api.projectorRequestState(),
@@ -608,6 +614,7 @@ export function createProjectorBridge(): ProjectorBridge {
       onClosed: (handler) => api.onProjectorClosed(handler),
       onRequest: () => () => undefined,
       onCloseRequest: () => () => undefined,
+      onDisplaysChanged: (handler) => api.onProjectorDisplaysChanged(handler),
       notifyClosed: () => undefined,
     };
   }
@@ -641,6 +648,9 @@ export function createProjectorBridge(): ProjectorBridge {
         id: 'browser',
         label: 'Это окно браузера',
         bounds: { x: 0, y: 0, width: window.innerWidth, height: window.innerHeight },
+        size: { width: window.innerWidth, height: window.innerHeight },
+        workArea: { x: 0, y: 0, width: window.innerWidth, height: window.innerHeight },
+        scaleFactor: window.devicePixelRatio || 1,
         isPrimary: true,
       },
     ],
@@ -649,6 +659,7 @@ export function createProjectorBridge(): ProjectorBridge {
       const opened = window.open(`${window.location.pathname}?mode=projector`, '_blank', 'noopener');
       return opened !== null;
     },
+    setWindowMode: async () => false,
     sync: (state) => post({ kind: 'state', state }),
     push: (state) => post({ kind: 'stageState', state }),
     requestState: () => post({ kind: 'request' }),
@@ -683,6 +694,10 @@ export function createProjectorBridge(): ProjectorBridge {
       subscribe(['close'], (message) => {
         if (message.kind === 'close') handler();
       }),
+    onDisplaysChanged: (handler) => {
+      window.addEventListener('resize', handler);
+      return () => window.removeEventListener('resize', handler);
+    },
     notifyClosed: () => post({ kind: 'closed' }),
   };
 }

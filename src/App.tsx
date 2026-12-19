@@ -2664,6 +2664,8 @@ export default function App(): ReactElement {
           contourPaths={traceContours}
           contourThicknessPx={lineThicknessPx}
           projects={projects}
+          guides={guideSettings}
+          onGuidesChange={setGuideSettings}
         />
 
         <ExportModal

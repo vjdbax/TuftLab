@@ -35,6 +35,8 @@ const api: ElectronApi = {
   projectorGetDisplays: () => ipcRenderer.invoke('projector:getDisplays'),
   projectorOpen: (params: ProjectorOpenParams): Promise<boolean> =>
     ipcRenderer.invoke('projector:open', params),
+  projectorSetWindowMode: (mode): Promise<boolean> =>
+    ipcRenderer.invoke('projector:setWindowMode', mode),
   projectorSyncState: (state: ProjectorSceneState): Promise<boolean> =>
     ipcRenderer.invoke('projector:syncState', state),
   projectorPushState: (state: ProjectorSceneState): Promise<boolean> =>
@@ -59,6 +61,11 @@ const api: ElectronApi = {
     const listener = (): void => handler();
     ipcRenderer.on('projector:closed', listener);
     return () => ipcRenderer.removeListener('projector:closed', listener);
+  },
+  onProjectorDisplaysChanged: (handler: () => void): (() => void) => {
+    const listener = (): void => handler();
+    ipcRenderer.on('projector:displaysChanged', listener);
+    return () => ipcRenderer.removeListener('projector:displaysChanged', listener);
   },
 };
 

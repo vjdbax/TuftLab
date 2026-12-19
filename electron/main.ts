@@ -16,6 +16,11 @@ import type {
 } from '../src/types';
 import { PEKHORKA_CATALOG } from '../src/data/pekhorkaCatalog';
 import { normalizeProjectorCalibration } from '../src/engine/projectorCalibration';
+import {
+  computeProjectorWindowGeometry,
+  isRectVisibleOnAnyDisplay,
+  resolveProjectorDisplay,
+} from '../src/engine/projectorDisplay';
 
 /** URL Vite dev-сервера (задаётся скриптом dev:electron). */
 const DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL;
@@ -39,27 +44,46 @@ let projectorRecreating = false;
 /** Последнее состояние сцены (отдаётся окну проекции по запросу). */
 let lastProjectorState: ProjectorSceneState | null = null;
 
-/** Человекочитаемый список подключённых дисплеев. */
-function listProjectorDisplays(): ProjectorDisplayInfo[] {
+/** Описание одного Electron-дисплея для IPC и геометрии окна. */
+function toProjectorDisplayInfo(display: Display, index: number): ProjectorDisplayInfo {
   const primaryId = screen.getPrimaryDisplay().id;
-  return screen.getAllDisplays().map((display, index) => ({
+  const bounds = {
+    x: display.bounds.x,
+    y: display.bounds.y,
+    width: display.bounds.width,
+    height: display.bounds.height,
+  };
+  return {
     id: String(display.id),
     label: display.label && display.label.trim() !== '' ? display.label : `Экран ${index + 1}`,
-    bounds: {
-      x: display.bounds.x,
-      y: display.bounds.y,
-      width: display.bounds.width,
-      height: display.bounds.height,
+    bounds,
+    size: {
+      width: display.size?.width ?? bounds.width,
+      height: display.size?.height ?? bounds.height,
     },
+    workArea: {
+      x: display.workArea.x,
+      y: display.workArea.y,
+      width: display.workArea.width,
+      height: display.workArea.height,
+    },
+    scaleFactor: display.scaleFactor > 0 ? display.scaleFactor : 1,
     isPrimary: display.id === primaryId,
-  }));
+  };
 }
 
-/** Находит дисплей по идентификатору (fallback — первичный). */
+/** Человекочитаемый список подключённых дисплеев. */
+function listProjectorDisplays(): ProjectorDisplayInfo[] {
+  return screen.getAllDisplays().map((display, index) => toProjectorDisplayInfo(display, index));
+}
+
+/** Находит дисплей по идентификатору (fallback — первичный/первый доступный). */
 function findProjectorDisplay(displayId: string | null): Display {
   const displays = screen.getAllDisplays();
-  if (displayId) {
-    const found = displays.find((display) => String(display.id) === displayId);
+  const infos = displays.map((display, index) => toProjectorDisplayInfo(display, index));
+  const resolved = resolveProjectorDisplay(infos, displayId);
+  if (resolved) {
+    const found = displays.find((display) => String(display.id) === resolved.id);
     if (found) return found;
   }
   return screen.getPrimaryDisplay();
@@ -68,6 +92,10 @@ function findProjectorDisplay(displayId: string | null): Display {
 /** Нужно ли окну жить без рамки (borderless / fullscreen). */
 function isFramelessMode(mode: ProjectorWindowMode): boolean {
   return mode !== 'windowed';
+}
+
+function normalizeProjectorWindowMode(value: unknown): ProjectorWindowMode {
+  return value === 'windowed' || value === 'fullscreen' ? value : 'borderless';
 }
 
 /**
@@ -84,28 +112,41 @@ function applyProjectorPlacement(
   display: Display,
   mode: ProjectorWindowMode,
 ): void {
-  const bounds = display.bounds;
+  const info = toProjectorDisplayInfo(display, 0);
+  const geometry = computeProjectorWindowGeometry(info, mode);
   if (mode === 'windowed') {
     if (window.isFullScreen()) window.setFullScreen(false);
-    const width = Math.min(Math.round(bounds.width * 0.8), 1400);
-    const height = Math.min(Math.round(bounds.height * 0.8), 900);
-    window.setBounds({
-      x: bounds.x + Math.round((bounds.width - width) / 2),
-      y: bounds.y + Math.round((bounds.height - height) / 2),
-      width,
-      height,
-    });
+    // Задаём размер именно области содержимого, чтобы пропорции canvas
+    // совпадали с пропорциями дисплея, а не искажались рамкой окна.
+    window.setContentSize(geometry.contentWidth, geometry.contentHeight, false);
+    const outer = window.getBounds();
+    const work = info.workArea;
+    const x = Math.round(work.x + (work.width - outer.width) / 2);
+    const y = Math.round(work.y + (work.height - outer.height) / 2);
+    window.setPosition(x, y, false);
     return;
   }
 
   if (mode === 'borderless') {
     if (window.isFullScreen()) window.setFullScreen(false);
-    window.setBounds(bounds);
+    window.setBounds({
+      x: geometry.x,
+      y: geometry.y,
+      width: geometry.width,
+      height: geometry.height,
+    });
     return;
   }
 
-  /* fullscreen: сначала координаты/размер дисплея, затем фулскрин. */
-  window.setBounds(bounds);
+  /* fullscreen: при переносе на другой дисплей выходим из старого
+     полноэкранного режима, задаём bounds нового дисплея и включаем фулскрин. */
+  if (window.isFullScreen()) window.setFullScreen(false);
+  window.setBounds({
+    x: geometry.x,
+    y: geometry.y,
+    width: geometry.width,
+    height: geometry.height,
+  });
   window.setFullScreen(true);
 }
 
@@ -144,16 +185,21 @@ async function openProjectorWindow(params: ProjectorOpenParams): Promise<boolean
     return true;
   }
 
+  const initialGeometry = computeProjectorWindowGeometry(
+    toProjectorDisplayInfo(display, 0),
+    params.windowMode,
+  );
   const window = new BrowserWindow({
-    x: display.bounds.x,
-    y: display.bounds.y,
-    width: display.bounds.width,
-    height: display.bounds.height,
+    x: initialGeometry.x,
+    y: initialGeometry.y,
+    width: initialGeometry.contentWidth,
+    height: initialGeometry.contentHeight,
     frame: !frameless,
     autoHideMenuBar: true,
     title: 'TuftLab — Проектор',
     backgroundColor: '#000000',
     show: false,
+    useContentSize: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -222,8 +268,36 @@ function exitProjectorFullscreen(): boolean {
   if (!projectorWindow.isFullScreen()) return false;
   const display = findProjectorDisplay(projectorDisplayId);
   projectorWindow.setFullScreen(false);
-  projectorWindow.setBounds(display.bounds);
+  projectorMode = 'borderless';
+  applyProjectorPlacement(projectorWindow, display, 'borderless');
   return true;
+}
+
+/** Уведомляет окна о смене списка/параметров дисплеев. */
+function notifyProjectorDisplaysChanged(): void {
+  mainWindow?.webContents.send('projector:displaysChanged');
+  if (projectorWindow && !projectorWindow.isDestroyed()) {
+    projectorWindow.webContents.send('projector:displaysChanged');
+  }
+}
+
+/**
+ * Если выбранный дисплей отключён или окно оказалось вне всех дисплеев —
+ * безопасно переносит окно на первичный/первый доступный дисплей.
+ */
+function ensureProjectorWindowOnAvailableDisplay(): void {
+  if (!projectorWindow || projectorWindow.isDestroyed()) return;
+  const infos = listProjectorDisplays();
+  const current = resolveProjectorDisplay(infos, projectorDisplayId);
+  const bounds = projectorWindow.getBounds();
+  const stillOnCurrent =
+    projectorDisplayId !== null &&
+    infos.some((display) => display.id === projectorDisplayId) &&
+    isRectVisibleOnAnyDisplay(bounds, infos);
+  if (stillOnCurrent || !current) return;
+  const display = findProjectorDisplay(current.id);
+  projectorDisplayId = String(display.id);
+  applyProjectorPlacement(projectorWindow, display, projectorMode ?? 'windowed');
 }
 
 /* ------------------------------------------------------------------ */
@@ -651,13 +725,20 @@ function registerIpcHandlers(): void {
     'projector:open',
     (_event, params: ProjectorOpenParams): boolean => {
       if (typeof params !== 'object' || params === null) return false;
-      const windowMode: ProjectorWindowMode =
-        params.windowMode === 'windowed' || params.windowMode === 'fullscreen'
-          ? params.windowMode
-          : 'borderless';
+      const windowMode = normalizeProjectorWindowMode(params.windowMode);
       const displayId = typeof params.displayId === 'string' ? params.displayId : '';
       void openProjectorWindow({ displayId, windowMode });
       return true;
+    },
+  );
+  ipcMain.handle(
+    'projector:setWindowMode',
+    async (_event, mode: ProjectorWindowMode): Promise<boolean> => {
+      if (!projectorWindow || projectorWindow.isDestroyed()) return false;
+      return openProjectorWindow({
+        displayId: projectorDisplayId ?? '',
+        windowMode: normalizeProjectorWindowMode(mode),
+      });
     },
   );
   ipcMain.handle(
@@ -733,6 +814,26 @@ app.setAppUserModelId('com.tuftlab.desktop');
 
 app.whenReady().then(() => {
   registerIpcHandlers();
+  screen.on('display-added', () => {
+    notifyProjectorDisplaysChanged();
+    ensureProjectorWindowOnAvailableDisplay();
+  });
+  screen.on('display-removed', () => {
+    notifyProjectorDisplaysChanged();
+    ensureProjectorWindowOnAvailableDisplay();
+  });
+  screen.on('display-metrics-changed', (_event, display) => {
+    notifyProjectorDisplaysChanged();
+    if (
+      projectorWindow &&
+      !projectorWindow.isDestroyed() &&
+      projectorDisplayId === String(display.id)
+    ) {
+      applyProjectorPlacement(projectorWindow, display, projectorMode ?? 'windowed');
+    } else {
+      ensureProjectorWindowOnAvailableDisplay();
+    }
+  });
   void createWindow();
 
   app.on('activate', () => {

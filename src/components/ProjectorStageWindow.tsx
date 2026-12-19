@@ -11,7 +11,11 @@
  * изменения пересылаются обратно на пульт в реальном времени.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { PointerEvent as ReactPointerEvent, ReactElement } from 'react';
+import type {
+  CSSProperties,
+  PointerEvent as ReactPointerEvent,
+  ReactElement,
+} from 'react';
 import { MousePointer2 } from 'lucide-react';
 import type { ProjectorLayer, ProjectorSceneState } from '../types';
 import {
@@ -34,6 +38,7 @@ import {
   projectorWarpCssTransform,
   screenPointToSourcePoint,
 } from '../engine/projectorCalibration';
+import { computeCanvasSizes } from '../engine/projectorDisplay';
 
 /** Состояние перетаскивания: слой (со смещением) или панорамирование вида. */
 type DragState =
@@ -43,6 +48,9 @@ type DragState =
 /** Задержка автоскрытия всплывающей кнопки меню, мс. */
 const UI_PULSE_MS = 2500;
 
+/** Область перетаскивания безрамочного окна проекции (Electron drag region). */
+const DRAG_REGION_STYLE = { WebkitAppRegion: 'drag' } as unknown as CSSProperties;
+
 export default function ProjectorStageWindow(): ReactElement {
   const [bridge] = useState<ProjectorBridge>(() => createProjectorBridge());
   const [scene, setScene] = useState<ProjectorSceneState>(() => createEmptyProjectorScene());
@@ -51,8 +59,8 @@ export default function ProjectorStageWindow(): ReactElement {
   const [imagesVersion, setImagesVersion] = useState(0);
   const [uiPulse, setUiPulse] = useState(false);
   const [dragging, setDragging] = useState(false);
-  /** Плотность пикселей экрана (для чёткости линий разметки). */
-  const dpr = window.devicePixelRatio || 1;
+  /** Плотность пикселей текущего дисплея (обновляется при переносе окна). */
+  const [dpr, setDpr] = useState(() => window.devicePixelRatio || 1);
 
   const stageContainerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -127,6 +135,7 @@ export default function ProjectorStageWindow(): ReactElement {
   useEffect(() => {
     const handleResize = (): void => {
       setSize({ width: window.innerWidth, height: window.innerHeight });
+      setDpr(window.devicePixelRatio || 1);
     };
     window.addEventListener('resize', handleResize);
     return () => window.removeEventListener('resize', handleResize);
@@ -164,25 +173,24 @@ export default function ProjectorStageWindow(): ReactElement {
     const context = canvas.getContext('2d');
     if (!context) return;
 
-    const pixelWidth = Math.max(1, Math.round(size.width * dpr));
-    const pixelHeight = Math.max(1, Math.round(size.height * dpr));
-    if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
-      canvas.width = pixelWidth;
-      canvas.height = pixelHeight;
+    const metrics = computeCanvasSizes(size.width, size.height, dpr);
+    if (canvas.width !== metrics.pixelWidth || canvas.height !== metrics.pixelHeight) {
+      canvas.width = metrics.pixelWidth;
+      canvas.height = metrics.pixelHeight;
     }
 
     context.setTransform(1, 0, 0, 1, 0, 0);
-    context.clearRect(0, 0, pixelWidth, pixelHeight);
-    context.setTransform(dpr, 0, 0, dpr, 0, 0);
+    context.clearRect(0, 0, metrics.pixelWidth, metrics.pixelHeight);
+    context.setTransform(metrics.dpr, 0, 0, metrics.dpr, 0, 0);
     drawProjectorScene({
       ctx: context,
       scene,
-      width: size.width,
-      height: size.height,
+      width: metrics.cssWidth,
+      height: metrics.cssHeight,
       view,
       imageFor: getImage,
       highlightActive: false,
-      dpr,
+      dpr: metrics.dpr,
     });
   }, [scene, view, size, imagesVersion, getImage, dpr]);
 
@@ -353,14 +361,35 @@ export default function ProjectorStageWindow(): ReactElement {
       </div>
 
       {showMenuButton ? (
-        <button
-          type="button"
-          onClick={toggleOverlayUi}
-          className="absolute right-4 top-4 z-10 flex items-center gap-2 rounded-lg border border-white/15 bg-black/70 px-3 py-2 text-xs text-slate-200 backdrop-blur-sm transition-colors hover:bg-black/90"
-        >
-          <MousePointer2 className="h-3.5 w-3.5" />
-          {scene.hideOverlayUi ? 'Показать меню' : 'Скрыть меню'}
-        </button>
+        <>
+          <div className="pointer-events-none absolute inset-x-0 top-2 z-20 flex justify-center">
+            <div
+              className="pointer-events-auto cursor-grab select-none rounded-full border border-white/15 bg-black/60 px-3 py-1 text-[10px] text-slate-300 backdrop-blur-sm"
+              style={DRAG_REGION_STYLE}
+              title="Потяните, чтобы переместить окно проекции"
+            >
+              ⋮⋮ Перетащить окно
+            </div>
+          </div>
+          <div className="absolute right-4 top-4 z-20 flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void bridge.setWindowMode('windowed')}
+              title="Вернуть окно проекции в оконный режим с системной рамкой"
+              className="rounded-lg border border-white/15 bg-black/70 px-3 py-2 text-xs text-slate-200 backdrop-blur-sm transition-colors hover:bg-black/90"
+            >
+              В окно
+            </button>
+            <button
+              type="button"
+              onClick={toggleOverlayUi}
+              className="flex items-center gap-2 rounded-lg border border-white/15 bg-black/70 px-3 py-2 text-xs text-slate-200 backdrop-blur-sm transition-colors hover:bg-black/90"
+            >
+              <MousePointer2 className="h-3.5 w-3.5" />
+              {scene.hideOverlayUi ? 'Показать меню' : 'Скрыть меню'}
+            </button>
+          </div>
+        </>
       ) : null}
     </div>
   );

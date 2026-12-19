@@ -708,14 +708,28 @@ export interface ProjectorSceneState {
 /** Режим окна проекции. */
 export type ProjectorWindowMode = 'windowed' | 'borderless' | 'fullscreen';
 
+/** Прямоугольник в координатах Electron (DIP, логические px). */
+export interface ProjectorRectLike {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 /** Информация о подключённом дисплее. */
 export interface ProjectorDisplayInfo {
   /** Строковый идентификатор дисплея (стабилен между вызовами). */
   id: string;
   /** Человекочитаемое имя («Экран 1» и т.п.). */
   label: string;
-  /** Границы дисплея в системных координатах. */
-  bounds: { x: number; y: number; width: number; height: number };
+  /** Границы дисплея в логических координатах Electron (DIP). */
+  bounds: ProjectorRectLike;
+  /** Логический размер дисплея (DIP) для расчёта пропорций полотна. */
+  size: { width: number; height: number };
+  /** Рабочая область дисплея без панели задач (DIP). */
+  workArea: ProjectorRectLike;
+  /** Масштаб дисплея (Windows scaling / devicePixelRatio). */
+  scaleFactor: number;
   /** Первичный дисплей. */
   isPrimary: boolean;
 }
@@ -751,6 +765,8 @@ export interface ElectronApi {
   projectorGetDisplays: () => Promise<ProjectorDisplayInfo[]>;
   /** Создаёт (или обновляет) окно проекции на выбранном дисплее. */
   projectorOpen: (params: ProjectorOpenParams) => Promise<boolean>;
+  /** Переключает режим уже открытого окна проекции (окно/без рамки/фулскрин). */
+  projectorSetWindowMode: (mode: ProjectorWindowMode) => Promise<boolean>;
   /** Пересылает состояние сцены в окно проекции. */
   projectorSyncState: (state: ProjectorSceneState) => Promise<boolean>;
   /** Окно проекции передаёт своё состояние обратно в главное окно. */
@@ -767,6 +783,8 @@ export interface ElectronApi {
   onProjectorStageState: (handler: (state: ProjectorSceneState) => void) => () => void;
   /** Уведомление: окно проекции закрыто. */
   onProjectorClosed: (handler: () => void) => () => void;
+  /** Уведомление: изменился список/параметры дисплеев. */
+  onProjectorDisplaysChanged: (handler: () => void) => () => void;
 }
 
 declare global {
