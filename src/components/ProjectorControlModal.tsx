@@ -702,45 +702,63 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
 
   /* --------------------------- Управление ----------------------------- */
 
-  const moveOpenWindowTo = (nextDisplayId: string, nextMode: ProjectorWindowMode): void => {
+  const moveOpenWindowTo = (
+    nextDisplayId: string,
+    nextMode: ProjectorWindowMode,
+    onFailure?: () => void,
+  ): void => {
     if (!windowOpen) return;
-    void bridge
-      .open({ displayId: nextDisplayId, windowMode: nextMode })
-      .then(
-        (ok) => {
-          dispatchWindowState(
-            ok
-              ? { type: 'openSucceeded', mode: nextMode }
-              : { type: 'openFailed' },
-          );
-        },
-        () => {
-          dispatchWindowState({ type: 'openFailed' });
-        },
-      );
+    void bridge.open({ displayId: nextDisplayId, windowMode: nextMode }).then(
+      (ok) => {
+        if (ok) {
+          dispatchWindowState({ type: 'openSucceeded', mode: nextMode });
+        } else {
+          // При ошибке main уже либо восстановил прежнее окно, либо прислал
+          // projector:closed — не закрываем windowOpen ложно по результату IPC.
+          onFailure?.();
+        }
+      },
+      () => {
+        onFailure?.();
+      },
+    );
   };
 
   const handleDisplayChange = (nextDisplayId: string): void => {
+    const previousDisplayId = displayId;
+    if (nextDisplayId === previousDisplayId) return;
     setDisplayId(nextDisplayId);
-    moveOpenWindowTo(nextDisplayId, windowMode);
+    if (!windowOpen) return;
+    moveOpenWindowTo(nextDisplayId, windowMode, () => {
+      setDisplayId((current) => (current === nextDisplayId ? previousDisplayId : current));
+    });
   };
 
   const handleWindowModeChange = (nextMode: ProjectorWindowMode): void => {
-    dispatchWindowState({ type: 'modeSelected', mode: nextMode });
+    if (!windowOpen) {
+      dispatchWindowState({ type: 'modeSelected', mode: nextMode });
+      return;
+    }
+    if (nextMode === windowMode) return;
+    // Не меняем локальный режим оптимистично: фактическое состояние окна
+    // подтверждает main через projector:windowModeChanged / projector:closed.
     moveOpenWindowTo(displayId, nextMode);
   };
 
   const handleOpenOnDisplay = async (): Promise<void> => {
+    const wasOpen = windowOpen;
     try {
       const ok = await bridge.open({ displayId, windowMode });
       if (ok) {
         dispatchWindowState({ type: 'openSucceeded', mode: windowMode });
         bridge.sync(sceneRef.current);
-      } else {
+      } else if (!wasOpen) {
         dispatchWindowState({ type: 'openFailed' });
       }
     } catch {
-      dispatchWindowState({ type: 'openFailed' });
+      if (!wasOpen) {
+        dispatchWindowState({ type: 'openFailed' });
+      }
     }
   };
 

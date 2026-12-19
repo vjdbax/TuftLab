@@ -22,6 +22,12 @@ import {
   resolveProjectorDisplay,
 } from '../src/engine/projectorDisplay';
 import { normalizeProjectorWindowMode } from '../src/engine/projectorWindowSync';
+import {
+  decideProjectorWindowClosed,
+  executeProjectorWindowOpen,
+  isFramelessProjectorMode,
+  type ProjectorWindowHost,
+} from '../src/engine/projectorWindowTransaction';
 
 /** URL Vite dev-сервера (задаётся скриптом dev:electron). */
 const DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL;
@@ -40,8 +46,8 @@ let projectorDisplayId: string | null = null;
 let projectorMode: ProjectorWindowMode | null = null;
 /** Признак окна без рамки (frame: false) — меняется только пересозданием окна. */
 let projectorFrameless = false;
-/** Идёт пересоздание окна: пульт не получает ложное «закрыто». */
-let projectorRecreating = false;
+/** Окна, закрываемые при пересоздании: их closed не шлёт ложное «закрыто». */
+const silentProjectorClosures = new WeakSet<BrowserWindow>();
 /** Последнее состояние сцены (отдаётся окну проекции по запросу). */
 let lastProjectorState: ProjectorSceneState | null = null;
 
@@ -90,9 +96,32 @@ function findProjectorDisplay(displayId: string | null): Display {
   return screen.getPrimaryDisplay();
 }
 
-/** Нужно ли окну жить без рамки (borderless / fullscreen). */
-function isFramelessMode(mode: ProjectorWindowMode): boolean {
-  return mode !== 'windowed';
+/** Согласованно сбрасывает ссылки и флаги окна проекции. */
+function resetProjectorWindowState(): void {
+  projectorWindow = null;
+  projectorDisplayId = null;
+  projectorMode = null;
+  projectorFrameless = false;
+}
+
+/** Безопасно уведомляет главное окно (пульт) о фактическом режиме проекции. */
+function notifyProjectorModeChanged(mode: ProjectorWindowMode): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  try {
+    mainWindow.webContents.send('projector:windowModeChanged', mode);
+  } catch {
+    // Главное окно уже закрывается — уведомление не критично.
+  }
+}
+
+/** Безопасно уведомляет главное окно о закрытии окна проекции. */
+function notifyProjectorClosed(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  try {
+    mainWindow.webContents.send('projector:closed');
+  } catch {
+    // Главное окно уже закрывается — уведомление не критично.
+  }
 }
 
 /** Уведомляет главное окно (пульт) о фактическом режиме окна проекции. */
@@ -100,7 +129,7 @@ function setProjectorMode(mode: ProjectorWindowMode | null): void {
   if (projectorMode === mode) return;
   projectorMode = mode;
   if (mode !== null) {
-    mainWindow?.webContents.send('projector:windowModeChanged', mode);
+    notifyProjectorModeChanged(mode);
   }
 }
 
@@ -167,109 +196,172 @@ async function loadProjectorContent(window: BrowserWindow): Promise<void> {
   }
 }
 
-/**
- * Создаёт окно проекции либо обновляет уже открытое (режим/дисплей).
- * Смена стиля рамки (окно ↔ без рамки) пересоздаёт окно: состояние сцены
- * сохраняется и сразу отдаётся новому окну.
- */
-async function openProjectorWindow(params: ProjectorOpenParams): Promise<boolean> {
-  const display = findProjectorDisplay(params.displayId);
-  const frameless = isFramelessMode(params.windowMode);
-
-  try {
-    if (projectorWindow && !projectorWindow.isDestroyed() && projectorFrameless !== frameless) {
-      await closeProjectorWindowSilently();
-    }
-
-    if (projectorWindow && !projectorWindow.isDestroyed()) {
-      projectorDisplayId = String(display.id);
-      applyProjectorPlacement(projectorWindow, display, params.windowMode);
-      setProjectorMode(params.windowMode);
-      if (lastProjectorState) {
-        projectorWindow.webContents.send('projector:state', lastProjectorState);
-      }
-      return true;
-    }
-
-    const initialGeometry = computeProjectorWindowGeometry(
-      toProjectorDisplayInfo(display, 0),
-      params.windowMode,
-    );
-    const window = new BrowserWindow({
-      x: initialGeometry.x,
-      y: initialGeometry.y,
-      width: initialGeometry.contentWidth,
-      height: initialGeometry.contentHeight,
-      frame: !frameless,
-      autoHideMenuBar: true,
-      title: 'TuftLab — Проектор',
-      backgroundColor: '#000000',
-      show: false,
-      useContentSize: true,
-      webPreferences: {
-        preload: path.join(__dirname, 'preload.js'),
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: false,
-      },
-    });
-    projectorWindow = window;
-    projectorFrameless = frameless;
-
-    window.once('ready-to-show', () => {
-      if (!window.isDestroyed()) window.show();
-    });
-    window.on('closed', () => {
-      if (projectorWindow === window) {
-        projectorWindow = null;
-        projectorFrameless = false;
-        projectorMode = null;
-      }
-      if (!projectorRecreating) {
-        mainWindow?.webContents.send('projector:closed');
-      }
-    });
-
-    try {
-      await loadProjectorContent(window);
-    } catch {
-      // Не удалось загрузить контент — закрываем битое окно и не оставляем
-      // ошибочное состояние открытого окна в пульте.
-      if (projectorWindow === window) {
-        projectorWindow = null;
-        projectorFrameless = false;
-        projectorMode = null;
-      }
-      if (!window.isDestroyed()) window.close();
-      return false;
-    }
-
-    projectorDisplayId = String(display.id);
-    applyProjectorPlacement(window, display, params.windowMode);
-    setProjectorMode(params.windowMode);
-    if (lastProjectorState) {
-      window.webContents.send('projector:state', lastProjectorState);
-    }
-    return true;
-  } catch {
-    return false;
-  }
+/** Создаёт новое BrowserWindow проекции с начальной геометрией. */
+function createProjectorBrowserWindow(
+  displayId: string,
+  mode: ProjectorWindowMode,
+): BrowserWindow {
+  const display = findProjectorDisplay(displayId);
+  const frameless = isFramelessProjectorMode(mode);
+  const initialGeometry = computeProjectorWindowGeometry(
+    toProjectorDisplayInfo(display, 0),
+    mode,
+  );
+  return new BrowserWindow({
+    x: initialGeometry.x,
+    y: initialGeometry.y,
+    width: initialGeometry.contentWidth,
+    height: initialGeometry.contentHeight,
+    frame: !frameless,
+    autoHideMenuBar: true,
+    title: 'TuftLab — Проектор',
+    backgroundColor: '#000000',
+    show: false,
+    useContentSize: true,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  });
 }
 
-/** Закрывает окно проекции без уведомления пульта (пересоздание окна). */
-async function closeProjectorWindowSilently(): Promise<void> {
-  const window = projectorWindow;
-  if (!window || window.isDestroyed()) return;
-  projectorRecreating = true;
-  await new Promise<void>((resolve) => {
-    window.once('closed', () => resolve());
-    window.close();
-    // Страховка: если событие не придёт, продолжаем работу пульта.
-    setTimeout(resolve, 2000);
+/**
+ * Навешивает обработчики окна проекции. Событие closed от старого окна
+ * (заменённого при пересоздании) игнорируется и не сбрасывает состояние
+ * нового окна; закрытие при пересоздании не шлёт ложное projector:closed.
+ */
+function attachProjectorWindowHandlers(window: BrowserWindow): void {
+  window.once('ready-to-show', () => {
+    if (!window.isDestroyed()) window.show();
   });
-  projectorRecreating = false;
-  projectorWindow = null;
-  projectorFrameless = false;
+  window.on('closed', () => {
+    const silentlyClosing = silentProjectorClosures.has(window);
+    silentProjectorClosures.delete(window);
+    const decision = decideProjectorWindowClosed({
+      isCurrentWindow: projectorWindow === window,
+      silentlyClosing,
+    });
+    if (!decision.resetState) return;
+    resetProjectorWindowState();
+    if (decision.notifyClosed) {
+      notifyProjectorClosed();
+    }
+  });
+}
+
+/**
+ * Порт транзакционной логики на реальные BrowserWindow и глобальное
+ * состояние окна проекции в main-процессе.
+ */
+function createProjectorTransactionHost(): ProjectorWindowHost<BrowserWindow> {
+  return {
+    get window() {
+      return projectorWindow;
+    },
+    set window(value) {
+      projectorWindow = value;
+    },
+    get displayId() {
+      return projectorDisplayId;
+    },
+    set displayId(value) {
+      projectorDisplayId = value;
+    },
+    get mode() {
+      return projectorMode;
+    },
+    set mode(value) {
+      projectorMode = value;
+    },
+    get frameless() {
+      return projectorFrameless;
+    },
+    set frameless(value) {
+      projectorFrameless = value;
+    },
+    isDestroyed: (window) => window.isDestroyed(),
+    create: (displayId, mode) => createProjectorBrowserWindow(displayId, mode),
+    attach: (window) => attachProjectorWindowHandlers(window),
+    load: (window) => loadProjectorContent(window),
+    applyPlacement: (window, displayId, mode) => {
+      const display = findProjectorDisplay(displayId);
+      applyProjectorPlacement(window, display, mode);
+    },
+    sendState: (window) => {
+      if (lastProjectorState) {
+        window.webContents.send('projector:state', lastProjectorState);
+      }
+    },
+    closeSilently: (window) => closeProjectorWindowSilently(window),
+    close: (window) => {
+      if (!window.isDestroyed()) window.close();
+    },
+    notifyMode: (mode) => notifyProjectorModeChanged(mode),
+    notifyClosed: () => notifyProjectorClosed(),
+  };
+}
+
+/**
+ * Создаёт окно проекции либо обновляет уже открытое (режим/дисплей)
+ * транзакционно: при любой ошибке новое окно закрывается, состояние
+ * откатывается или сбрасывается, а пульт получает фактический результат.
+ */
+async function openProjectorWindow(params: ProjectorOpenParams): Promise<boolean> {
+  return executeProjectorWindowOpen(createProjectorTransactionHost(), {
+    displayId: params.displayId,
+    windowMode: params.windowMode,
+  });
+}
+
+/**
+ * Закрывает окно проекции без уведомления пульта (пересоздание окна).
+ * Даже при таймауте/ошибке close окно принудительно уничтожается и
+ * отвязывается от состояния, чтобы не осталось «призрачного» окна.
+ */
+async function closeProjectorWindowSilently(target: BrowserWindow): Promise<void> {
+  if (target.isDestroyed()) {
+    if (projectorWindow === target) resetProjectorWindowState();
+    return;
+  }
+
+  silentProjectorClosures.add(target);
+  try {
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      let timer: NodeJS.Timeout | null = null;
+      function finish(): void {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) clearTimeout(timer);
+        target.removeListener('closed', onClosed);
+        resolve();
+      }
+      function onClosed(): void {
+        finish();
+      }
+      target.once('closed', onClosed);
+      // Страховка: если событие closed не придёт, продолжаем работу пульта.
+      timer = setTimeout(finish, 2000);
+      try {
+        target.close();
+      } catch {
+        finish();
+      }
+    });
+  } finally {
+    silentProjectorClosures.delete(target);
+  }
+
+  if (projectorWindow === target) resetProjectorWindowState();
+  if (!target.isDestroyed()) {
+    try {
+      target.destroy();
+    } catch {
+      // Окно уже закрыто — состояние всё равно согласовано.
+    }
+  }
 }
 
 /** Закрывает окно проекции (главное окно уведомляется событием). */
