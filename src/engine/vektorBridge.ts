@@ -69,29 +69,6 @@ function hexToRgbTuple(hex: string): { r: number; g: number; b: number } {
 /** Минимальный потолок растра, если на эскизе есть мелкие детали (буквы, значки), px. */
 const FINE_DETAIL_MIN_TRACE_DIM = 800;
 
-/**
- * Единая точка приведения векторного документа из координат prep-раста
- * (после downsample и суперсемплирования) в координаты рабочего изображения.
- *
- * Канонический контракт геометрии TuftLab: `vectorDoc`, `contourVectorDoc` и
- * `contours` всегда заданы в пикселях рабочего растра (0..width, 0..height) —
- * в той же системе, что `BoundingBox`, `rugMask` и `colorMap`. Конкретный
- * коэффициент суперсемплирования влияет только на качество трассировки и не
- * должен менять физические размеры и координаты результата.
- */
-function toWorkingRasterDocument(
-  doc: VectorDocument,
-  workingWidth: number,
-  workingHeight: number
-): VectorDocument {
-  if (doc.width <= 0 || doc.height <= 0) return doc;
-  const scaleX = workingWidth / doc.width;
-  const scaleY = workingHeight / doc.height;
-  if (scaleX === 1 && scaleY === 1) return doc;
-  const scaled = scaleVectorDocument(doc, scaleX, scaleY);
-  return { ...scaled, width: workingWidth, height: workingHeight };
-}
-
 /* ------------------------------------------------------------------ */
 /*  runVektorTrace                                                     */
 /* ------------------------------------------------------------------ */
@@ -295,15 +272,15 @@ export function runVektorTrace(
     preprocessed.scaleFactor,
     highDetailMask
   );
-  /* Оба документа строятся в координатах prep-раста (traceW·scale × traceH·scale).
-     Переводим их в рабочий растр одним коэффициентом working / prep — без
-     зависимости от того, включён ли supersampling и был ли downsample. */
-  const vectorDoc = toWorkingRasterDocument(rawVectorDoc, width, height);
+  const vectorDoc: VectorDocument =
+    traceW !== width || traceH !== height
+      ? scaleVectorDocument(rawVectorDoc, width / traceW, height / traceH)
+      : rawVectorDoc;
 
   /* 5b) Единый контурный документ: топологический граф общих границ цветов
      (каждое ребро между A и B ровно один раз) — без двойных переплетённых
-     линий, свойственных слоевому рисованию. Строится в координатах prep-раста
-     и приводится к рабочему растру тем же правилом, что и vectorDoc. */
+     линий, свойственных слоевому рисованию. Строится в тех же координатах
+     prep-раста, что и vectorDoc, и масштабируется тем же коэффициентом. */
   const rawContourDoc: VectorDocument = buildSingleLineBezierContours(quantized, rugMask, {
     settings: mergedSettings,
     highDetailMask,
@@ -314,7 +291,10 @@ export function runVektorTrace(
     traceHeight: traceH,
     documentName: 'Контуры',
   });
-  const contourVectorDoc = toWorkingRasterDocument(rawContourDoc, width, height);
+  const contourVectorDoc: VectorDocument =
+    traceW !== width || traceH !== height
+      ? scaleVectorDocument(rawContourDoc, width / traceW, height / traceH)
+      : rawContourDoc;
 
   /* 6–7) Палитра и карта цветов — напрямую из ярлыков квантования.
      Каждый пиксель рабочего изображения сопоставляется с пикселем
@@ -327,19 +307,16 @@ export function runVektorTrace(
   const outerBackgroundMask = quantized.outerBackgroundMask;
   const backgroundClusterIndex = quantized.backgroundClusterIndex;
 
-  /* Геометрия соответствия: рабочий пиксель → трассировочный → prep.
-     Используем фактический коэффициент prep-раста (а не запрошенный),
-     чтобы маппинг совпадал с реальными размерами preprocessed.rgba. */
-  const prepScale = preprocessed.scaleFactor;
+  /* Геометрия соответствия: рабочий пиксель → трассировочный → prep. */
   const colToPrepX = new Int32Array(width);
   for (let x = 0; x < width; x++) {
     const traceX = Math.min(traceW - 1, Math.floor(((x + 0.5) * traceW) / width));
-    colToPrepX[x] = Math.min(prepWidth - 1, traceX * prepScale + (prepScale >> 1));
+    colToPrepX[x] = Math.min(prepWidth - 1, traceX * ss + (ss >> 1));
   }
   const rowToPrepOffset = new Int32Array(height);
   for (let y = 0; y < height; y++) {
     const traceY = Math.min(traceH - 1, Math.floor(((y + 0.5) * traceH) / height));
-    rowToPrepOffset[y] = Math.min(prepHeight - 1, traceY * prepScale + (prepScale >> 1)) * prepWidth;
+    rowToPrepOffset[y] = Math.min(prepHeight - 1, traceY * ss + (ss >> 1)) * prepWidth;
   }
 
   /* Ярлык квантования пикселя рабочего изображения (−1 — фон ковра). */
