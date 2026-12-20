@@ -93,6 +93,66 @@ export function nextProjectorLayerId(layers: readonly ProjectorLayer[]): string 
   return `layer-${max + 1}`;
 }
 
+/** Идентификатор автоматического слоя №1 (текущий эскиз TuftLab). */
+export const PROJECTOR_BASE_LAYER_ID = 'layer-1';
+
+/** data:URL-ы базового слоя, которые обновляются при смене эскиза. */
+export interface ProjectorBaseLayerDataUrls {
+  originalDataUrl: string;
+  yarnDataUrl: string;
+  contoursDarkDataUrl: string;
+  contoursLightDataUrl: string;
+}
+
+/** Параметры вставки/обновления базового слоя (BUG-21). */
+export interface UpsertProjectorBaseLayerOptions {
+  /** Масштаб при создании отсутствующего слоя (по умолчанию 1). */
+  createScale?: number;
+  /** Имя слоя при создании. */
+  name?: string;
+}
+
+/**
+ * Вставляет или обновляет слой «Эскиз TuftLab» (id `layer-1`).
+ *
+ * - слой отсутствует → создаётся первым в списке (повторно не дублируется);
+ * - слой есть → обновляются только data:URL содержимого: пользовательская
+ *   геометрия (позиция, масштаб, поворот, зеркало, режим, видимость) не
+ *   трогается даже при смене исходного изображения;
+ * - изменений нет → возвращается исходная сцена (без лишних ререндеров).
+ */
+export function upsertProjectorBaseLayer(
+  scene: ProjectorSceneState,
+  dataUrls: ProjectorBaseLayerDataUrls,
+  options: UpsertProjectorBaseLayerOptions = {},
+): ProjectorSceneState {
+  const existing = scene.layers.find((layer) => layer.id === PROJECTOR_BASE_LAYER_ID);
+  if (!existing) {
+    const layer = createProjectorLayer({
+      id: PROJECTOR_BASE_LAYER_ID,
+      name: options.name ?? 'Эскиз TuftLab',
+      viewMode: 'original',
+      scale: options.createScale ?? 1,
+      ...dataUrls,
+    });
+    return {
+      ...scene,
+      layers: [layer, ...scene.layers],
+      activeLayerId: scene.activeLayerId ?? layer.id,
+    };
+  }
+  const urlsChanged =
+    existing.originalDataUrl !== dataUrls.originalDataUrl ||
+    existing.yarnDataUrl !== dataUrls.yarnDataUrl ||
+    existing.contoursDarkDataUrl !== dataUrls.contoursDarkDataUrl ||
+    existing.contoursLightDataUrl !== dataUrls.contoursLightDataUrl;
+  if (!urlsChanged) return scene;
+  const layers = scene.layers.map((layer) =>
+    layer.id === PROJECTOR_BASE_LAYER_ID ? { ...layer, ...dataUrls } : layer,
+  );
+  return { ...scene, layers };
+}
+
 /** Добавляет слой в конец списка (слой становится верхним). */
 export function addProjectorLayer(
   scene: ProjectorSceneState,

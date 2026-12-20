@@ -39,6 +39,7 @@ import type { VectorDocument } from '../engine/vektor/types';
 import { subpathsToSvgPathD } from '../engine/vektor/geometry';
 import { composeRugPixels, edgeContourPixels, rasterizeContours } from '../engine/canvasRender';
 import { loadProject } from '../store/storage';
+import { requestProjectorSettingsReset } from '../engine/projectorControlSync';
 import {
   addProjectorLayer,
   createProjectorLayer,
@@ -46,11 +47,13 @@ import {
   duplicateProjectorLayer,
   hitTestProjectorLayer,
   nextProjectorLayerId,
+  PROJECTOR_BASE_LAYER_ID as BASE_LAYER_ID,
   removeProjectorLayer,
   setActiveProjectorLayer,
   setProjectorBackground,
   toggleProjectorLayerVisible,
   updateProjectorLayer,
+  upsertProjectorBaseLayer,
 } from '../engine/projectorScene';
 import type {
   ProjectorBridge,
@@ -76,9 +79,6 @@ import {
   createProjectorUiWindowState,
   reduceProjectorUiWindowState,
 } from '../engine/projectorWindowSync';
-
-/** Идентификатор автоматического слоя №1 (текущий эскиз TuftLab). */
-const BASE_LAYER_ID = 'layer-1';
 
 /** Виртуальный размер экрана для превью сцены (масштаб камеры превью). */
 const PREVIEW_STAGE_WIDTH = 1920;
@@ -113,6 +113,14 @@ interface ProjectorControlModalProps {
    * системном окне пульта выключается: клик по фону не должен закрывать окно.
    */
   closeOnBackdrop?: boolean;
+  /**
+   * Статус начальной синхронизации данных (окно пульта, BUG-21):
+   * `syncing` — идёт первичный обмен, не показывать «Слои (0)»;
+   * `error` — ошибка передачи/гидрации; `ready` — данные получены.
+   */
+  syncStatus?: 'syncing' | 'ready' | 'error';
+  /** Короткое описание ошибки синхронизации (без данных изображения). */
+  syncError?: string | null;
 }
 
 /** Пиксели → data:URL (PNG) через скрытый canvas. */
@@ -217,6 +225,8 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
     guides,
     onGuidesChange,
     closeOnBackdrop = true,
+    syncStatus = 'ready',
+    syncError = null,
   } = props;
 
   const [displays, setDisplays] = useState<ProjectorDisplayInfo[]>([]);
@@ -296,6 +306,16 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
 
   /* ------------------- Слой №1: текущий эскиз TuftLab ----------------- */
 
+  /** Есть ли в сцене базовый слой: эффект перезапускается при его потере. */
+  const hasBaseLayer = scene.layers.some((layer) => layer.id === BASE_LAYER_ID);
+  /** Пользователь удалил слой №1 вручную: не восстанавливаем до смены эскиза. */
+  const baseLayerDismissedRef = useRef(false);
+
+  useEffect(() => {
+    /* Новый эскиз или повторное открытие пульта — слой №1 снова актуален. */
+    baseLayerDismissedRef.current = false;
+  }, [prepared, open]);
+
   const applyBaseLayer = useCallback(
     (dataUrls: {
       originalDataUrl: string;
@@ -304,33 +324,20 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
       contoursLightDataUrl: string;
     }) => {
       const current = sceneRef.current;
-      const existing = current.layers.find((layer) => layer.id === BASE_LAYER_ID);
-      if (existing) {
-        const layers = current.layers.map((layer) =>
-          layer.id === BASE_LAYER_ID ? { ...layer, ...dataUrls } : layer,
-        );
-        onSceneChange({ ...current, layers });
-        return;
-      }
-      if (!prepared) return;
-      const layer = createProjectorLayer({
-        id: BASE_LAYER_ID,
+      /* Обновление/создание без дубликатов. При смене исходного
+         изображения обновляется только содержимое слоя: пользовательская
+         геометрия (позиция/масштаб/поворот/зеркало) сохраняется. */
+      const next = upsertProjectorBaseLayer(current, dataUrls, {
+        createScale: prepared ? fitScaleFor(prepared.width, prepared.height) : 1,
         name: 'Эскиз TuftLab',
-        viewMode: 'original',
-        scale: fitScaleFor(prepared.width, prepared.height),
-        ...dataUrls,
       });
-      onSceneChange({
-        ...current,
-        layers: [layer, ...current.layers],
-        activeLayerId: current.activeLayerId ?? layer.id,
-      });
+      if (next !== current) onSceneChange(next);
     },
     [onSceneChange, prepared],
   );
 
   useEffect(() => {
-    if (!open || !prepared) return;
+    if (!open || !prepared || baseLayerDismissedRef.current) return;
     const { width, height } = prepared;
     if (width <= 0 || height <= 0) return;
 
@@ -395,7 +402,18 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
       });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, prepared, mask, colorMap, yarnPalette, vectorDoc, contourPaths, contourThicknessPx]);
+  }, [
+    open,
+    prepared,
+    mask,
+    colorMap,
+    yarnPalette,
+    vectorDoc,
+    contourPaths,
+    contourThicknessPx,
+    /* Пересоздание слоя, если сцена пришла/ушла без него (гонка синхронизации). */
+    hasBaseLayer,
+  ]);
 
   /* ------------------------------ Слои -------------------------------- */
 
@@ -418,6 +436,24 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
     const nextShow = showGuides ?? sceneRef.current.showGuides;
     patchScene({ ...sceneRef.current, showGuides: nextShow, guides: nextGuides });
     onGuidesChange(nextGuides);
+  };
+
+  /**
+   * Сброс настроек проектора к значениям по умолчанию (BUG-21): фон,
+   * служебные элементы, разметка, Keystone/углы/сетка. Слои, изображения,
+   * проекты и геометрия слоёв не затрагиваются; окна не закрываются.
+   */
+  const handleResetSettings = (): void => {
+    const next = requestProjectorSettingsReset(sceneRef.current, (message) =>
+      window.confirm(message),
+    );
+    if (!next) return;
+    /* Атомарно: новая конфигурация сцены + дефолтная разметка в App;
+       окно проекции и главное окно получают состояние через sync-мост. */
+    setCalibrationAdjusting(false);
+    cornerDragRef.current = null;
+    patchScene(next);
+    onGuidesChange(next.guides);
   };
 
   const handleToggleShowGuides = (checked: boolean): void => {
@@ -884,7 +920,7 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
             {/* Список слоёв */}
             <div className="flex items-center justify-between">
               <div className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                Слои ({scene.layers.length})
+                {syncStatus === 'syncing' ? 'Слои …' : `Слои (${scene.layers.length})`}
               </div>
               <div className="flex items-center gap-1.5">
                 <button
@@ -905,6 +941,24 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
                 </button>
               </div>
             </div>
+
+            {/* Состояние начальной синхронизации (окно пульта, BUG-21) */}
+            {syncStatus === 'syncing' ? (
+              <div className="text-[10px] text-cyan-300/80">
+                Синхронизация данных с главным окном…
+              </div>
+            ) : null}
+            {syncStatus === 'error' ? (
+              <div className="text-[10px] text-rose-400">
+                Ошибка синхронизации: {syncError ?? 'неизвестная ошибка'}
+              </div>
+            ) : null}
+            {syncStatus === 'ready' && scene.layers.length === 0 && !prepared ? (
+              <div className="text-[10px] text-slate-500">
+                Изображение не загружено — откройте эскиз в главном окне или добавьте картинку
+                вручную.
+              </div>
+            ) : null}
 
             <input
               ref={fileInputRef}
@@ -1028,7 +1082,12 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
                       type="button"
                       className="rounded p-1 text-slate-400 transition-colors hover:bg-slate-800 hover:text-rose-400"
                       title="Удалить слой"
-                      onClick={() => patchScene(removeProjectorLayer(sceneRef.current, activeLayer.id))}
+                      onClick={() => {
+                        if (activeLayer.id === BASE_LAYER_ID) {
+                          baseLayerDismissedRef.current = true;
+                        }
+                        patchScene(removeProjectorLayer(sceneRef.current, activeLayer.id));
+                      }}
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
@@ -1423,6 +1482,18 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
                 перспективы продолжит работать.
               </div>
             )}
+
+            <div className="h-px bg-slate-800" />
+
+            <button
+              type="button"
+              onClick={handleResetSettings}
+              className="flex w-full items-center justify-center gap-1.5 rounded-md border border-rose-800/70 px-3 py-2 text-xs font-medium text-rose-300 transition-colors hover:bg-rose-950/40"
+              title="Вернуть фон, разметку, Keystone и калибровку к значениям по умолчанию. Слои, изображения, проекты и геометрия слоёв не затрагиваются."
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Сбросить настройки
+            </button>
 
             <div className="rounded-lg border border-slate-800 bg-[#0b1119] p-2.5 text-[10px] leading-relaxed text-slate-500">
               Слой №1 создаётся из текущего эскиза TuftLab (контуры и цвета пряжи обновляются

@@ -19,11 +19,13 @@ import { createDefaultGuideSettings } from '../engine/guideOverlay';
 import {
   applyProjectorControlWorkspacePatch,
   createEmptyProjectorControlWorkspace,
-  hydratePreparedImage,
-  shouldApplyProjectorControlSnapshot,
+  createProjectorControlHydration,
+  hydratePreparedImageSafe,
+  reduceProjectorControlSync,
 } from '../engine/projectorControlSync';
 import type {
   ProjectorControlSnapshotMessage,
+  ProjectorControlSyncOutcome,
   ProjectorControlWorkspace,
 } from '../engine/projectorControlSync';
 import ProjectorControlModal from './ProjectorControlModal';
@@ -39,39 +41,81 @@ export default function ProjectorControlWindow(): ReactElement {
   const [scene, setScene] = useState<ProjectorSceneState>(() => createEmptyProjectorScene());
   /** Локальная копия разметки: обновляется мгновенно, затем подтверждается снимком. */
   const [guides, setGuides] = useState<GuideSettings>(() => createDefaultGuideSettings());
-  /** Ревизия применённого снимка: отбрасывает опоздавшие сообщения. */
-  const appliedRevisionRef = useRef(0);
+  /**
+   * Начальная синхронизация: патчи буферизуются до первого полного
+   * снимка (защита от гонки «патч раньше снимка», BUG-21).
+   */
+  const hydrationRef = useRef(createProjectorControlHydration());
+  /** Статус передачи данных для понятного состояния в пульте. */
+  const [syncStatus, setSyncStatus] = useState<'syncing' | 'ready' | 'error'>('syncing');
+  /** Короткая ошибка передачи (без логирования данных). */
+  const [syncError, setSyncError] = useState<string | null>(null);
+
+  /** Применяет результат редьюсера синхронизации к локальному состоянию. */
+  const applySyncOutcome = useCallback((outcome: ProjectorControlSyncOutcome): void => {
+    hydrationRef.current = outcome.hydration;
+    if (outcome.replaceWith !== null) {
+      let next = outcome.replaceWith.workspace;
+      for (const patch of outcome.patches) {
+        next = applyProjectorControlWorkspacePatch(next, patch);
+      }
+      setWorkspace(next);
+    } else if (outcome.patches.length > 0) {
+      const patches = outcome.patches;
+      setWorkspace((previous) => patches.reduce(applyProjectorControlWorkspacePatch, previous));
+    }
+    if (outcome.hydration.hydrated) {
+      setSyncStatus('ready');
+      setSyncError(null);
+    }
+  }, []);
 
   /* ------------------ Снимок данных и сцена из App ------------------ */
 
   useEffect(() => {
     const api = window.api;
-    if (!api) return;
+    if (!api) {
+      setSyncStatus('error');
+      setSyncError('Electron API недоступен');
+      return;
+    }
     let disposed = false;
 
     const applyMessage = (message: ProjectorControlSnapshotMessage): void => {
-      if (!shouldApplyProjectorControlSnapshot(appliedRevisionRef.current, message.revision)) {
-        return;
-      }
-      appliedRevisionRef.current = message.revision;
-      setWorkspace((previous) => applyProjectorControlWorkspacePatch(previous, message.patch));
+      applySyncOutcome(
+        reduceProjectorControlSync(hydrationRef.current, { kind: 'message', message }),
+      );
     };
 
-    void api.projectorControlGetSnapshot().then((initial) => {
-      if (disposed || !initial) return;
-      const snapshot = initial.snapshot;
-      if (
-        snapshot &&
-        shouldApplyProjectorControlSnapshot(appliedRevisionRef.current, snapshot.revision)
-      ) {
-        appliedRevisionRef.current = snapshot.revision;
-        setWorkspace(snapshot.workspace);
-      }
-      if (initial.scene) {
-        const normalized = normalizeProjectorScene(initial.scene);
-        if (normalized) setScene(normalized);
-      }
-    });
+    api
+      .projectorControlGetSnapshot()
+      .then((initial) => {
+        if (disposed) return;
+        applySyncOutcome(
+          reduceProjectorControlSync(hydrationRef.current, {
+            kind: 'initial',
+            snapshot: initial?.snapshot ?? null,
+          }),
+        );
+        if (initial === null) {
+          setSyncStatus('error');
+          setSyncError('Главное окно не ответило на запрос снимка данных');
+          return;
+        }
+        if (initial.scene) {
+          const normalized = normalizeProjectorScene(initial.scene);
+          if (normalized) setScene(normalized);
+        }
+      })
+      .catch(() => {
+        if (disposed) return;
+        /* Снимок не получен: принимаем патчи напрямую, окно не зависает. */
+        applySyncOutcome(
+          reduceProjectorControlSync(hydrationRef.current, { kind: 'initial', snapshot: null }),
+        );
+        setSyncStatus('error');
+        setSyncError('Не удалось получить данные главного окна');
+      });
 
     const unsubscribeSnapshot = api.onProjectorControlSnapshot(applyMessage);
     const unsubscribeScene = api.onProjectorControlScene((state) => {
@@ -83,7 +127,7 @@ export default function ProjectorControlWindow(): ReactElement {
       unsubscribeSnapshot();
       unsubscribeScene();
     };
-  }, []);
+  }, [applySyncOutcome]);
 
   /* Разметка из снимка подтверждает локальное состояние пользователя. */
   useEffect(() => {
@@ -116,10 +160,12 @@ export default function ProjectorControlWindow(): ReactElement {
 
   /* --------------------------- Данные ------------------------------ */
 
-  const prepared = useMemo(
-    () => (workspace.prepared ? hydratePreparedImage(workspace.prepared) : null),
+  const hydrated = useMemo(
+    () => (workspace.prepared ? hydratePreparedImageSafe(workspace.prepared) : null),
     [workspace.prepared],
   );
+  const prepared = hydrated?.image ?? null;
+  const hydrateError = hydrated?.error ?? null;
 
   return (
     <ProjectorControlModal
@@ -140,6 +186,8 @@ export default function ProjectorControlWindow(): ReactElement {
       projects={workspace.projects}
       guides={guides}
       onGuidesChange={handleGuidesChange}
+      syncStatus={hydrateError !== null ? 'error' : syncStatus}
+      syncError={hydrateError ?? syncError}
     />
   );
 }

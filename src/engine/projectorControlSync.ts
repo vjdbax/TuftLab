@@ -16,6 +16,8 @@ import type {
 } from '../types';
 import type { PreparedImage } from './imageMask';
 import type { VectorDocument } from './vektor/types';
+import { createEmptyProjectorScene, normalizeProjectorScene } from './projectorScene';
+import { resetProjectorCalibration } from './projectorCalibration';
 
 /* ------------------------------------------------------------------ */
 /*  DTO снимка рабочего пространства                                   */
@@ -168,6 +170,118 @@ export function shouldApplyProjectorControlSnapshot(
 }
 
 /* ------------------------------------------------------------------ */
+/*  Начальная синхронизация окна пульта (BUG-21)                       */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Состояние начальной гидрации окна пульта.
+ *
+ * Пока окно не получило первый полный снимок, сообщения-патчи содержат
+ * только изменённые поля и не годятся для наполнения пустого workspace:
+ * они буферизуются до гидрации. Без этого ранний патч с ревизией N
+ * «съедал» полный снимок с той же ревизией (строгий `>` в guard) и окно
+ * навсегда оставалось без данных эскиза — «Слои (0)» (BUG-21).
+ */
+export interface ProjectorControlHydration {
+  /** Первый полный снимок применён (или полного снимка не будет). */
+  hydrated: boolean;
+  /** Ревизия последнего учтённого сообщения/снимка. */
+  appliedRevision: number;
+  /** Сообщения, полученные до первого полного снимка. */
+  buffered: ProjectorControlSnapshotMessage[];
+}
+
+/** Начальное состояние гидрации (ничего не применено). */
+export function createProjectorControlHydration(): ProjectorControlHydration {
+  return { hydrated: false, appliedRevision: 0, buffered: [] };
+}
+
+/** Событие синхронизации: ответ на getSnapshot или входящий патч. */
+export type ProjectorControlSyncEvent =
+  | { kind: 'initial'; snapshot: ProjectorControlSnapshot | null }
+  | { kind: 'message'; message: ProjectorControlSnapshotMessage };
+
+/** Результат применения события к состоянию гидрации. */
+export interface ProjectorControlSyncOutcome {
+  hydration: ProjectorControlHydration;
+  /** Полный снимок заменяет workspace (null — не заменять). */
+  replaceWith: ProjectorControlSnapshot | null;
+  /** Патчи, применяемые поверх workspace в порядке ревизий. */
+  patches: ProjectorControlWorkspacePatch[];
+}
+
+/**
+ * Чистый редьюсер начальной синхронизации окна пульта.
+ *
+ * - до гидрации патчи буферизуются;
+ * - первый полный снимок применяется всегда (даже с ревизией, равной
+ *   буферизованным патчам), буферизованные патчи новее снимка —
+ *   догоняют его поверх;
+ * - после гидрации действует обычное правило строгого `>`.
+ */
+export function reduceProjectorControlSync(
+  hydration: ProjectorControlHydration,
+  event: ProjectorControlSyncEvent,
+): ProjectorControlSyncOutcome {
+  if (event.kind === 'message') {
+    if (!hydration.hydrated) {
+      return {
+        hydration: { ...hydration, buffered: [...hydration.buffered, event.message] },
+        replaceWith: null,
+        patches: [],
+      };
+    }
+    if (!shouldApplyProjectorControlSnapshot(hydration.appliedRevision, event.message.revision)) {
+      return { hydration, replaceWith: null, patches: [] };
+    }
+    return {
+      hydration: { ...hydration, appliedRevision: event.message.revision, buffered: [] },
+      replaceWith: null,
+      patches: [event.message.patch],
+    };
+  }
+
+  const { snapshot } = event;
+  if (hydration.hydrated) {
+    if (
+      snapshot &&
+      shouldApplyProjectorControlSnapshot(hydration.appliedRevision, snapshot.revision)
+    ) {
+      return {
+        hydration: { ...hydration, appliedRevision: snapshot.revision, buffered: [] },
+        replaceWith: snapshot,
+        patches: [],
+      };
+    }
+    return { hydration, replaceWith: null, patches: [] };
+  }
+
+  /* Первый полный снимок — либо его отсутствие (данные придут патчами). */
+  const buffered = hydration.buffered;
+  if (!snapshot) {
+    const appliedRevision = buffered.reduce(
+      (max, entry) => Math.max(max, entry.revision),
+      hydration.appliedRevision,
+    );
+    return {
+      hydration: { hydrated: true, appliedRevision, buffered: [] },
+      replaceWith: null,
+      patches: buffered.map((entry) => entry.patch),
+    };
+  }
+  const late = buffered.filter((entry) => entry.revision > snapshot.revision);
+  return {
+    hydration: {
+      hydrated: true,
+      appliedRevision: late.reduce((max, entry) => Math.max(max, entry.revision), snapshot.revision),
+      buffered: [],
+    },
+    replaceWith: snapshot,
+    patches: late.map((entry) => entry.patch),
+  };
+}
+
+/* ------------------------------------------------------------------ */
 /*  Жизненный цикл окна пульта                                         */
 /* ------------------------------------------------------------------ */
 
@@ -238,6 +352,42 @@ export function hydratePreparedImage(snapshot: PreparedImageSnapshot): PreparedI
   };
 }
 
+/** Результат безопасной гидрации: ошибка не роняет окно пульта. */
+export interface HydratePreparedImageResult {
+  image: PreparedImage | null;
+  error: string | null;
+}
+
+/**
+ * Гидрация с перехватом повреждённого снимка (неверный размер/длина
+ * пикселей). Возвращает понятную ошибку без логирования данных.
+ */
+export function hydratePreparedImageSafe(
+  snapshot: PreparedImageSnapshot,
+): HydratePreparedImageResult {
+  try {
+    if (
+      !Number.isFinite(snapshot.width) ||
+      !Number.isFinite(snapshot.height) ||
+      snapshot.width <= 0 ||
+      snapshot.height <= 0 ||
+      !snapshot.imageData ||
+      snapshot.imageData.length !== snapshot.width * snapshot.height * 4
+    ) {
+      return {
+        image: null,
+        error: 'Не удалось восстановить изображение эскиза: повреждённый снимок данных',
+      };
+    }
+    return { image: hydratePreparedImage(snapshot), error: null };
+  } catch {
+    return {
+      image: null,
+      error: 'Не удалось восстановить изображение эскиза: повреждённый снимок данных',
+    };
+  }
+}
+
 /** PreparedImage → сериализуемый снимок (canvas не пересылается). */
 export function toPreparedImageSnapshot(
   prepared: PreparedImage | null,
@@ -251,4 +401,50 @@ export function toPreparedImageSnapshot(
     originalHeight: prepared.originalHeight,
     hasTransparency: prepared.hasTransparency,
   };
+}
+
+/* ------------------------------------------------------------------ */
+/*  Сброс настроек проектора (BUG-21)                                  */
+/* ------------------------------------------------------------------ */
+
+/** Текст подтверждения сброса настроек проектора. */
+export const PROJECTOR_SETTINGS_RESET_CONFIRM =
+  'Сбросить настройки проектора к значениям по умолчанию? Загруженные изображения, слои и сохранённые проекты останутся без изменений';
+
+/**
+ * Сброс конфигурации сцены проектора к значениям по умолчанию.
+ *
+ * Сбрасываются: фон сцены, видимость служебных элементов, разметка и её
+ * параметры, калибровка (Keystone, координаты углов, калибровочная сетка).
+ *
+ * Не трогаются: слои-изображения и их геометрия (позиция/масштаб/поворот/
+ * зеркало), выделение слоя, габариты и прямоугольник ковра (производны
+ * от изображения, а не настройки). Дисплей и режим окна проекции в сцену
+ * не входят и не меняются.
+ */
+export function resetProjectorControlSettings(scene: ProjectorSceneState): ProjectorSceneState {
+  const defaults = createEmptyProjectorScene();
+  const reset: ProjectorSceneState = {
+    ...defaults,
+    guidesBoxCm: scene.guidesBoxCm,
+    guidesRugNorm: scene.guidesRugNorm,
+    layers: scene.layers,
+    activeLayerId: scene.activeLayerId,
+    /* Полный дефолт калибровки: углы к исходному прямоугольнику + флаги. */
+    calibration: resetProjectorCalibration(defaults.calibration),
+  };
+  /* Нормализация гарантирует, что все окна получат одно и то же состояние. */
+  return normalizeProjectorScene(reset) ?? reset;
+}
+
+/**
+ * Сброс с подтверждением: отмена диалога → null (ничего не меняется).
+ * Окна при этом не закрываются — функция возвращает только новую сцену.
+ */
+export function requestProjectorSettingsReset(
+  scene: ProjectorSceneState,
+  confirm: (message: string) => boolean,
+): ProjectorSceneState | null {
+  if (!confirm(PROJECTOR_SETTINGS_RESET_CONFIRM)) return null;
+  return resetProjectorControlSettings(scene);
 }
