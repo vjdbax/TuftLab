@@ -13,6 +13,7 @@ import type {
   ProjectorLayerViewMode,
   ProjectorOpenParams,
   ProjectorSceneState,
+  ProjectorSyncOptions,
   ProjectorWindowMode,
 } from '../types';
 import { buildGuideGeometry, createDefaultGuideSettings, drawGuideGeometry, normalizeGuideSettings } from './guideOverlay';
@@ -550,7 +551,7 @@ export interface ProjectorBridge {
   /** Переключить режим уже открытого окна проекции. */
   setWindowMode: (mode: ProjectorWindowMode) => Promise<boolean>;
   /** Пульт → окно проекции: новое состояние сцены. */
-  sync: (state: ProjectorSceneState) => void;
+  sync: (state: ProjectorSceneState, options?: ProjectorSyncOptions) => void;
   /** Окно проекции → пульт: состояние изменилось перетаскиванием/зумом. */
   push: (state: ProjectorSceneState) => void;
   /** Окно проекции просит прислать актуальное состояние. */
@@ -606,7 +607,7 @@ export function createProjectorBridge(): ProjectorBridge {
       getDisplays: () => api.projectorGetDisplays(),
       open: (params) => api.projectorOpen(params),
       setWindowMode: (mode) => api.projectorSetWindowMode(mode),
-      sync: (state) => void api.projectorSyncState(state),
+      sync: (state, options) => void api.projectorSyncState(state, options),
       push: (state) => void api.projectorPushState(state),
       requestState: () => void api.projectorRequestState(),
       close: () => void api.projectorClose(),

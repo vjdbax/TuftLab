@@ -3,6 +3,11 @@
  * Модуль импортируется и рендер-процессом (src/), и main-процессом Electron (electron/).
  */
 import type { Point2D } from '../engine/interiorMockup';
+import type {
+  ProjectorControlInitialState,
+  ProjectorControlSnapshotMessage,
+  ProjectorControlWorkspacePatch,
+} from '../engine/projectorControlSync';
 
 /** Поддерживаемые валюты отображения. */
 export type CurrencyCode = 'BYN' | 'RUB' | 'USD';
@@ -742,6 +747,15 @@ export interface ProjectorOpenParams {
   windowMode: ProjectorWindowMode;
 }
 
+/** Параметры синхронизации сцены проектора (пульт → окно проекции). */
+export interface ProjectorSyncOptions {
+  /**
+   * Не пересылать состояние обратно в окно пульта: пульт уже содержит
+   * эту версию сцены. Защита от циклического IPC-эхо (BUG-20).
+   */
+  skipControl?: boolean;
+}
+
 /** API, которое preload.ts открывает рендер-процессу через contextBridge. */
 export interface ElectronApi {
   getSettings: () => Promise<AppSettings>;
@@ -768,7 +782,10 @@ export interface ElectronApi {
   /** Переключает режим уже открытого окна проекции (окно/без рамки/фулскрин). */
   projectorSetWindowMode: (mode: ProjectorWindowMode) => Promise<boolean>;
   /** Пересылает состояние сцены в окно проекции. */
-  projectorSyncState: (state: ProjectorSceneState) => Promise<boolean>;
+  projectorSyncState: (
+    state: ProjectorSceneState,
+    options?: ProjectorSyncOptions,
+  ) => Promise<boolean>;
   /** Окно проекции передаёт своё состояние обратно в главное окно. */
   projectorPushState: (state: ProjectorSceneState) => Promise<boolean>;
   /** Окно проекции запрашивает актуальное состояние сцены. */
@@ -787,6 +804,34 @@ export interface ElectronApi {
   onProjectorDisplaysChanged: (handler: () => void) => () => void;
   /** Уведомление: фактический режим окна проекции изменён (main → пульт). */
   onProjectorWindowModeChanged: (handler: (mode: ProjectorWindowMode) => void) => () => void;
+
+  /* ---- Отдельное окно пульта Проектора 2.0 (BUG-20) ---- */
+  /** Открывает (или активирует уже открытое) отдельное системное окно пульта. */
+  projectorControlOpen: () => Promise<boolean>;
+  /** Начальный снимок данных пульта: получает окно пульта при загрузке. */
+  projectorControlGetSnapshot: () => Promise<ProjectorControlInitialState | null>;
+  /** Главное окно публикует изменённые поля рабочего пространства. */
+  projectorControlPublish: (patch: ProjectorControlWorkspacePatch) => Promise<boolean>;
+  /** Подписка на патч снимка (main → окно пульта). */
+  onProjectorControlSnapshot: (
+    handler: (message: ProjectorControlSnapshotMessage) => void,
+  ) => () => void;
+  /** Запрос свежего снимка у главного окна (main → главное окно). */
+  onProjectorControlPublishRequest: (handler: () => void) => () => void;
+  /** Уведомление об открытии/закрытии окна пульта (main → главное окно). */
+  onProjectorControlOpenChanged: (handler: (open: boolean) => void) => () => void;
+  /** Пульт → главное окно: изменено состояние сцены. */
+  projectorControlScene: (state: ProjectorSceneState) => Promise<boolean>;
+  /** Подписка на команду сцены от пульта (main → главное окно). */
+  onProjectorControlScene: (handler: (state: ProjectorSceneState) => void) => () => void;
+  /** Пульт → главное окно: изменены настройки разметки. */
+  projectorControlGuides: (settings: GuideSettings) => Promise<boolean>;
+  /** Подписка на команду разметки от пульта (main → главное окно). */
+  onProjectorControlGuides: (handler: (settings: GuideSettings) => void) => () => void;
+  /** Пульт → главное окно: прежний быстрый полноэкранный режим. */
+  projectorControlQuickFullscreen: () => Promise<boolean>;
+  /** Подписка на команду быстрого фулскрина от пульта (main → главное окно). */
+  onProjectorControlQuickFullscreen: (handler: () => void) => () => void;
 }
 
 declare global {

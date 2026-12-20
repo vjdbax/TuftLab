@@ -2,13 +2,27 @@ import { contextBridge, ipcRenderer } from 'electron';
 import type {
   AppSettings,
   ElectronApi,
+  GuideSettings,
   ProjectorOpenParams,
   ProjectorSceneState,
+  ProjectorSyncOptions,
   ProjectorWindowMode,
   SavedProject,
   SavedRoomTemplate,
   YarnCatalog,
 } from '../src/types';
+import type {
+  ProjectorControlInitialState,
+  ProjectorControlSnapshotMessage,
+  ProjectorControlWorkspacePatch,
+} from '../src/engine/projectorControlSync';
+
+/** Универсальная подписка на канал main → рендер с автоматическим отписыванием. */
+function subscribe<T>(channel: string, handler: (payload: T) => void): () => void {
+  const listener = (_event: Electron.IpcRendererEvent, payload: T): void => handler(payload);
+  ipcRenderer.on(channel, listener);
+  return () => ipcRenderer.removeListener(channel, listener);
+}
 
 /**
  * Единственная точка доступа рендер-процесса к Electron API.
@@ -38,8 +52,8 @@ const api: ElectronApi = {
     ipcRenderer.invoke('projector:open', params),
   projectorSetWindowMode: (mode): Promise<boolean> =>
     ipcRenderer.invoke('projector:setWindowMode', mode),
-  projectorSyncState: (state: ProjectorSceneState): Promise<boolean> =>
-    ipcRenderer.invoke('projector:syncState', state),
+  projectorSyncState: (state: ProjectorSceneState, options?: ProjectorSyncOptions): Promise<boolean> =>
+    ipcRenderer.invoke('projector:syncState', state, options),
   projectorPushState: (state: ProjectorSceneState): Promise<boolean> =>
     ipcRenderer.invoke('projector:pushState', state),
   projectorRequestState: (): Promise<boolean> => ipcRenderer.invoke('projector:requestState'),
@@ -76,6 +90,38 @@ const api: ElectronApi = {
     ipcRenderer.on('projector:windowModeChanged', listener);
     return () => ipcRenderer.removeListener('projector:windowModeChanged', listener);
   },
+
+  /* ---- Отдельное окно пульта Проектора 2.0 (BUG-20) ---- */
+  projectorControlOpen: (): Promise<boolean> => ipcRenderer.invoke('projectorControl:open'),
+  projectorControlGetSnapshot: (): Promise<ProjectorControlInitialState | null> =>
+    ipcRenderer.invoke('projectorControl:getSnapshot'),
+  projectorControlPublish: (
+    patch: ProjectorControlWorkspacePatch,
+  ): Promise<boolean> => ipcRenderer.invoke('projectorControl:publish', patch),
+  onProjectorControlSnapshot: (
+    handler: (message: ProjectorControlSnapshotMessage) => void,
+  ): (() => void) => subscribe<ProjectorControlSnapshotMessage>(
+    'projectorControl:snapshot',
+    handler,
+  ),
+  onProjectorControlPublishRequest: (handler: () => void): (() => void) =>
+    subscribe<undefined>('projectorControl:publishRequest', () => handler()),
+  onProjectorControlOpenChanged: (handler: (open: boolean) => void): (() => void) =>
+    subscribe<boolean>('projectorControl:openChanged', handler),
+  projectorControlScene: (state: ProjectorSceneState): Promise<boolean> =>
+    ipcRenderer.invoke('projectorControl:scene', state),
+  onProjectorControlScene: (
+    handler: (state: ProjectorSceneState) => void,
+  ): (() => void) => subscribe<ProjectorSceneState>('projectorControl:scene', handler),
+  projectorControlGuides: (settings: GuideSettings): Promise<boolean> =>
+    ipcRenderer.invoke('projectorControl:guides', settings),
+  onProjectorControlGuides: (
+    handler: (settings: GuideSettings) => void,
+  ): (() => void) => subscribe<GuideSettings>('projectorControl:guides', handler),
+  projectorControlQuickFullscreen: (): Promise<boolean> =>
+    ipcRenderer.invoke('projectorControl:quickFullscreen'),
+  onProjectorControlQuickFullscreen: (handler: () => void): (() => void) =>
+    subscribe<undefined>('projectorControl:quickFullscreen', () => handler()),
 };
 
 contextBridge.exposeInMainWorld('api', api);

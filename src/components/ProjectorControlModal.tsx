@@ -108,6 +108,11 @@ interface ProjectorControlModalProps {
   /** Общие настройки разметки (синхронизированы с App и CanvasWorkspace). */
   guides: GuideSettings;
   onGuidesChange: (settings: GuideSettings) => void;
+  /**
+   * Закрытие по клику на фон-подложку (по умолчанию true). В отдельном
+   * системном окне пульта выключается: клик по фону не должен закрывать окно.
+   */
+  closeOnBackdrop?: boolean;
 }
 
 /** Пиксели → data:URL (PNG) через скрытый canvas. */
@@ -211,6 +216,7 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
     projects,
     guides,
     onGuidesChange,
+    closeOnBackdrop = true,
   } = props;
 
   const [displays, setDisplays] = useState<ProjectorDisplayInfo[]>([]);
@@ -770,7 +776,7 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
+        if (closeOnBackdrop && event.target === event.currentTarget) onClose();
       }}
     >
       <div className="flex max-h-[92vh] w-full max-w-5xl flex-col overflow-hidden rounded-xl border border-slate-800 bg-[#0e131a] shadow-2xl">

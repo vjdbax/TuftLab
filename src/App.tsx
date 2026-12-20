@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useSyncExternalStore, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useSyncExternalStore, useRef, useState } from 'react';
 import type { ChangeEvent, ReactElement, ReactNode } from 'react';
 import type { LucideIcon } from 'lucide-react';
 import {
@@ -68,6 +68,11 @@ import ProjectorOverlay from './components/ProjectorOverlay';
 import SettingsModal from './components/SettingsModal';
 import ProjectsModal from './components/ProjectsModal';
 import { createEmptyProjectorScene, createProjectorBridge, normalizeProjectorScene } from './engine/projectorScene';
+import {
+  diffProjectorControlWorkspace,
+  toPreparedImageSnapshot,
+} from './engine/projectorControlSync';
+import type { ProjectorControlWorkspace } from './engine/projectorControlSync';
 import {
   normalizeProjectorCalibration,
   sameProjectorCalibration,
@@ -677,7 +682,10 @@ export default function App(): ReactElement {
   );
 
   useEffect(() => {
-    projectorBridge.sync(projectorScene);
+    /* Сцена из пульта уже у пульта: skipControl не возвращает её эхом. */
+    projectorBridge.sync(projectorScene, {
+      skipControl: projectorScene === controlSceneRef.current,
+    });
   }, [projectorBridge, projectorScene]);
 
   /* Персист калибровки проектора в settings.json через существующий механизм
@@ -1243,6 +1251,102 @@ export default function App(): ReactElement {
     });
     return { ...scaled, layers };
   }, [traceContourVectorDoc, prepared, activePalette]);
+
+  /* ---- Отдельное окно пульта Проектора 2.0 (Electron, BUG-20) ---- */
+  /* Главное окно — источник истины: оно публикует в main снимок данных
+     рабочего пространства (только изменённые поля) и принимает команды
+     пульта (сцена, разметка, быстрый фулскрин). Публикация выполняется
+     только пока окно пульта открыто. */
+  const controlOpenRef = useRef(false);
+  /** Последний опубликованный снимок: для диффа изменённых полей. */
+  const lastControlPublishedRef = useRef<ProjectorControlWorkspace | null>(null);
+  /** Кэш снимка prepared по объекту-источнику: пиксели не уходят в IPC повторно. */
+  const preparedSnapshotRef = useRef<{
+    source: typeof prepared;
+    snapshot: ReturnType<typeof toPreparedImageSnapshot>;
+  } | null>(null);
+  /** Сцена, полученная от пульта: её не нужно возвращать пульту эхом. */
+  const controlSceneRef = useRef<ProjectorSceneState | null>(null);
+
+  const publishControlSnapshot = useCallback((): void => {
+    const api = window.api;
+    if (!api) return;
+    /* Снимок пикселей кэшируется по identity prepared: пока изображение
+       не менялось, в IPC уходит тот же объект (дифф его пропустит). */
+    const cachedPrepared = preparedSnapshotRef.current;
+    const preparedSnapshot =
+      cachedPrepared && cachedPrepared.source === prepared
+        ? cachedPrepared.snapshot
+        : toPreparedImageSnapshot(prepared);
+    preparedSnapshotRef.current = { source: prepared, snapshot: preparedSnapshot };
+    const next: ProjectorControlWorkspace = {
+      prepared: preparedSnapshot,
+      mask,
+      colorMap: activeColorMap,
+      yarnPalette,
+      vectorDoc: displayVectorDoc,
+      contourPaths: traceContours,
+      contourThicknessPx: lineThicknessPx,
+      projects,
+      guides: guideSettings,
+    };
+    const previous = lastControlPublishedRef.current;
+    /* Первый раз — полный снимок, дальше только изменённые поля: пульт
+       сохраняет идентичность неизменённых данных. */
+    const patch = previous ? diffProjectorControlWorkspace(previous, next) : next;
+    lastControlPublishedRef.current = next;
+    void api.projectorControlPublish(patch);
+  }, [
+    prepared,
+    mask,
+    activeColorMap,
+    yarnPalette,
+    displayVectorDoc,
+    traceContours,
+    lineThicknessPx,
+    projects,
+    guideSettings,
+  ]);
+
+  const publishControlRef = useRef(publishControlSnapshot);
+  publishControlRef.current = publishControlSnapshot;
+
+  useEffect(() => {
+    const api = window.api;
+    if (!api) return;
+    const unsubscribeOpen = api.onProjectorControlOpenChanged((open) => {
+      controlOpenRef.current = open;
+      if (open) publishControlRef.current();
+    });
+    const unsubscribeRequest = api.onProjectorControlPublishRequest(() => {
+      publishControlRef.current();
+    });
+    const unsubscribeScene = api.onProjectorControlScene((state) => {
+      const normalized = normalizeProjectorScene(state);
+      if (!normalized) return;
+      controlSceneRef.current = normalized;
+      setProjectorScene(normalized);
+    });
+    const unsubscribeGuides = api.onProjectorControlGuides((settings) => {
+      setGuideSettings(settings);
+    });
+    const unsubscribeFullscreen = api.onProjectorControlQuickFullscreen(() => {
+      setIsProjectorMode(true);
+    });
+    return () => {
+      unsubscribeOpen();
+      unsubscribeRequest();
+      unsubscribeScene();
+      unsubscribeGuides();
+      unsubscribeFullscreen();
+    };
+  }, []);
+
+  /* Обновление данных → свежий патч снимка в main (только пока пульт открыт). */
+  useEffect(() => {
+    if (!window.api || !controlOpenRef.current) return;
+    publishControlSnapshot();
+  }, [publishControlSnapshot]);
 
   /* ---- Смета: пряжа, материалы, труд, наценка (Этап 4) ---- */
   const estimate = useMemo<EstimateResult | null>(() => {
@@ -2624,7 +2728,15 @@ export default function App(): ReactElement {
           onCloseEyedropper={handleCloseEyedropper}
           onToggleMask={() => setShowMask((prev) => !prev)}
           onToggleMirrored={() => setIsMirrored(!isMirrored)}
-          onEnterProjectorMode={() => setProjectorOpen(true)}
+          onEnterProjectorMode={() => {
+            /* Electron: пульт живёт в отдельном системном окне (BUG-20);
+               в обычном браузере остаётся прежний модальный пульт. */
+            if (window.api) {
+              void window.api.projectorControlOpen();
+            } else {
+              setProjectorOpen(true);
+            }
+          }}
         />
 
         {isProjectorMode && (
@@ -2646,27 +2758,31 @@ export default function App(): ReactElement {
           />
         )}
 
-        <ProjectorControlModal
-          open={projectorOpen}
-          onClose={() => setProjectorOpen(false)}
-          bridge={projectorBridge}
-          scene={projectorScene}
-          onSceneChange={setProjectorScene}
-          onQuickFullscreen={() => {
-            setProjectorOpen(false);
-            setIsProjectorMode(true);
-          }}
-          prepared={prepared}
-          mask={mask}
-          colorMap={activeColorMap}
-          yarnPalette={yarnPalette}
-          vectorDoc={displayVectorDoc}
-          contourPaths={traceContours}
-          contourThicknessPx={lineThicknessPx}
-          projects={projects}
-          guides={guideSettings}
-          onGuidesChange={setGuideSettings}
-        />
+        {/* В Electron пульт открывается отдельным системным окном; модальный
+            вариант сохранён для обычного браузера. */}
+        {!window.api && (
+          <ProjectorControlModal
+            open={projectorOpen}
+            onClose={() => setProjectorOpen(false)}
+            bridge={projectorBridge}
+            scene={projectorScene}
+            onSceneChange={setProjectorScene}
+            onQuickFullscreen={() => {
+              setProjectorOpen(false);
+              setIsProjectorMode(true);
+            }}
+            prepared={prepared}
+            mask={mask}
+            colorMap={activeColorMap}
+            yarnPalette={yarnPalette}
+            vectorDoc={displayVectorDoc}
+            contourPaths={traceContours}
+            contourThicknessPx={lineThicknessPx}
+            projects={projects}
+            guides={guideSettings}
+            onGuidesChange={setGuideSettings}
+          />
+        )}
 
         <ExportModal
           open={exportOpen}

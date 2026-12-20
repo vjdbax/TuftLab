@@ -5,9 +5,11 @@ import * as path from 'path';
 import { DEFAULT_SETTINGS } from '../src/types';
 import type {
   AppSettings,
+  GuideSettings,
   ProjectorDisplayInfo,
   ProjectorOpenParams,
   ProjectorSceneState,
+  ProjectorSyncOptions,
   ProjectorWindowMode,
   SavedProject,
   SavedProjectMeta,
@@ -15,6 +17,15 @@ import type {
   YarnCatalog,
 } from '../src/types';
 import { PEKHORKA_CATALOG } from '../src/data/pekhorkaCatalog';
+import { createDefaultGuideSettings } from '../src/engine/guideOverlay';
+import {
+  createEmptyProjectorControlWorkspace,
+  decideProjectorControlOpen,
+  ProjectorControlSnapshotStore,
+  projectorControlCloseTargets,
+  type ProjectorControlInitialState,
+  type ProjectorControlWorkspacePatch,
+} from '../src/engine/projectorControlSync';
 import { normalizeProjectorCalibration } from '../src/engine/projectorCalibration';
 import {
   computeProjectorWindowGeometry,
@@ -59,6 +70,70 @@ const silentProjectorClosures = new WeakSet<BrowserWindow>();
 const projectorWindowModes = new WeakMap<BrowserWindow, ProjectorWindowMode>();
 /** Последнее состояние сцены (отдаётся окну проекции по запросу). */
 let lastProjectorState: ProjectorSceneState | null = null;
+
+/* ------------------------------------------------------------------ */
+/*  Отдельное окно пульта Проектора 2.0 (BUG-20)                       */
+/* ------------------------------------------------------------------ */
+
+/** Окно пульта (создаётся по projectorControl:open, закрывается пользователем). */
+let controlWindow: BrowserWindow | null = null;
+/** Кэш снимка данных пульта с монотонной ревизией. */
+const controlSnapshotStore = new ProjectorControlSnapshotStore();
+/** Ожидают ответа запросы свежего снимка у главного окна. */
+const pendingControlPublish: Array<(initial: ProjectorControlInitialState) => void> = [];
+
+/** Безопасно шлёт сообщение в окно пульта (окно может быть уже закрыто). */
+function sendToControlWindow(channel: string, ...args: unknown[]): void {
+  if (!controlWindow || controlWindow.isDestroyed()) return;
+  try {
+    controlWindow.webContents.send(channel, ...args);
+  } catch {
+    // Окно пульта закрывается — уведомление не критично.
+  }
+}
+
+/** Уведомляет главное окно об открытии/закрытии пульта. */
+function notifyControlOpenChanged(open: boolean): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  try {
+    mainWindow.webContents.send('projectorControl:openChanged', open);
+  } catch {
+    // Главное окно закрывается — уведомление не критично.
+  }
+}
+
+/**
+ * Запрашивает у главного окна свежий снимок данных (главное окно —
+ * источник истины). Таймаут защищает от зависания, если окно занято
+ * или уже закрыто: возвращается кэшированный снимок.
+ */
+function requestControlPublishFromMainWindow(
+  timeoutMs = 2000,
+): Promise<ProjectorControlInitialState> {
+  const cached: ProjectorControlInitialState = {
+    snapshot: controlSnapshotStore.current(),
+    scene: lastProjectorState,
+  };
+  if (!mainWindow || mainWindow.isDestroyed()) return Promise.resolve(cached);
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (initial: ProjectorControlInitialState): void => {
+      if (settled) return;
+      settled = true;
+      const index = pendingControlPublish.indexOf(finish);
+      if (index >= 0) pendingControlPublish.splice(index, 1);
+      clearTimeout(timer);
+      resolve(initial);
+    };
+    const timer = setTimeout(() => finish(cached), timeoutMs);
+    pendingControlPublish.push(finish);
+    try {
+      mainWindow?.webContents.send('projectorControl:publishRequest');
+    } catch {
+      finish(cached);
+    }
+  });
+}
 
 /** Описание одного Electron-дисплея для IPC и геометрии окна. */
 function toProjectorDisplayInfo(display: Display, index: number): ProjectorDisplayInfo {
@@ -114,11 +189,11 @@ function resetProjectorWindowState(): void {
 }
 
 /**
- * Безопасно уведомляет о фактическом режиме проекции главное окно (пульт)
- * и окно проекции (сцена показывает drag-область только в borderless).
+ * Безопасно уведомляет о фактическом режиме проекции главное окно,
+ * окно проекции и окно пульта (drag-область показывается только в borderless).
  */
 function notifyProjectorModeChanged(mode: ProjectorWindowMode): void {
-  for (const target of [mainWindow, projectorWindow]) {
+  for (const target of [mainWindow, projectorWindow, controlWindow]) {
     if (!target || target.isDestroyed()) continue;
     try {
       target.webContents.send('projector:windowModeChanged', mode);
@@ -128,13 +203,15 @@ function notifyProjectorModeChanged(mode: ProjectorWindowMode): void {
   }
 }
 
-/** Безопасно уведомляет главное окно о закрытии окна проекции. */
+/** Безопасно уведомляет главное окно и пульт о закрытии окна проекции. */
 function notifyProjectorClosed(): void {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
-  try {
-    mainWindow.webContents.send('projector:closed');
-  } catch {
-    // Главное окно уже закрывается — уведомление не критично.
+  for (const target of [mainWindow, controlWindow]) {
+    if (!target || target.isDestroyed()) continue;
+    try {
+      target.webContents.send('projector:closed');
+    } catch {
+      // Окно уже закрывается — уведомление не критично.
+    }
   }
 }
 
@@ -213,6 +290,69 @@ async function loadProjectorContent(
       search,
     });
   }
+}
+
+/** URL окна пульта (?mode=projector-control). */
+async function loadProjectorControlContent(window: BrowserWindow): Promise<void> {
+  if (DEV_SERVER_URL) {
+    await window.loadURL(`${DEV_SERVER_URL}?mode=projector-control`);
+  } else {
+    await window.loadFile(path.join(__dirname, '..', '..', 'dist', 'index.html'), {
+      search: 'mode=projector-control',
+    });
+  }
+}
+
+/**
+ * Открывает отдельное системное окно пульта Проектора 2.0 либо активирует
+ * уже открытое (повторный запрос не создаёт дубликат). Возвращает false,
+ * если renderer не загрузился: окно закрывается, состояние сбрасывается,
+ * а кнопка «Проектор» остаётся работоспособной для повторной попытки.
+ */
+async function openProjectorControlWindow(): Promise<boolean> {
+  const existing =
+    controlWindow && !controlWindow.isDestroyed() ? controlWindow : null;
+  if (decideProjectorControlOpen(existing !== null) === 'activate' && existing) {
+    if (existing.isMinimized()) existing.restore();
+    existing.focus();
+    return true;
+  }
+
+  const window = new BrowserWindow({
+    width: 1180,
+    height: 840,
+    minWidth: 940,
+    minHeight: 640,
+    title: 'TuftLab — Проектор 2.0',
+    autoHideMenuBar: true,
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  });
+  controlWindow = window;
+
+  window.once('ready-to-show', () => {
+    if (!window.isDestroyed()) window.show();
+  });
+  window.on('closed', () => {
+    /* Пульт закрывает только себя: окно проекции и главное окно не трогаем. */
+    if (controlWindow !== window) return;
+    controlWindow = null;
+    notifyControlOpenChanged(false);
+  });
+
+  notifyControlOpenChanged(true);
+  try {
+    await loadProjectorControlContent(window);
+  } catch {
+    if (!window.isDestroyed()) window.destroy();
+    return false;
+  }
+  return true;
 }
 
 /** Создаёт новое BrowserWindow проекции с начальной геометрией. */
@@ -376,9 +516,13 @@ function exitProjectorFullscreen(): boolean {
 
 /** Уведомляет окна о смене списка/параметров дисплеев. */
 function notifyProjectorDisplaysChanged(): void {
-  mainWindow?.webContents.send('projector:displaysChanged');
-  if (projectorWindow && !projectorWindow.isDestroyed()) {
-    projectorWindow.webContents.send('projector:displaysChanged');
+  for (const target of [mainWindow, projectorWindow, controlWindow]) {
+    if (!target || target.isDestroyed()) continue;
+    try {
+      target.webContents.send('projector:displaysChanged');
+    } catch {
+      // Окно уже закрывается — уведомление не критично.
+    }
   }
 }
 
@@ -851,14 +995,30 @@ function registerIpcHandlers(): void {
   );
   ipcMain.handle(
     'projector:syncState',
-    (_event, state: ProjectorSceneState): boolean => {
+    (_event, state: ProjectorSceneState, options?: ProjectorSyncOptions): boolean => {
       if (typeof state !== 'object' || state === null) return false;
       lastProjectorState = state;
+      let delivered = false;
       if (projectorWindow && !projectorWindow.isDestroyed()) {
         projectorWindow.webContents.send('projector:state', state);
-        return true;
+        delivered = true;
       }
-      return false;
+      /* Окно пульта получает сцены только от главного окна: собственная
+         команда пульта не возвращается ему эхом (нет циклической
+         синхронизации, BUG-20). */
+      const senderIsControl =
+        controlWindow !== null &&
+        !controlWindow.isDestroyed() &&
+        _event.sender.id === controlWindow.webContents.id;
+      if (
+        controlWindow &&
+        !controlWindow.isDestroyed() &&
+        options?.skipControl !== true &&
+        !senderIsControl
+      ) {
+        controlWindow.webContents.send('projectorControl:scene', state);
+      }
+      return delivered;
     },
   );
   ipcMain.handle(
@@ -882,6 +1042,74 @@ function registerIpcHandlers(): void {
     return true;
   });
   ipcMain.handle('projector:exitFullscreen', (): boolean => exitProjectorFullscreen());
+
+  /* ---- Отдельное окно пульта Проектора 2.0 (BUG-20) ---- */
+
+  ipcMain.handle('projectorControl:open', async (): Promise<boolean> => {
+    try {
+      return await openProjectorControlWindow();
+    } catch {
+      return false;
+    }
+  });
+
+  ipcMain.handle(
+    'projectorControl:getSnapshot',
+    async (event): Promise<ProjectorControlInitialState | null> => {
+      if (!controlWindow || controlWindow.isDestroyed()) return null;
+      if (event.sender.id !== controlWindow.webContents.id) return null;
+      return requestControlPublishFromMainWindow();
+    },
+  );
+
+  ipcMain.handle(
+    'projectorControl:publish',
+    (event, patch: ProjectorControlWorkspacePatch): boolean => {
+      if (!mainWindow || mainWindow.isDestroyed()) return false;
+      if (event.sender.id !== mainWindow.webContents.id) return false;
+      if (typeof patch !== 'object' || patch === null) return false;
+      const { snapshot, message } = controlSnapshotStore.publish(
+        patch,
+        createEmptyProjectorControlWorkspace(createDefaultGuideSettings()),
+      );
+      sendToControlWindow('projectorControl:snapshot', message);
+      const initial: ProjectorControlInitialState = { snapshot, scene: lastProjectorState };
+      for (const finish of [...pendingControlPublish]) finish(initial);
+      return true;
+    },
+  );
+
+  ipcMain.handle(
+    'projectorControl:scene',
+    (event, state: ProjectorSceneState): boolean => {
+      if (!controlWindow || controlWindow.isDestroyed()) return false;
+      if (event.sender.id !== controlWindow.webContents.id) return false;
+      if (typeof state !== 'object' || state === null) return false;
+      if (!mainWindow || mainWindow.isDestroyed()) return false;
+      mainWindow.webContents.send('projectorControl:scene', state);
+      return true;
+    },
+  );
+
+  ipcMain.handle(
+    'projectorControl:guides',
+    (event, settings: GuideSettings): boolean => {
+      if (!controlWindow || controlWindow.isDestroyed()) return false;
+      if (event.sender.id !== controlWindow.webContents.id) return false;
+      if (typeof settings !== 'object' || settings === null) return false;
+      if (!mainWindow || mainWindow.isDestroyed()) return false;
+      mainWindow.webContents.send('projectorControl:guides', settings);
+      return true;
+    },
+  );
+
+  ipcMain.handle('projectorControl:quickFullscreen', (event): boolean => {
+    if (!controlWindow || controlWindow.isDestroyed()) return false;
+    if (event.sender.id !== controlWindow.webContents.id) return false;
+    if (!mainWindow || mainWindow.isDestroyed()) return false;
+    mainWindow.webContents.send('projectorControl:quickFullscreen');
+    return true;
+  });
 }
 
 async function createWindow(): Promise<void> {
@@ -915,6 +1143,15 @@ async function createWindow(): Promise<void> {
 
   mainWindow.on('closed', () => {
     mainWindow = null;
+    /* Главное окно — источник истины пульта: при его закрытии отдельное
+       окно пульта закрывается, чтобы не осталось зависшего окна. */
+    if (
+      controlWindow &&
+      !controlWindow.isDestroyed() &&
+      projectorControlCloseTargets('main').includes('control')
+    ) {
+      controlWindow.close();
+    }
   });
 }
 
