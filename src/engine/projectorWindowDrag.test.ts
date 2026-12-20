@@ -46,6 +46,8 @@ describe('resolveProjectorStageChrome', () => {
     expect(chrome.dragRegion).toBe(false);
     expect(chrome.hint).toBeNull();
     expect(chrome.menuButton).toBe(true);
+    /* В оконном режиме системная рамка уже есть — «В окно» было бы ложной кнопкой. */
+    expect(chrome.windowedButton).toBe(false);
   });
 
   it('fullscreen: нет ложной подсказки о перетаскивании', () => {
@@ -56,6 +58,8 @@ describe('resolveProjectorStageChrome', () => {
     });
     expect(chrome.dragRegion).toBe(false);
     expect(chrome.hint).toBeNull();
+    /* Возврат в оконный режим в fullscreen — реальное действие. */
+    expect(chrome.windowedButton).toBe(true);
   });
 
   it('неизвестный режим: без drag UI (браузер, режим не получен)', () => {
@@ -66,13 +70,28 @@ describe('resolveProjectorStageChrome', () => {
     });
     expect(chrome.dragRegion).toBe(false);
     expect(chrome.hint).toBeNull();
+    expect(chrome.windowedButton).toBe(false);
   });
 
-  it('кнопка меню сохраняет прежнее поведение menuVisible || uiPulse', () => {
+  it('borderless: кнопка «В окно» доступна (переход в оконный режим)', () => {
+    const chrome = resolveProjectorStageChrome({
+      mode: 'borderless',
+      menuVisible: true,
+      uiPulse: false,
+    });
+    expect(chrome.windowedButton).toBe(true);
+  });
+
+  it('кнопки управляются только постоянной настройкой menuVisible (BUG-22)', () => {
     expect(
       resolveProjectorStageChrome({ mode: 'borderless', menuVisible: true, uiPulse: false })
         .menuButton,
     ).toBe(true);
+    expect(
+      resolveProjectorStageChrome({ mode: 'borderless', menuVisible: true, uiPulse: true })
+        .menuButton,
+    ).toBe(true);
+    /* Ручное скрытие: transient-импульс не показывает кнопки. */
     expect(
       resolveProjectorStageChrome({ mode: 'borderless', menuVisible: false, uiPulse: false })
         .menuButton,
@@ -80,11 +99,11 @@ describe('resolveProjectorStageChrome', () => {
     expect(
       resolveProjectorStageChrome({ mode: 'borderless', menuVisible: false, uiPulse: true })
         .menuButton,
-    ).toBe(true);
+    ).toBe(false);
     expect(
-      resolveProjectorStageChrome({ mode: 'borderless', menuVisible: true, uiPulse: true })
+      resolveProjectorStageChrome({ mode: 'fullscreen', menuVisible: false, uiPulse: true })
         .menuButton,
-    ).toBe(true);
+    ).toBe(false);
   });
 });
 

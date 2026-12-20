@@ -51,6 +51,7 @@ import {
   removeProjectorLayer,
   setActiveProjectorLayer,
   setProjectorBackground,
+  setProjectorOverlayUiHidden,
   toggleProjectorLayerVisible,
   updateProjectorLayer,
   upsertProjectorBaseLayer,
@@ -60,6 +61,7 @@ import type {
   ProjectorImageEntry,
   ProjectorView,
 } from '../engine/projectorScene';
+import { resolveProjectorPreviewZoom } from '../engine/projectorStageUi';
 import {
   moveProjectorCorner,
   normalizeProjectorCalibration,
@@ -251,7 +253,6 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
   const previewContainerRef = useRef<HTMLDivElement | null>(null);
   const previewRef = useRef<HTMLCanvasElement | null>(null);
   const [previewSize, setPreviewSize] = useState({ width: 0, height: 0 });
-  const [previewScale, setPreviewScale] = useState(1);
   const [imagesVersion, setImagesVersion] = useState(0);
   const imagesRef = useRef<Map<string, ProjectorImageEntry>>(new Map());
   const previewDragRef = useRef<{ layerId: string; offsetX: number; offsetY: number } | null>(null);
@@ -605,13 +606,12 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
   const previewStageWidth = selectedDisplay?.bounds.width ?? PREVIEW_STAGE_WIDTH;
   const previewStageHeight = selectedDisplay?.bounds.height ?? PREVIEW_STAGE_HEIGHT;
   const previewView: ProjectorView = {
-    zoom:
-      previewSize.width > 0 && previewSize.height > 0
-        ? Math.min(
-            previewSize.width / previewStageWidth,
-            previewSize.height / previewStageHeight,
-          ) * previewScale
-        : 0.1,
+    zoom: resolveProjectorPreviewZoom(
+      previewSize.width,
+      previewSize.height,
+      previewStageWidth,
+      previewStageHeight,
+    ),
     panX: 0,
     panY: 0,
   };
@@ -868,11 +868,6 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
                     onPointerMove={handlePreviewPointerMove}
                     onPointerUp={handlePreviewPointerUp}
                     onPointerCancel={handlePreviewPointerUp}
-                    onWheel={(event) => {
-                      event.preventDefault();
-                      const factor = Math.exp(-event.deltaY * 0.0015);
-                      setPreviewScale((current) => Math.min(3, Math.max(0.3, current * factor)));
-                    }}
                   />
                 </div>
               </div>
@@ -1320,7 +1315,7 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
                 className="h-3.5 w-3.5 accent-indigo-500"
                 checked={scene.hideOverlayUi}
                 onChange={(event) =>
-                  patchScene({ ...sceneRef.current, hideOverlayUi: event.target.checked })
+                  patchScene(setProjectorOverlayUiHidden(sceneRef.current, event.target.checked))
                 }
               />
               Скрыть кнопки на экране проекции
@@ -1497,8 +1492,8 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
 
             <div className="rounded-lg border border-slate-800 bg-[#0b1119] p-2.5 text-[10px] leading-relaxed text-slate-500">
               Слой №1 создаётся из текущего эскиза TuftLab (контуры и цвета пряжи обновляются
-              автоматически). На экране проекции: перетаскивание слоя, зум колесом,
-              панорамирование пустого места, H — меню, Esc — выход из фулскрина и закрытие.
+              автоматически). На экране проекции: перетаскивание слоя, панорамирование
+              пустого места, H — показать/скрыть кнопки, Esc — выход из фулскрина и закрытие.
             </div>
           </div>
         </div>

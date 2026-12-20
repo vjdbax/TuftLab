@@ -38,15 +38,24 @@ export function readProjectorWindowModeFromSearch(search: string): ProjectorWind
 export interface ProjectorStageChromeInput {
   /** Фактический режим окна (null — ещё неизвестен). */
   mode: ProjectorWindowMode | null;
-  /** Меню показано пользователем (не скрыто кнопкой «Скрыть меню»). */
+  /**
+   * Постоянная настройка видимости кнопок Stage Window
+   * (`!scene.hideOverlayUi`). Не зависит от движения мыши.
+   */
   menuVisible: boolean;
-  /** Меню временно показано импульсом после движения мыши. */
-  uiPulse: boolean;
+  /**
+   * Временное уведомление/импульс (например, подсветка уведомления).
+   * НЕ управляет видимостью кнопок и не отменяет ручное скрытие (BUG-22).
+   */
+  uiPulse?: boolean;
 }
 
 /** Видимость элементов интерфейса окна проекции. */
 export interface ProjectorStageChrome {
-  /** Всплывающая кнопка меню (прежнее поведение: menuVisible || uiPulse). */
+  /**
+   * Кнопки Stage Window видны только по постоянной настройке
+   * (`menuVisible`); transient-импульс uiPulse на них не влияет.
+   */
   menuButton: boolean;
   /**
    * Постоянная область перетаскивания окна. Доступна только в borderless
@@ -56,20 +65,29 @@ export interface ProjectorStageChrome {
   dragRegion: boolean;
   /** Подсказка о перемещении окна (null — не показывать, чтобы не вводить в заблуждение). */
   hint: string | null;
+  /**
+   * Кнопка «В окно» имеет реальное действие только в безрамочных режимах
+   * (borderless/fullscreen). В windowed работает системная рамка, в
+   * браузере/неизвестном режиме действие недоступно — кнопку не показываем.
+   */
+  windowedButton: boolean;
 }
 
 /**
  * Решает, какие элементы перемещения/меню показывать в окне проекции.
  *
- * drag-область зависит только от mode: она не исчезает при автоскрытии
- * меню (uiPulse) и не появляется в windowed/fullscreen.
+ * - постоянное состояние кнопок задаёт только menuVisible;
+ * - uiPulse (временное уведомление) не показывает кнопки при ручном скрытии;
+ * - drag-область зависит только от mode и не исчезает при скрытом меню;
+ * - ложные кнопки в режимах без реального действия не показываются.
  */
 export function resolveProjectorStageChrome(input: ProjectorStageChromeInput): ProjectorStageChrome {
   const dragRegion = input.mode === 'borderless';
   return {
-    menuButton: input.menuVisible || input.uiPulse,
+    menuButton: input.menuVisible === true,
     dragRegion,
     hint: dragRegion ? PROJECTOR_WINDOW_DRAG_HINT : null,
+    windowedButton: input.mode === 'borderless' || input.mode === 'fullscreen',
   };
 }
 

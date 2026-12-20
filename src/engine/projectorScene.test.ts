@@ -1,6 +1,6 @@
 /**
  * Юнит-тесты вспомогательных функций сцены Проектора 2.0:
- * слои-картинки, нормализация IPC-состояния, зум колеса и тест попадания.
+ * слои-картинки, нормализация IPC-состояния и тест попадания.
  * Запуск: npm run test
  */
 import { describe, it, expect } from 'vitest';
@@ -12,11 +12,8 @@ import {
   getProjectorLayerDataUrl,
   hitTestProjectorLayer,
   nextProjectorLayerId,
-  nextZoomOnWheel,
   normalizeProjectorScene,
   projectorGuidesBox,
-  PROJECTOR_MAX_ZOOM,
-  PROJECTOR_MIN_ZOOM,
   removeProjectorLayer,
   setActiveProjectorLayer,
   setProjectorBackground,
@@ -351,20 +348,8 @@ describe('разметка сцены проектора', () => {
 });
 
 /* ------------------------------------------------------------------ */
-/*  Зум колеса и тест попадания                                        */
+/*  Тест попадания                                                     */
 /* ------------------------------------------------------------------ */
-
-describe('nextZoomOnWheel', () => {
-  it('колесо вверх увеличивает зум, вниз — уменьшает', () => {
-    expect(nextZoomOnWheel(1, -100)).toBeGreaterThan(1);
-    expect(nextZoomOnWheel(1, 100)).toBeLessThan(1);
-  });
-
-  it('зум ограничен сверху и снизу', () => {
-    expect(nextZoomOnWheel(PROJECTOR_MAX_ZOOM, -10_000)).toBe(PROJECTOR_MAX_ZOOM);
-    expect(nextZoomOnWheel(PROJECTOR_MIN_ZOOM, 10_000)).toBe(PROJECTOR_MIN_ZOOM);
-  });
-});
 
 describe('hitTestProjectorLayer', () => {
   const baseScene = (): ProjectorSceneState => ({

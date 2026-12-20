@@ -239,9 +239,33 @@ export function setProjectorBackground(
   return { ...scene, background };
 }
 
-/** Переключает «Скрыть кнопки на экране проекции». */
+/** Переключает «Скрыть кнопки на экране проекции» (совместимый toggle). */
 export function toggleProjectorOverlayUi(scene: ProjectorSceneState): ProjectorSceneState {
-  return { ...scene, hideOverlayUi: !scene.hideOverlayUi };
+  return setProjectorOverlayUiHidden(scene, !scene.hideOverlayUi);
+}
+
+/**
+ * Явная установка постоянной видимости кнопок Stage Window (BUG-22).
+ * Это конфигурация сцены, а не временный импульс: mousemove/uiPulse не
+ * должны её переопределять.
+ */
+export function setProjectorOverlayUiHidden(
+  scene: ProjectorSceneState,
+  hidden: boolean,
+): ProjectorSceneState {
+  const nextHidden = hidden === true;
+  if (scene.hideOverlayUi === nextHidden) return scene;
+  return { ...scene, hideOverlayUi: nextHidden };
+}
+
+/** Явная команда «Показать кнопки» на экране проекции. */
+export function showProjectorOverlayUi(scene: ProjectorSceneState): ProjectorSceneState {
+  return setProjectorOverlayUiHidden(scene, false);
+}
+
+/** Явная команда «Скрыть кнопки» на экране проекции. */
+export function hideProjectorOverlayUi(scene: ProjectorSceneState): ProjectorSceneState {
+  return setProjectorOverlayUiHidden(scene, true);
 }
 
 /* ------------------------------------------------------------------ */
@@ -379,16 +403,6 @@ export interface ProjectorImageEntry {
 
 /** Резолвер data:URL → загруженное изображение (или null, если не готово). */
 export type ProjectorImageResolver = (dataUrl: string) => ProjectorImageEntry | null;
-
-/** Минимальный и максимальный зум колеса мыши. */
-export const PROJECTOR_MIN_ZOOM = 0.05;
-export const PROJECTOR_MAX_ZOOM = 10;
-
-/** Новый зум колеса мыши: экспоненциальный масштаб с ограничением. */
-export function nextZoomOnWheel(currentZoom: number, deltaY: number): number {
-  const next = currentZoom * Math.exp(-deltaY * 0.0015);
-  return Math.min(PROJECTOR_MAX_ZOOM, Math.max(PROJECTOR_MIN_ZOOM, next));
-}
 
 /** Параметры отрисовки сцены. */
 export interface ProjectorDrawParams {

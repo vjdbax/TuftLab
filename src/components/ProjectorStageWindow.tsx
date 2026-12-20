@@ -3,9 +3,11 @@
  *
  * Лёгкое окно без интерфейса редактора: рисует все слои сцены на
  * полноразмерном Canvas (60 FPS), поддерживает перетаскивание выбранного
- * слоя мышкой, зум колесом и панорамирование. Кнопка «Скрыть меню»
- * убирает любые элементы — на стену светит абсолютно чистая проекция.
- * Esc выходит из фулскрина, а затем закрывает окно; H переключает меню.
+ * слоя мышкой и панорамирование. Колёсико мыши масштаб не меняет.
+ * Кнопка «Скрыть меню» убирает элементы — на стену светит чистая проекция;
+ * видимость кнопок задаётся только постоянной настройкой сцены и не
+ * зависит от движения мыши. Esc выходит из фулскрина, а затем закрывает
+ * окно; H переключает меню.
  *
  * Состояние приходит по IPC (Electron) или из BroadcastChannel (браузер),
  * изменения пересылаются обратно на пульт в реальном времени.
@@ -26,8 +28,8 @@ import {
   createEmptyProjectorScene,
   createProjectorBridge,
   drawProjectorScene,
+  hideProjectorOverlayUi,
   hitTestProjectorLayer,
-  nextZoomOnWheel,
   normalizeProjectorScene,
   setActiveProjectorLayer,
   toggleProjectorOverlayUi,
@@ -38,6 +40,10 @@ import type {
   ProjectorImageEntry,
   ProjectorView,
 } from '../engine/projectorScene';
+import {
+  createProjectorStageView,
+  panProjectorStageView,
+} from '../engine/projectorStageUi';
 import {
   projectorWarpCssTransform,
   screenPointToSourcePoint,
@@ -61,19 +67,15 @@ type DragState =
   | { kind: 'layer'; layerId: string; offsetX: number; offsetY: number }
   | { kind: 'pan'; startX: number; startY: number; basePanX: number; basePanY: number };
 
-/** Задержка автоскрытия всплывающей кнопки меню, мс. */
-const UI_PULSE_MS = 2500;
-
 export default function ProjectorStageWindow(): ReactElement {
   const [bridge] = useState<ProjectorBridge>(() => createProjectorBridge());
   const [scene, setScene] = useState<ProjectorSceneState>(() => createEmptyProjectorScene());
-  const [view, setView] = useState<ProjectorView>({ zoom: 1, panX: 0, panY: 0 });
+  const [view, setView] = useState<ProjectorView>(() => createProjectorStageView());
   /** CSS-размер окна, DPR и внутренний буфер canvas (обновляются при resize/смене дисплея). */
   const [viewport, setViewport] = useState<ProjectorViewportSnapshot>(() =>
     readProjectorViewport(window.innerWidth, window.innerHeight, window.devicePixelRatio || 1),
   );
   const [imagesVersion, setImagesVersion] = useState(0);
-  const [uiPulse, setUiPulse] = useState(false);
   const [dragging, setDragging] = useState(false);
   /**
    * Фактический режим окна: начальное значение — из query загрузки,
@@ -92,14 +94,26 @@ export default function ProjectorStageWindow(): ReactElement {
   const sceneRef = useRef(scene);
   sceneRef.current = scene;
   const pushQueuedRef = useRef(false);
-  const pulseTimerRef = useRef<number | null>(null);
+
+  /** Применяет локальное изменение сцены и отправляет его в пульт/App. */
+  const commitScene = useCallback(
+    (next: ProjectorSceneState): void => {
+      sceneRef.current = next;
+      setScene(next);
+      bridge.push(next);
+    },
+    [bridge],
+  );
 
   /* ------------------------ Связь с пультом ------------------------ */
 
   useEffect(() => {
     const unsubscribe = bridge.onState((state) => {
       const normalized = normalizeProjectorScene(state);
-      if (normalized) setScene(normalized);
+      if (normalized) {
+        sceneRef.current = normalized;
+        setScene(normalized);
+      }
     });
     return unsubscribe;
   }, [bridge]);
@@ -129,32 +143,14 @@ export default function ProjectorStageWindow(): ReactElement {
         if (!wasFullscreen) bridge.close();
         return;
       }
-      /* H / Я (русская раскладка) — показать/скрыть меню проекции. */
+      /* H / Я (русская раскладка) — явно показать/скрыть кнопки проекции. */
       if (event.key === 'h' || event.key === 'H' || event.key === 'ь' || event.key === 'Ь') {
-        const next = toggleProjectorOverlayUi(sceneRef.current);
-        sceneRef.current = next;
-        setScene(next);
-        bridge.push(next);
+        commitScene(toggleProjectorOverlayUi(sceneRef.current));
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [bridge]);
-
-  /* --------------------- Всплывающая кнопка меню --------------------- */
-
-  const pulseUi = useCallback((): void => {
-    setUiPulse(true);
-    if (pulseTimerRef.current !== null) window.clearTimeout(pulseTimerRef.current);
-    pulseTimerRef.current = window.setTimeout(() => setUiPulse(false), UI_PULSE_MS);
-  }, []);
-
-  useEffect(
-    () => () => {
-      if (pulseTimerRef.current !== null) window.clearTimeout(pulseTimerRef.current);
-    },
-    [],
-  );
+  }, [bridge, commitScene]);
 
   /* ---------------- Размер окна / DPR / смена дисплея ---------------- */
 
@@ -268,7 +264,6 @@ export default function ProjectorStageWindow(): ReactElement {
     /* Клик по области перетаскивания окна не запускает pan/layer drag. */
     if (isProjectorWindowDragTarget(event.target)) return;
     event.currentTarget.setPointerCapture(event.pointerId);
-    pulseUi();
 
     const rect = event.currentTarget.getBoundingClientRect();
     const cssX = event.clientX - rect.left;
@@ -321,11 +316,13 @@ export default function ProjectorStageWindow(): ReactElement {
     const cssY = event.clientY - rect.top;
 
     if (drag.kind === 'pan') {
-      setView((current) => ({
-        ...current,
-        panX: drag.basePanX + (cssX - drag.startX),
-        panY: drag.basePanY + (cssY - drag.startY),
-      }));
+      setView((current) =>
+        panProjectorStageView(
+          current,
+          drag.basePanX + (cssX - drag.startX),
+          drag.basePanY + (cssY - drag.startY),
+        ),
+      );
       return;
     }
 
@@ -351,24 +348,19 @@ export default function ProjectorStageWindow(): ReactElement {
     bridge.push(sceneRef.current);
   };
 
-  const toggleOverlayUi = (): void => {
-    const next = toggleProjectorOverlayUi(sceneRef.current);
-    sceneRef.current = next;
-    setScene(next);
-    bridge.push(next);
+  const hideOverlayUi = (): void => {
+    commitScene(hideProjectorOverlayUi(sceneRef.current));
   };
 
   const chrome = resolveProjectorStageChrome({
     mode: windowMode,
     menuVisible: !scene.hideOverlayUi,
-    uiPulse,
   });
 
   return (
     <div
       className="fixed inset-0 overflow-hidden"
       style={{ background: scene.background === 'white' ? '#ffffff' : '#000000' }}
-      onMouseMove={pulseUi}
     >
       <div
         ref={stageContainerRef}
@@ -378,13 +370,6 @@ export default function ProjectorStageWindow(): ReactElement {
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
-        onWheel={(event) => {
-          event.preventDefault();
-          setView((current) => ({
-            ...current,
-            zoom: nextZoomOnWheel(current.zoom, event.deltaY),
-          }));
-        }}
       >
         <div
           className="absolute inset-0"
@@ -418,21 +403,24 @@ export default function ProjectorStageWindow(): ReactElement {
           className="absolute right-4 top-4 z-20 flex items-center gap-2"
           style={PROJECTOR_NO_DRAG_REGION_STYLE as unknown as CSSProperties}
         >
+          {chrome.windowedButton ? (
+            <button
+              type="button"
+              onClick={() => void bridge.setWindowMode('windowed')}
+              title="Вернуть окно проекции в оконный режим с системной рамкой"
+              className="rounded-lg border border-white/15 bg-black/70 px-3 py-2 text-xs text-slate-200 backdrop-blur-sm transition-colors hover:bg-black/90"
+            >
+              В окно
+            </button>
+          ) : null}
           <button
             type="button"
-            onClick={() => void bridge.setWindowMode('windowed')}
-            title="Вернуть окно проекции в оконный режим с системной рамкой"
-            className="rounded-lg border border-white/15 bg-black/70 px-3 py-2 text-xs text-slate-200 backdrop-blur-sm transition-colors hover:bg-black/90"
-          >
-            В окно
-          </button>
-          <button
-            type="button"
-            onClick={toggleOverlayUi}
+            onClick={hideOverlayUi}
+            title="Скрыть кнопки на экране проекции (вернуть — H или пульт)"
             className="flex items-center gap-2 rounded-lg border border-white/15 bg-black/70 px-3 py-2 text-xs text-slate-200 backdrop-blur-sm transition-colors hover:bg-black/90"
           >
             <MousePointer2 className="h-3.5 w-3.5" />
-            {scene.hideOverlayUi ? 'Показать меню' : 'Скрыть меню'}
+            Скрыть меню
           </button>
         </div>
       ) : null}
