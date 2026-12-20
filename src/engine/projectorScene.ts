@@ -656,7 +656,7 @@ export interface ProjectorBridge {
 const PROJECTOR_CHANNEL = 'tuftlab-projector';
 
 type ChannelMessage =
-  | { kind: 'state'; state: ProjectorSceneState }
+  | { kind: 'state'; state: ProjectorSceneState; skipStage?: boolean }
   | { kind: 'stageState'; state: ProjectorSceneState }
   | { kind: 'request' }
   | { kind: 'close' }
@@ -738,7 +738,8 @@ export function createProjectorBridge(): ProjectorBridge {
       return opened !== null;
     },
     setWindowMode: async () => false,
-    sync: (state) => post({ kind: 'state', state }),
+    sync: (state, options) =>
+      post({ kind: 'state', state, skipStage: options?.skipStage === true }),
     push: (state) => post({ kind: 'stageState', state }),
     requestState: () => post({ kind: 'request' }),
     close: () => {
@@ -754,7 +755,8 @@ export function createProjectorBridge(): ProjectorBridge {
     },
     onState: (handler) =>
       subscribe(['state'], (message) => {
-        if (message.kind === 'state') handler(message.state);
+        /* Эхо собственной сцены Stage не возвращаем (BUG-23). */
+        if (message.kind === 'state' && message.skipStage !== true) handler(message.state);
       }),
     onStageState: (handler) =>
       subscribe(['stageState'], (message) => {

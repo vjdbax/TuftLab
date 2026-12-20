@@ -53,38 +53,47 @@ import {
   setProjectorBackground,
   setProjectorOverlayUiHidden,
   toggleProjectorLayerVisible,
-  updateProjectorLayer,
   upsertProjectorBaseLayer,
 } from '../engine/projectorScene';
 import type {
   ProjectorBridge,
   ProjectorImageEntry,
-  ProjectorView,
 } from '../engine/projectorScene';
-import { resolveProjectorPreviewZoom } from '../engine/projectorStageUi';
+import {
+  createProjectorViewportGeometry,
+  projectorPointerToSourcePoint,
+  projectorViewportPointToScenePoint,
+  resolveProjectorStageSize,
+} from '../engine/projectorGeometry';
+import type { ProjectorPoint } from '../engine/projectorGeometry';
+import {
+  beginProjectorLayerDrag,
+  createProjectorFrameCoalescer,
+  positionProjectorLayerAtPointer,
+  resetActiveProjectorLayerTransform,
+  updateActiveProjectorLayerTransform,
+} from '../engine/projectorLayerTransform';
+import type {
+  ProjectorFrameCoalescer,
+  ProjectorLayerDragState,
+} from '../engine/projectorLayerTransform';
 import {
   moveProjectorCorner,
   normalizeProjectorCalibration,
   projectorWarpCssTransform,
   resetProjectorCalibration,
-  screenPointToSourcePoint,
   setProjectorCalibrationEnabled,
   setProjectorCalibrationGrid,
 } from '../engine/projectorCalibration';
 import {
   computeCanvasSizes,
   formatAspectRatio,
-  getDisplayAspectRatio,
   normalizeProjectorDisplayInfo,
 } from '../engine/projectorDisplay';
 import {
   createProjectorUiWindowState,
   reduceProjectorUiWindowState,
 } from '../engine/projectorWindowSync';
-
-/** Виртуальный размер экрана для превью сцены (масштаб камеры превью). */
-const PREVIEW_STAGE_WIDTH = 1920;
-const PREVIEW_STAGE_HEIGHT = 1080;
 
 interface ProjectorControlModalProps {
   open: boolean;
@@ -255,7 +264,12 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
   const [previewSize, setPreviewSize] = useState({ width: 0, height: 0 });
   const [imagesVersion, setImagesVersion] = useState(0);
   const imagesRef = useRef<Map<string, ProjectorImageEntry>>(new Map());
-  const previewDragRef = useRef<{ layerId: string; offsetX: number; offsetY: number } | null>(null);
+  const previewDragRef = useRef<ProjectorLayerDragState | null>(null);
+  /** Кадровый coalescer обновлений drag: не шлёт IPC на каждый pointermove. */
+  const previewDragCoalescerRef = useRef<ProjectorFrameCoalescer<{
+    drag: ProjectorLayerDragState;
+    scenePoint: ProjectorPoint;
+  }> | null>(null);
   const cornerDragRef = useRef<number | null>(null);
   /** Плотность пикселей экрана (для чёткости превью и линий разметки). */
   const dpr = window.devicePixelRatio || 1;
@@ -303,7 +317,9 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
   const selectedDisplay = normalizeProjectorDisplayInfo(
     displays.find((display) => display.id === displayId) ?? displays[0] ?? null,
   );
-  const selectedDisplayAspect = selectedDisplay ? getDisplayAspectRatio(selectedDisplay) : 16 / 9;
+  /** Логическая сцена = логический размер выбранного дисплея (DIP). */
+  const previewStageSize = resolveProjectorStageSize(selectedDisplay);
+  const previewStageAspect = previewStageSize.width / previewStageSize.height;
 
   /* ------------------- Слой №1: текущий эскиз TuftLab ----------------- */
 
@@ -425,6 +441,33 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
     sceneRef.current = next;
     onSceneChange(next);
   };
+  const patchSceneRef = useRef(patchScene);
+  patchSceneRef.current = patchScene;
+
+  /* Drag слоя в превью: до кадра копим последнюю точку и отправляем сцену
+     в App/Stage один раз за кадр; pointerup гарантированно применяет
+     финальную позицию синхронно (BUG-23-C). */
+  if (previewDragCoalescerRef.current === null) {
+    previewDragCoalescerRef.current = createProjectorFrameCoalescer(
+      (callback) => window.requestAnimationFrame(callback),
+      (handle) => window.cancelAnimationFrame(handle),
+      (update) => {
+        const next = positionProjectorLayerAtPointer(
+          sceneRef.current,
+          update.drag,
+          update.scenePoint,
+        );
+        if (next !== sceneRef.current) patchSceneRef.current(next);
+      },
+    );
+  }
+  useEffect(
+    () => () => {
+      previewDragCoalescerRef.current?.cancel();
+      previewDragRef.current = null;
+    },
+    [],
+  );
 
   const calibration = normalizeProjectorCalibration(scene.calibration);
 
@@ -470,7 +513,32 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
 
   const patchActiveLayer = (patch: Partial<Omit<ProjectorLayer, 'id'>>): void => {
     if (!activeLayer) return;
-    patchScene(updateProjectorLayer(sceneRef.current, activeLayer.id, patch));
+    const next = updateActiveProjectorLayerTransform(sceneRef.current, patch);
+    if (next !== sceneRef.current) patchScene(next);
+  };
+
+  /** Сброс положения/масштаба/поворота активного слоя (зеркало сохраняется). */
+  const handleResetActiveLayerTransform = (): void => {
+    const next = resetActiveProjectorLayerTransform(sceneRef.current);
+    if (next !== sceneRef.current) patchScene(next);
+  };
+
+  const setActiveLayerScalePercent = (percent: number): void => {
+    if (!Number.isFinite(percent)) return;
+    const clamped = Math.min(400, Math.max(10, percent));
+    patchActiveLayer({ scale: clamped / 100 });
+  };
+
+  const setActiveLayerRotationDeg = (degrees: number): void => {
+    if (!Number.isFinite(degrees)) return;
+    const clamped = Math.min(180, Math.max(-180, degrees));
+    patchActiveLayer({ rotationDeg: clamped });
+  };
+
+  const setActiveLayerCoordinate = (axis: 'x' | 'y', value: number): void => {
+    if (!Number.isFinite(value)) return;
+    if (axis === 'x') patchActiveLayer({ x: value });
+    else patchActiveLayer({ y: value });
   };
 
   const selectLayer = (id: string): void => {
@@ -578,8 +646,10 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
     if (!container) return;
     const update = (): void => {
       const rect = container.getBoundingClientRect();
-      const width = Math.max(1, Math.round(rect.width));
-      const height = Math.max(1, Math.round(rect.height));
+      /* Точные CSS-размеры (без округления): те же пиксели использует
+         рисование и обратное преобразование указателя. */
+      const width = Math.max(1, rect.width);
+      const height = Math.max(1, rect.height);
       setPreviewSize((previous) =>
         previous.width === width && previous.height === height ? previous : { width, height },
       );
@@ -601,20 +671,10 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
     previewSize.height,
   );
 
-  // Виртуальная сцена превью соответствует логическому размеру окна на
-  // выбранном дисплее (bounds в DIP), а не фиксированному 16:9.
-  const previewStageWidth = selectedDisplay?.bounds.width ?? PREVIEW_STAGE_WIDTH;
-  const previewStageHeight = selectedDisplay?.bounds.height ?? PREVIEW_STAGE_HEIGHT;
-  const previewView: ProjectorView = {
-    zoom: resolveProjectorPreviewZoom(
-      previewSize.width,
-      previewSize.height,
-      previewStageWidth,
-      previewStageHeight,
-    ),
-    panX: 0,
-    panY: 0,
-  };
+  // Единая логическая сцена Preview / Stage: размер дисплея (bounds в DIP) +
+  // вписывание в CSS-размер превью. Та же формула используется в Stage.
+  const previewGeometry = createProjectorViewportGeometry(previewStageSize, previewSize, 0, 0);
+  const previewView = previewGeometry.view;
 
   useEffect(() => {
     const canvas = previewRef.current;
@@ -641,24 +701,17 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
     });
   }, [scene, previewSize, previewView.zoom, imagesVersion, getImage, dpr]);
 
-  const previewToScene = (cssX: number, cssY: number): { x: number; y: number } => ({
-    x: (cssX - previewSize.width / 2) / previewView.zoom,
-    y: (cssY - previewSize.height / 2) / previewView.zoom,
-  });
-
   const previewPointerToSource = (
     clientX: number,
     clientY: number,
-  ): { x: number; y: number } | null => {
+  ): ProjectorPoint | null => {
     const container = previewContainerRef.current;
     if (!container || previewSize.width <= 0 || previewSize.height <= 0) return null;
     const rect = container.getBoundingClientRect();
-    return screenPointToSourcePoint(
-      sceneRef.current.calibration,
-      { x: clientX - rect.left, y: clientY - rect.top },
-      previewSize.width,
-      previewSize.height,
-    );
+    return projectorPointerToSourcePoint(calibration, previewGeometry, {
+      x: clientX - rect.left,
+      y: clientY - rect.top,
+    });
   };
 
   const handlePreviewPointerDown = (event: ReactPointerEvent<HTMLCanvasElement>): void => {
@@ -679,12 +732,8 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
     if (hit.id !== sceneRef.current.activeLayerId) {
       patchScene(setActiveProjectorLayer(sceneRef.current, hit.id));
     }
-    const point = previewToScene(source.x, source.y);
-    previewDragRef.current = {
-      layerId: hit.id,
-      offsetX: point.x - hit.x,
-      offsetY: point.y - hit.y,
-    };
+    const scenePoint = projectorViewportPointToScenePoint(previewGeometry, source);
+    previewDragRef.current = beginProjectorLayerDrag(hit, scenePoint);
   };
 
   const handlePreviewPointerMove = (event: ReactPointerEvent<HTMLCanvasElement>): void => {
@@ -692,21 +741,41 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
     if (!drag) return;
     const source = previewPointerToSource(event.clientX, event.clientY);
     if (!source) return;
-    const point = previewToScene(source.x, source.y);
-    patchScene(
-      updateProjectorLayer(sceneRef.current, drag.layerId, {
-        x: point.x - drag.offsetX,
-        y: point.y - drag.offsetY,
-      }),
-    );
+    const scenePoint = projectorViewportPointToScenePoint(previewGeometry, source);
+    previewDragCoalescerRef.current?.schedule({ drag, scenePoint });
+  };
+
+  const finishPreviewDrag = (
+    event: ReactPointerEvent<HTMLCanvasElement>,
+    useEventPoint: boolean,
+  ): void => {
+    const drag = previewDragRef.current;
+    if (!drag) return;
+    if (useEventPoint) {
+      const source = previewPointerToSource(event.clientX, event.clientY);
+      if (source) {
+        const scenePoint = projectorViewportPointToScenePoint(previewGeometry, source);
+        previewDragCoalescerRef.current?.schedule({ drag, scenePoint });
+      }
+    }
+    /* Гарантированно применяем финальную позицию (даже если кадр не успел). */
+    previewDragCoalescerRef.current?.flush();
+    previewDragRef.current = null;
+    const target = event.currentTarget;
+    if (
+      typeof target.hasPointerCapture === 'function' &&
+      target.hasPointerCapture(event.pointerId)
+    ) {
+      target.releasePointerCapture(event.pointerId);
+    }
   };
 
   const handlePreviewPointerUp = (event: ReactPointerEvent<HTMLCanvasElement>): void => {
-    if (!previewDragRef.current) return;
-    previewDragRef.current = null;
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
-    }
+    finishPreviewDrag(event, true);
+  };
+
+  const handlePreviewPointerCancel = (event: ReactPointerEvent<HTMLCanvasElement>): void => {
+    finishPreviewDrag(event, false);
   };
 
   const handleCornerPointerDown = (
@@ -846,7 +915,7 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
             <div
               ref={previewContainerRef}
               className="relative w-full"
-              style={{ aspectRatio: String(selectedDisplayAspect) }}
+              style={{ aspectRatio: String(previewStageAspect) }}
             >
               <div
                 className="absolute inset-0 overflow-hidden rounded-lg border border-slate-800"
@@ -867,7 +936,7 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
                     onPointerDown={handlePreviewPointerDown}
                     onPointerMove={handlePreviewPointerMove}
                     onPointerUp={handlePreviewPointerUp}
-                    onPointerCancel={handlePreviewPointerUp}
+                    onPointerCancel={handlePreviewPointerCancel}
                   />
                 </div>
               </div>
@@ -1127,35 +1196,102 @@ export default function ProjectorControlModal(props: ProjectorControlModalProps)
                   </label>
                 </div>
 
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="block text-[11px] text-slate-400">
+                    Позиция X, px
+                    <input
+                      type="number"
+                      step={1}
+                      aria-label="Позиция слоя X"
+                      className="mt-1 w-full rounded-md border border-slate-700 bg-[#0b1119] px-2 py-1 text-[11px] tabular-nums text-slate-200 outline-none focus:border-indigo-500"
+                      value={Math.round(activeLayer.x)}
+                      onChange={(event) =>
+                        setActiveLayerCoordinate('x', Number(event.target.value))
+                      }
+                    />
+                  </label>
+                  <label className="block text-[11px] text-slate-400">
+                    Позиция Y, px
+                    <input
+                      type="number"
+                      step={1}
+                      aria-label="Позиция слоя Y"
+                      className="mt-1 w-full rounded-md border border-slate-700 bg-[#0b1119] px-2 py-1 text-[11px] tabular-nums text-slate-200 outline-none focus:border-indigo-500"
+                      value={Math.round(activeLayer.y)}
+                      onChange={(event) =>
+                        setActiveLayerCoordinate('y', Number(event.target.value))
+                      }
+                    />
+                  </label>
+                </div>
+
                 <label className="block text-[11px] text-slate-400">
                   Масштаб: {Math.round(activeLayer.scale * 100)} %
-                  <input
-                    type="range"
-                    min={10}
-                    max={400}
-                    step={1}
-                    className="mt-1 w-full accent-indigo-500"
-                    value={Math.round(activeLayer.scale * 100)}
-                    onChange={(event) =>
-                      patchActiveLayer({ scale: Number(event.target.value) / 100 })
-                    }
-                  />
+                  <div className="mt-1 flex items-center gap-2">
+                    <input
+                      type="range"
+                      min={10}
+                      max={400}
+                      step={1}
+                      className="min-w-0 flex-1 accent-indigo-500"
+                      value={Math.round(activeLayer.scale * 100)}
+                      onChange={(event) =>
+                        setActiveLayerScalePercent(Number(event.target.value))
+                      }
+                    />
+                    <input
+                      type="number"
+                      min={10}
+                      max={400}
+                      step={1}
+                      aria-label="Масштаб слоя, %"
+                      className="w-16 rounded-md border border-slate-700 bg-[#0b1119] px-1.5 py-1 text-[11px] tabular-nums text-slate-200 outline-none focus:border-indigo-500"
+                      value={Math.round(activeLayer.scale * 100)}
+                      onChange={(event) =>
+                        setActiveLayerScalePercent(Number(event.target.value))
+                      }
+                    />
+                  </div>
                 </label>
 
                 <label className="block text-[11px] text-slate-400">
                   Поворот: {Math.round(activeLayer.rotationDeg)} °
-                  <input
-                    type="range"
-                    min={-180}
-                    max={180}
-                    step={1}
-                    className="mt-1 w-full accent-indigo-500"
-                    value={Math.round(activeLayer.rotationDeg)}
-                    onChange={(event) =>
-                      patchActiveLayer({ rotationDeg: Number(event.target.value) })
-                    }
-                  />
+                  <div className="mt-1 flex items-center gap-2">
+                    <input
+                      type="range"
+                      min={-180}
+                      max={180}
+                      step={1}
+                      className="min-w-0 flex-1 accent-indigo-500"
+                      value={Math.round(activeLayer.rotationDeg)}
+                      onChange={(event) =>
+                        setActiveLayerRotationDeg(Number(event.target.value))
+                      }
+                    />
+                    <input
+                      type="number"
+                      min={-180}
+                      max={180}
+                      step={1}
+                      aria-label="Угол поворота слоя, °"
+                      className="w-16 rounded-md border border-slate-700 bg-[#0b1119] px-1.5 py-1 text-[11px] tabular-nums text-slate-200 outline-none focus:border-indigo-500"
+                      value={Math.round(activeLayer.rotationDeg)}
+                      onChange={(event) =>
+                        setActiveLayerRotationDeg(Number(event.target.value))
+                      }
+                    />
+                  </div>
                 </label>
+
+                <button
+                  type="button"
+                  onClick={handleResetActiveLayerTransform}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-md border border-slate-700 px-3 py-1.5 text-[11px] text-slate-300 transition-colors hover:bg-slate-800 hover:text-slate-100"
+                  title="Вернуть положение (0, 0), масштаб 100 % и поворот 0° (зеркалирование сохраняется)"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  Сбросить трансформацию
+                </button>
               </div>
             ) : null}
           </div>

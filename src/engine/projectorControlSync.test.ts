@@ -152,9 +152,18 @@ class FakeProjectorMain {
     this.syncFromApp(state, { skipControl: true });
   }
 
-  /** projector:syncState из главного окна (options.skipControl из App). */
-  syncFromApp(state: ProjectorSceneState, options?: { skipControl?: boolean }): void {
-    if (this.windows.stage) {
+  /** projector:pushState из Stage → App → sync с skipStage (BUG-23). */
+  pushStateFromStage(state: ProjectorSceneState): void {
+    this.appScene = state;
+    this.syncFromApp(state, { skipStage: true });
+  }
+
+  /** projector:syncState из главного окна (options.skipControl/skipStage из App). */
+  syncFromApp(
+    state: ProjectorSceneState,
+    options?: { skipControl?: boolean; skipStage?: boolean },
+  ): void {
+    if (this.windows.stage && options?.skipStage !== true) {
       /* Окно проекции получает projector:state. */
       this.sceneToStage.push(state);
     }
@@ -333,6 +342,45 @@ describe('синхронизация данных пульта', () => {
 
     expect(control.appliedRevision).toBeGreaterThan(1);
     expect(control.workspace.contourThicknessPx).toBe(7);
+  });
+
+  it('Stage push после drag не возвращается эхом в Stage, но синхронизирует пульт', () => {
+    const main = new FakeProjectorMain();
+    const control = new FakeControlRenderer();
+    main.openControl();
+    main.openStage();
+    control.applyInitial(main.getSnapshotForControl() as ProjectorControlInitialState);
+
+    const dragged: ProjectorSceneState = {
+      ...createEmptyProjectorScene(),
+      layers: [
+        createProjectorLayer({
+          id: 'layer-1',
+          name: 'Эскиз TuftLab',
+          originalDataUrl: 'data:image/png;base64,A',
+          x: 120,
+          y: 80,
+        }),
+      ],
+      activeLayerId: 'layer-1',
+    };
+
+    main.pushStateFromStage(dragged);
+
+    /* Эха обратно в Stage нет — drag не откатывается (BUG-23). */
+    expect(main.sceneToStage).toHaveLength(0);
+    /* Пульт получает финальную позицию drag. */
+    expect(main.sceneToControl).toHaveLength(1);
+    expect(main.sceneToControl[0]).toBe(dragged);
+    control.receiveScene(main.sceneToControl[0]);
+    expect(control.scene.layers[0]).toMatchObject({ x: 120, y: 80 });
+
+    /* Последующее изменение из App (не из Stage) снова доходит до Stage. */
+    const appUpdate: ProjectorSceneState = { ...dragged, showGuides: true };
+    main.appScene = appUpdate;
+    main.syncFromApp(appUpdate, {});
+    expect(main.sceneToStage).toHaveLength(1);
+    expect(main.sceneToStage[0]).toBe(appUpdate);
   });
 });
 

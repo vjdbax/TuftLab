@@ -754,6 +754,12 @@ export interface ProjectorSyncOptions {
    * эту версию сцены. Защита от циклического IPC-эхо (BUG-20).
    */
   skipControl?: boolean;
+  /**
+   * Не возвращать состояние обратно в Stage Window: сцена пришла из
+   * Stage (drag, H, кнопки) и уже применена локально. Защита от эха,
+   * которое откатывает позицию во время быстрого перетаскивания (BUG-23).
+   */
+  skipStage?: boolean;
 }
 
 /** API, которое preload.ts открывает рендер-процессу через contextBridge. */

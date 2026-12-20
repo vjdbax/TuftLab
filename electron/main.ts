@@ -999,7 +999,11 @@ function registerIpcHandlers(): void {
       if (typeof state !== 'object' || state === null) return false;
       lastProjectorState = state;
       let delivered = false;
-      if (projectorWindow && !projectorWindow.isDestroyed()) {
+      if (
+        projectorWindow &&
+        !projectorWindow.isDestroyed() &&
+        options?.skipStage !== true
+      ) {
         projectorWindow.webContents.send('projector:state', state);
         delivered = true;
       }

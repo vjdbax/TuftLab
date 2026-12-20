@@ -12,7 +12,7 @@
  * Состояние приходит по IPC (Electron) или из BroadcastChannel (браузер),
  * изменения пересылаются обратно на пульт в реальном времени.
  */
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   CSSProperties,
   PointerEvent as ReactPointerEvent,
@@ -20,7 +20,6 @@ import type {
 } from 'react';
 import { MousePointer2 } from 'lucide-react';
 import type {
-  ProjectorLayer,
   ProjectorSceneState,
   ProjectorWindowMode,
 } from '../types';
@@ -33,7 +32,6 @@ import {
   normalizeProjectorScene,
   setActiveProjectorLayer,
   toggleProjectorOverlayUi,
-  updateProjectorLayer,
 } from '../engine/projectorScene';
 import type {
   ProjectorBridge,
@@ -45,9 +43,22 @@ import {
   panProjectorStageView,
 } from '../engine/projectorStageUi';
 import {
-  projectorWarpCssTransform,
-  screenPointToSourcePoint,
-} from '../engine/projectorCalibration';
+  createProjectorViewportGeometry,
+  projectorPointerToSourcePoint,
+  projectorViewportPointToScenePoint,
+  resolveProjectorScreenStageSize,
+} from '../engine/projectorGeometry';
+import type { ProjectorPoint } from '../engine/projectorGeometry';
+import {
+  beginProjectorLayerDrag,
+  createProjectorFrameCoalescer,
+  positionProjectorLayerAtPointer,
+} from '../engine/projectorLayerTransform';
+import type {
+  ProjectorFrameCoalescer,
+  ProjectorLayerDragState,
+} from '../engine/projectorLayerTransform';
+import { projectorWarpCssTransform } from '../engine/projectorCalibration';
 import {
   readProjectorViewport,
   sameProjectorViewport,
@@ -62,10 +73,24 @@ import {
   resolveProjectorStageChrome,
 } from '../engine/projectorWindowDrag';
 
-/** Состояние перетаскивания: слой (со смещением) или панорамирование вида. */
+/** Состояние перетаскивания: слой (с захватом) или панорамирование вида. */
 type DragState =
-  | { kind: 'layer'; layerId: string; offsetX: number; offsetY: number }
+  | { kind: 'layer'; drag: ProjectorLayerDragState }
   | { kind: 'pan'; startX: number; startY: number; basePanX: number; basePanY: number };
+
+/** Отложенное на кадр обновление drag. */
+type DragUpdate =
+  | { kind: 'layer'; drag: ProjectorLayerDragState; scenePoint: ProjectorPoint }
+  | { kind: 'pan'; panX: number; panY: number };
+
+/** Логический размер дисплея, на котором открыто окно проекции. */
+function readWindowScreenSize(): { width: number; height: number } {
+  if (typeof window === 'undefined' || !window.screen) return { width: 0, height: 0 };
+  return {
+    width: Number(window.screen.width) || 0,
+    height: Number(window.screen.height) || 0,
+  };
+}
 
 export default function ProjectorStageWindow(): ReactElement {
   const [bridge] = useState<ProjectorBridge>(() => createProjectorBridge());
@@ -75,6 +100,16 @@ export default function ProjectorStageWindow(): ReactElement {
   const [viewport, setViewport] = useState<ProjectorViewportSnapshot>(() =>
     readProjectorViewport(window.innerWidth, window.innerHeight, window.devicePixelRatio || 1),
   );
+  /** Логический размер дисплея Stage (window.screen); обновляется при смене режима/дисплея. */
+  const [screenSize, setScreenSize] = useState<{ width: number; height: number }>(() =>
+    readWindowScreenSize(),
+  );
+  const refreshScreenSize = useCallback((): void => {
+    const next = readWindowScreenSize();
+    setScreenSize((previous) =>
+      previous.width === next.width && previous.height === next.height ? previous : next,
+    );
+  }, []);
   const [imagesVersion, setImagesVersion] = useState(0);
   const [dragging, setDragging] = useState(false);
   /**
@@ -87,13 +122,34 @@ export default function ProjectorStageWindow(): ReactElement {
   );
   const size = { width: viewport.width, height: viewport.height };
 
+  /** Логическая сцена = логический размер дисплея (window.screen, CSS px). */
+  const stageSize = useMemo(
+    () => resolveProjectorScreenStageSize(screenSize.width, screenSize.height, size),
+    [screenSize.width, screenSize.height, size.width, size.height],
+  );
+  /**
+   * Единая геометрия Preview/Stage: zoom вписывает логическую сцену в
+   * фактический viewport (окно/режим/размер), поэтому resize окна не меняет
+   * логические координаты слоёв, а картинка совпадает с превью пульта.
+   */
+  const stageGeometry = useMemo(
+    () =>
+      createProjectorViewportGeometry(
+        stageSize,
+        { width: viewport.width, height: viewport.height },
+        view.panX,
+        view.panY,
+      ),
+    [stageSize, viewport.width, viewport.height, view.panX, view.panY],
+  );
+  const stageView = stageGeometry.view;
+
   const stageContainerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const imagesRef = useRef<Map<string, ProjectorImageEntry>>(new Map());
   const dragRef = useRef<DragState | null>(null);
   const sceneRef = useRef(scene);
   sceneRef.current = scene;
-  const pushQueuedRef = useRef(false);
 
   /** Применяет локальное изменение сцены и отправляет его в пульт/App. */
   const commitScene = useCallback(
@@ -103,6 +159,37 @@ export default function ProjectorStageWindow(): ReactElement {
       bridge.push(next);
     },
     [bridge],
+  );
+
+  /* Drag coalescer: один рендер/перерисовка и один push за кадр. */
+  const applyDragUpdateRef = useRef<(update: DragUpdate) => void>(() => undefined);
+  applyDragUpdateRef.current = (update: DragUpdate): void => {
+    if (update.kind === 'pan') {
+      setView((current) => panProjectorStageView(current, update.panX, update.panY));
+      return;
+    }
+    const next = positionProjectorLayerAtPointer(sceneRef.current, update.drag, update.scenePoint);
+    if (next !== sceneRef.current) {
+      sceneRef.current = next;
+      setScene(next);
+    }
+    /* Push на кадр/финальный flush: Stage остаётся источником позиции. */
+    bridge.push(sceneRef.current);
+  };
+  const dragCoalescerRef = useRef<ProjectorFrameCoalescer<DragUpdate> | null>(null);
+  if (dragCoalescerRef.current === null) {
+    dragCoalescerRef.current = createProjectorFrameCoalescer(
+      (callback) => window.requestAnimationFrame(callback),
+      (handle) => window.cancelAnimationFrame(handle),
+      (update) => applyDragUpdateRef.current(update),
+    );
+  }
+  useEffect(
+    () => () => {
+      dragCoalescerRef.current?.cancel();
+      dragRef.current = null;
+    },
+    [],
   );
 
   /* ------------------------ Связь с пультом ------------------------ */
@@ -120,8 +207,16 @@ export default function ProjectorStageWindow(): ReactElement {
 
   useEffect(() => bridge.onCloseRequest(() => window.close()), [bridge]);
 
-  /* Фактический режим окна: синхронизация при смене (borderless ↔ fullscreen). */
-  useEffect(() => bridge.onWindowModeChanged((mode) => setWindowMode(mode)), [bridge]);
+  /* Фактический режим окна: синхронизация при смене (borderless ↔ fullscreen).
+     Смена режима/дисплея также обновляет логический размер экрана. */
+  useEffect(
+    () =>
+      bridge.onWindowModeChanged((mode) => {
+        setWindowMode(mode);
+        refreshScreenSize();
+      }),
+    [bridge, refreshScreenSize],
+  );
 
   /* Присылаем актуальное состояние и сообщаем о закрытии (браузер). */
   useEffect(() => {
@@ -163,6 +258,7 @@ export default function ProjectorStageWindow(): ReactElement {
       );
       // Равные метрики не создают новый state и не вызывают лишнюю перерисовку.
       setViewport((previous) => (sameProjectorViewport(previous, next) ? previous : next));
+      refreshScreenSize();
     };
     window.addEventListener('resize', refreshViewport);
     const unsubscribeDisplays = bridge.onDisplaysChanged(refreshViewport);
@@ -170,7 +266,7 @@ export default function ProjectorStageWindow(): ReactElement {
       window.removeEventListener('resize', refreshViewport);
       unsubscribeDisplays();
     };
-  }, [bridge]);
+  }, [bridge, refreshScreenSize]);
 
   /* ------------------------ Загрузка изображений --------------------- */
 
@@ -217,45 +313,25 @@ export default function ProjectorStageWindow(): ReactElement {
       scene,
       width: viewport.width,
       height: viewport.height,
-      view,
+      view: stageView,
       imageFor: getImage,
       highlightActive: false,
       dpr: viewport.dpr,
     });
-  }, [scene, view, viewport, imagesVersion, getImage]);
+  }, [scene, stageGeometry, viewport, imagesVersion, getImage]);
 
   /* ------------------------ Перетаскивание --------------------------- */
 
   const warpTransform = projectorWarpCssTransform(scene.calibration, size.width, size.height);
 
-  /** Точка указателя в координатах сцены (центр экрана = 0,0). */
-  const toScenePoint = (cssX: number, cssY: number): { x: number; y: number } => ({
-    x: (cssX - size.width / 2 - view.panX) / view.zoom,
-    y: (cssY - size.height / 2 - view.panY) / view.zoom,
-  });
-
-  /** Экранные координаты указателя в неискажённом кадре (с учётом keystone). */
-  const pointerToSource = (
-    clientX: number,
-    clientY: number,
-  ): { x: number; y: number } | null => {
+  /** Экранная CSS-точка → неискажённая точка кадра (с учётом Keystone). */
+  const pointerToSource = (clientX: number, clientY: number): ProjectorPoint | null => {
     const rect = stageContainerRef.current?.getBoundingClientRect();
     const cssX = clientX - (rect?.left ?? 0);
     const cssY = clientY - (rect?.top ?? 0);
-    return screenPointToSourcePoint(
-      sceneRef.current.calibration,
-      { x: cssX, y: cssY },
-      size.width,
-      size.height,
-    );
-  };
-
-  const schedulePush = (): void => {
-    if (pushQueuedRef.current) return;
-    pushQueuedRef.current = true;
-    window.requestAnimationFrame(() => {
-      pushQueuedRef.current = false;
-      bridge.push(sceneRef.current);
+    return projectorPointerToSourcePoint(sceneRef.current.calibration, stageGeometry, {
+      x: cssX,
+      y: cssY,
     });
   };
 
@@ -275,7 +351,7 @@ export default function ProjectorStageWindow(): ReactElement {
           scene: sceneRef.current,
           width: size.width,
           height: size.height,
-          view,
+          view: stageView,
           imageFor: getImage,
           px: sourcePoint.x,
           py: sourcePoint.y,
@@ -289,12 +365,10 @@ export default function ProjectorStageWindow(): ReactElement {
         setScene(selected);
         bridge.push(selected);
       }
-      const point = toScenePoint(sourcePoint.x, sourcePoint.y);
+      const scenePoint = projectorViewportPointToScenePoint(stageGeometry, sourcePoint);
       dragRef.current = {
         kind: 'layer',
-        layerId: hit.id,
-        offsetX: point.x - hit.x,
-        offsetY: point.y - hit.y,
+        drag: beginProjectorLayerDrag(hit, scenePoint),
       };
     } else {
       dragRef.current = {
@@ -316,36 +390,70 @@ export default function ProjectorStageWindow(): ReactElement {
     const cssY = event.clientY - rect.top;
 
     if (drag.kind === 'pan') {
-      setView((current) =>
-        panProjectorStageView(
-          current,
-          drag.basePanX + (cssX - drag.startX),
-          drag.basePanY + (cssY - drag.startY),
-        ),
-      );
+      dragCoalescerRef.current?.schedule({
+        kind: 'pan',
+        panX: drag.basePanX + (cssX - drag.startX),
+        panY: drag.basePanY + (cssY - drag.startY),
+      });
       return;
     }
 
     const sourcePoint = pointerToSource(event.clientX, event.clientY);
     if (!sourcePoint) return;
-    const point = toScenePoint(sourcePoint.x, sourcePoint.y);
-    const next = updateProjectorLayer(sceneRef.current, drag.layerId, {
-      x: point.x - drag.offsetX,
-      y: point.y - drag.offsetY,
+    const scenePoint = projectorViewportPointToScenePoint(stageGeometry, sourcePoint);
+    dragCoalescerRef.current?.schedule({
+      kind: 'layer',
+      drag: drag.drag,
+      scenePoint,
     });
-    sceneRef.current = next;
-    setScene(next);
-    schedulePush();
+  };
+
+  const finishPointerDrag = (
+    event: ReactPointerEvent<HTMLDivElement>,
+    useEventPoint: boolean,
+  ): void => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    if (useEventPoint) {
+      const rect = event.currentTarget.getBoundingClientRect();
+      const cssX = event.clientX - rect.left;
+      const cssY = event.clientY - rect.top;
+      if (drag.kind === 'pan') {
+        dragCoalescerRef.current?.schedule({
+          kind: 'pan',
+          panX: drag.basePanX + (cssX - drag.startX),
+          panY: drag.basePanY + (cssY - drag.startY),
+        });
+      } else {
+        const sourcePoint = pointerToSource(event.clientX, event.clientY);
+        if (sourcePoint) {
+          dragCoalescerRef.current?.schedule({
+            kind: 'layer',
+            drag: drag.drag,
+            scenePoint: projectorViewportPointToScenePoint(stageGeometry, sourcePoint),
+          });
+        }
+      }
+    }
+    /* Финальная позиция применяется и отправляется синхронно (без потери кадра). */
+    dragCoalescerRef.current?.flush();
+    dragRef.current = null;
+    setDragging(false);
+    const target = event.currentTarget;
+    if (
+      typeof target.hasPointerCapture === 'function' &&
+      target.hasPointerCapture(event.pointerId)
+    ) {
+      target.releasePointerCapture(event.pointerId);
+    }
   };
 
   const handlePointerUp = (event: ReactPointerEvent<HTMLDivElement>): void => {
-    if (!dragRef.current) return;
-    dragRef.current = null;
-    setDragging(false);
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
-    }
-    bridge.push(sceneRef.current);
+    finishPointerDrag(event, true);
+  };
+
+  const handlePointerCancel = (event: ReactPointerEvent<HTMLDivElement>): void => {
+    finishPointerDrag(event, false);
   };
 
   const hideOverlayUi = (): void => {
@@ -369,7 +477,7 @@ export default function ProjectorStageWindow(): ReactElement {
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
-        onPointerCancel={handlePointerUp}
+        onPointerCancel={handlePointerCancel}
       >
         <div
           className="absolute inset-0"

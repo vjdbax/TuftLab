@@ -298,3 +298,134 @@ describe('BUG-22-A/B: Stage Window', () => {
     expect(buttonCount()).toBe(1);
   });
 });
+
+describe('BUG-23-B: инструменты трансформации в пульте', () => {
+  const setNumberInput = (input: HTMLInputElement | null, value: string): void => {
+    expect(input).not.toBeNull();
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    act(() => {
+      setter?.call(input, value);
+      input?.dispatchEvent(new Event('input', { bubbles: true }));
+      input?.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+  };
+
+  const makeTransformScene = (): ProjectorSceneState => {
+    const layer1 = createProjectorLayer({
+      id: 'layer-1',
+      name: 'Эскиз TuftLab',
+      originalDataUrl: 'data:image/png;base64,A',
+      x: 50,
+      y: -20,
+      scale: 0.75,
+      rotationDeg: 12,
+      isMirrored: true,
+    });
+    const layer2 = createProjectorLayer({
+      id: 'layer-2',
+      name: 'Второй слой',
+      originalDataUrl: 'data:image/png;base64,B',
+      x: -30,
+      y: 40,
+      scale: 1.25,
+    });
+    return {
+      ...createEmptyProjectorScene(),
+      layers: [layer1, layer2],
+      activeLayerId: 'layer-1',
+    };
+  };
+
+  const lastScene = (mock: ReturnType<typeof vi.fn>): ProjectorSceneState =>
+    mock.mock.calls[mock.mock.calls.length - 1][0] as ProjectorSceneState;
+
+  it('поля X/Y, масштаба и угла меняют только своё поле активного слоя', async () => {
+    const onSceneChange = vi.fn();
+    const container = renderModal({ scene: makeTransformScene(), onSceneChange });
+    await flushPromises();
+
+    const xInput = container.querySelector('input[aria-label="Позиция слоя X"]') as HTMLInputElement | null;
+    const yInput = container.querySelector('input[aria-label="Позиция слоя Y"]') as HTMLInputElement | null;
+    const scaleInput = container.querySelector('input[aria-label="Масштаб слоя, %"]') as HTMLInputElement | null;
+    const rotationInput = container.querySelector(
+      'input[aria-label="Угол поворота слоя, °"]',
+    ) as HTMLInputElement | null;
+    expect(xInput).not.toBeNull();
+    expect(yInput).not.toBeNull();
+    expect(scaleInput).not.toBeNull();
+    expect(rotationInput).not.toBeNull();
+
+    const secondBefore = JSON.stringify(makeTransformScene().layers[1]);
+
+    setNumberInput(xInput, '125');
+    let scene = lastScene(onSceneChange);
+    expect(scene.layers[0]).toMatchObject({
+      x: 125,
+      y: -20,
+      scale: 0.75,
+      rotationDeg: 12,
+      isMirrored: true,
+    });
+    expect(JSON.stringify(scene.layers[1])).toBe(secondBefore);
+
+    setNumberInput(yInput, '90');
+    scene = lastScene(onSceneChange);
+    expect(scene.layers[0]).toMatchObject({ x: 125, y: 90, scale: 0.75, rotationDeg: 12 });
+
+    setNumberInput(scaleInput, '150');
+    scene = lastScene(onSceneChange);
+    expect(scene.layers[0].scale).toBeCloseTo(1.5);
+    expect(scene.layers[0].x).toBe(125);
+    expect(scene.layers[0].y).toBe(90);
+    expect(scene.layers[0].rotationDeg).toBe(12);
+
+    setNumberInput(rotationInput, '45');
+    scene = lastScene(onSceneChange);
+    expect(scene.layers[0].rotationDeg).toBe(45);
+    expect(scene.layers[0].scale).toBeCloseTo(1.5);
+    expect(scene.layers[0].x).toBe(125);
+    expect(scene.layers[0].y).toBe(90);
+    expect(scene.layers[0].isMirrored).toBe(true);
+    expect(JSON.stringify(scene.layers[1])).toBe(secondBefore);
+  });
+
+  it('«Сбросить трансформацию» возвращает позицию/масштаб/поворот, сохраняя зеркало', async () => {
+    const onSceneChange = vi.fn();
+    const container = renderModal({ scene: makeTransformScene(), onSceneChange });
+    await flushPromises();
+
+    const resetButton = [...container.querySelectorAll('button')].find(
+      (button) => button.textContent?.trim() === 'Сбросить трансформацию',
+    );
+    expect(resetButton).toBeTruthy();
+    act(() => {
+      resetButton?.click();
+    });
+
+    const scene = lastScene(onSceneChange);
+    expect(scene.layers[0]).toMatchObject({
+      id: 'layer-1',
+      x: 0,
+      y: 0,
+      scale: 1,
+      rotationDeg: 0,
+      isMirrored: true,
+      originalDataUrl: 'data:image/png;base64,A',
+    });
+    expect(scene.layers[1]).toMatchObject({ id: 'layer-2', x: -30, y: 40, scale: 1.25 });
+  });
+
+  it('без активного слоя инструменты недоступны и приложение не падает', async () => {
+    const scene = { ...makeTransformScene(), activeLayerId: null };
+    const container = renderModal({ scene });
+    await flushPromises();
+
+    expect(container.querySelector('input[aria-label="Позиция слоя X"]')).toBeNull();
+    expect(container.querySelector('input[aria-label="Масштаб слоя, %"]')).toBeNull();
+    expect(
+      [...container.querySelectorAll('button')].some(
+        (button) => button.textContent?.trim() === 'Сбросить трансформацию',
+      ),
+    ).toBe(false);
+  });
+});

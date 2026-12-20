@@ -1,12 +1,13 @@
 /**
  * Чистая логика интерфейса Stage Window и превью пульта (BUG-22).
  *
- * Колёсико мыши не масштабирует изображение проекта: масштаб превью
- * зависит только от размеров превью и логического экрана, а вид Stage
- * Window сохраняет фиксированный zoom (панорамирование мышью меняет
- * только pan). Модуль не зависит от React и Electron.
+ * Колёсико мыши не масштабирует изображение проекта. Базовый вид Stage
+ * Window хранит pan (zoom=1 как базовая единица), а фактический масштаб
+ * вписывания логической сцены в viewport вычисляет projectorGeometry
+ * (BUG-23). Модуль не зависит от React и Electron.
  */
 import type { ProjectorView } from './projectorScene';
+import { computeProjectorFitZoom } from './projectorGeometry';
 
 /** Вид Stage Window по умолчанию: zoom изображения фиксирован (1). */
 export function createProjectorStageView(): ProjectorView {
@@ -36,8 +37,8 @@ export function resolveProjectorPreviewZoom(
   stageWidth: number,
   stageHeight: number,
 ): number {
-  if (previewWidth <= 0 || previewHeight <= 0 || stageWidth <= 0 || stageHeight <= 0) {
-    return 0.1;
-  }
-  return Math.min(previewWidth / stageWidth, previewHeight / stageHeight);
+  return computeProjectorFitZoom(
+    { width: stageWidth, height: stageHeight },
+    { width: previewWidth, height: previewHeight },
+  );
 }

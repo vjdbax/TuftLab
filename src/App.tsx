@@ -662,15 +662,20 @@ export default function App(): ReactElement {
   /** Мост связи пульта и окна проекции (IPC Electron или BroadcastChannel). */
   const [projectorBridge] = useState(() => createProjectorBridge());
 
-  /* Синхронизация сцены: пульт → окно проекции, окно → пульт (drag/zoom). */
+  /* Синхронизация сцены: пульт → окно проекции, окно → пульт (drag/pan). */
   const projectorSceneRef = useRef(projectorScene);
   projectorSceneRef.current = projectorScene;
+  /** Сцена, полученная от Stage Window: её не возвращаем эхом в Stage (BUG-23). */
+  const stageSceneRef = useRef<ProjectorSceneState | null>(null);
 
   useEffect(
     () =>
       projectorBridge.onStageState((state) => {
         const normalized = normalizeProjectorScene(state);
-        if (normalized) setProjectorScene(normalized);
+        if (normalized) {
+          stageSceneRef.current = normalized;
+          setProjectorScene(normalized);
+        }
       }),
     [projectorBridge],
   );
@@ -682,9 +687,11 @@ export default function App(): ReactElement {
   );
 
   useEffect(() => {
-    /* Сцена из пульта уже у пульта: skipControl не возвращает её эхом. */
+    /* Сцена из пульта уже у пульта: skipControl не возвращает её эхом.
+       Сцена из Stage уже в Stage: skipStage не откатывает drag эхом. */
     projectorBridge.sync(projectorScene, {
       skipControl: projectorScene === controlSceneRef.current,
+      skipStage: projectorScene === stageSceneRef.current,
     });
   }, [projectorBridge, projectorScene]);
 
