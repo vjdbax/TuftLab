@@ -17,7 +17,11 @@ import type {
   ReactElement,
 } from 'react';
 import { MousePointer2 } from 'lucide-react';
-import type { ProjectorLayer, ProjectorSceneState } from '../types';
+import type {
+  ProjectorLayer,
+  ProjectorSceneState,
+  ProjectorWindowMode,
+} from '../types';
 import {
   createEmptyProjectorScene,
   createProjectorBridge,
@@ -43,6 +47,14 @@ import {
   sameProjectorViewport,
   type ProjectorViewportSnapshot,
 } from '../engine/projectorDisplay';
+import {
+  isProjectorWindowDragTarget,
+  PROJECTOR_DRAG_REGION_STYLE,
+  PROJECTOR_NO_DRAG_REGION_STYLE,
+  PROJECTOR_WINDOW_DRAG_ATTR,
+  readProjectorWindowModeFromSearch,
+  resolveProjectorStageChrome,
+} from '../engine/projectorWindowDrag';
 
 /** Состояние перетаскивания: слой (со смещением) или панорамирование вида. */
 type DragState =
@@ -51,9 +63,6 @@ type DragState =
 
 /** Задержка автоскрытия всплывающей кнопки меню, мс. */
 const UI_PULSE_MS = 2500;
-
-/** Область перетаскивания безрамочного окна проекции (Electron drag region). */
-const DRAG_REGION_STYLE = { WebkitAppRegion: 'drag' } as unknown as CSSProperties;
 
 export default function ProjectorStageWindow(): ReactElement {
   const [bridge] = useState<ProjectorBridge>(() => createProjectorBridge());
@@ -66,6 +75,14 @@ export default function ProjectorStageWindow(): ReactElement {
   const [imagesVersion, setImagesVersion] = useState(0);
   const [uiPulse, setUiPulse] = useState(false);
   const [dragging, setDragging] = useState(false);
+  /**
+   * Фактический режим окна: начальное значение — из query загрузки,
+   * далее синхронизируется через projector:windowModeChanged.
+   * null — режим ещё неизвестен (например, обычный браузер).
+   */
+  const [windowMode, setWindowMode] = useState<ProjectorWindowMode | null>(() =>
+    readProjectorWindowModeFromSearch(window.location.search),
+  );
   const size = { width: viewport.width, height: viewport.height };
 
   const stageContainerRef = useRef<HTMLDivElement | null>(null);
@@ -88,6 +105,9 @@ export default function ProjectorStageWindow(): ReactElement {
   }, [bridge]);
 
   useEffect(() => bridge.onCloseRequest(() => window.close()), [bridge]);
+
+  /* Фактический режим окна: синхронизация при смене (borderless ↔ fullscreen). */
+  useEffect(() => bridge.onWindowModeChanged((mode) => setWindowMode(mode)), [bridge]);
 
   /* Присылаем актуальное состояние и сообщаем о закрытии (браузер). */
   useEffect(() => {
@@ -245,6 +265,8 @@ export default function ProjectorStageWindow(): ReactElement {
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>): void => {
     if (event.button !== 0) return;
+    /* Клик по области перетаскивания окна не запускает pan/layer drag. */
+    if (isProjectorWindowDragTarget(event.target)) return;
     event.currentTarget.setPointerCapture(event.pointerId);
     pulseUi();
 
@@ -336,7 +358,11 @@ export default function ProjectorStageWindow(): ReactElement {
     bridge.push(next);
   };
 
-  const showMenuButton = !scene.hideOverlayUi || uiPulse;
+  const chrome = resolveProjectorStageChrome({
+    mode: windowMode,
+    menuVisible: !scene.hideOverlayUi,
+    uiPulse,
+  });
 
   return (
     <div
@@ -374,36 +400,41 @@ export default function ProjectorStageWindow(): ReactElement {
         </div>
       </div>
 
-      {showMenuButton ? (
-        <>
-          <div className="pointer-events-none absolute inset-x-0 top-2 z-20 flex justify-center">
-            <div
-              className="pointer-events-auto cursor-grab select-none rounded-full border border-white/15 bg-black/60 px-3 py-1 text-[10px] text-slate-300 backdrop-blur-sm"
-              style={DRAG_REGION_STYLE}
-              title="Потяните, чтобы переместить окно проекции"
-            >
-              ⋮⋮ Перетащить окно
-            </div>
+      {chrome.dragRegion ? (
+        <div className="pointer-events-none absolute inset-x-0 top-2 z-30 flex justify-center">
+          <div
+            className="pointer-events-auto cursor-grab select-none rounded-full border border-white/15 bg-black/60 px-3 py-1 text-[10px] text-slate-300 backdrop-blur-sm"
+            style={PROJECTOR_DRAG_REGION_STYLE as unknown as CSSProperties}
+            {...{ [PROJECTOR_WINDOW_DRAG_ATTR]: 'true' }}
+            title={chrome.hint ?? undefined}
+          >
+            ⋮⋮ Перетащить окно
           </div>
-          <div className="absolute right-4 top-4 z-20 flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void bridge.setWindowMode('windowed')}
-              title="Вернуть окно проекции в оконный режим с системной рамкой"
-              className="rounded-lg border border-white/15 bg-black/70 px-3 py-2 text-xs text-slate-200 backdrop-blur-sm transition-colors hover:bg-black/90"
-            >
-              В окно
-            </button>
-            <button
-              type="button"
-              onClick={toggleOverlayUi}
-              className="flex items-center gap-2 rounded-lg border border-white/15 bg-black/70 px-3 py-2 text-xs text-slate-200 backdrop-blur-sm transition-colors hover:bg-black/90"
-            >
-              <MousePointer2 className="h-3.5 w-3.5" />
-              {scene.hideOverlayUi ? 'Показать меню' : 'Скрыть меню'}
-            </button>
-          </div>
-        </>
+        </div>
+      ) : null}
+
+      {chrome.menuButton ? (
+        <div
+          className="absolute right-4 top-4 z-20 flex items-center gap-2"
+          style={PROJECTOR_NO_DRAG_REGION_STYLE as unknown as CSSProperties}
+        >
+          <button
+            type="button"
+            onClick={() => void bridge.setWindowMode('windowed')}
+            title="Вернуть окно проекции в оконный режим с системной рамкой"
+            className="rounded-lg border border-white/15 bg-black/70 px-3 py-2 text-xs text-slate-200 backdrop-blur-sm transition-colors hover:bg-black/90"
+          >
+            В окно
+          </button>
+          <button
+            type="button"
+            onClick={toggleOverlayUi}
+            className="flex items-center gap-2 rounded-lg border border-white/15 bg-black/70 px-3 py-2 text-xs text-slate-200 backdrop-blur-sm transition-colors hover:bg-black/90"
+          >
+            <MousePointer2 className="h-3.5 w-3.5" />
+            {scene.hideOverlayUi ? 'Показать меню' : 'Скрыть меню'}
+          </button>
+        </div>
       ) : null}
     </div>
   );

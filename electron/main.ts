@@ -50,6 +50,13 @@ let projectorMode: ProjectorWindowMode | null = null;
 let projectorFrameless = false;
 /** Окна, закрываемые при пересоздании: их closed не шлёт ложное «закрыто». */
 const silentProjectorClosures = new WeakSet<BrowserWindow>();
+
+/**
+ * Фактический режим каждого созданного окна проекции: передаётся в URL
+ * загрузки (?windowMode=), чтобы сцена сразу знала режим окна
+ * (перетаскивание доступно только в borderless).
+ */
+const projectorWindowModes = new WeakMap<BrowserWindow, ProjectorWindowMode>();
 /** Последнее состояние сцены (отдаётся окну проекции по запросу). */
 let lastProjectorState: ProjectorSceneState | null = null;
 
@@ -106,13 +113,18 @@ function resetProjectorWindowState(): void {
   projectorFrameless = false;
 }
 
-/** Безопасно уведомляет главное окно (пульт) о фактическом режиме проекции. */
+/**
+ * Безопасно уведомляет о фактическом режиме проекции главное окно (пульт)
+ * и окно проекции (сцена показывает drag-область только в borderless).
+ */
 function notifyProjectorModeChanged(mode: ProjectorWindowMode): void {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
-  try {
-    mainWindow.webContents.send('projector:windowModeChanged', mode);
-  } catch {
-    // Главное окно уже закрывается — уведомление не критично.
+  for (const target of [mainWindow, projectorWindow]) {
+    if (!target || target.isDestroyed()) continue;
+    try {
+      target.webContents.send('projector:windowModeChanged', mode);
+    } catch {
+      // Окно уже закрывается — уведомление не критично.
+    }
   }
 }
 
@@ -188,12 +200,17 @@ function applyProjectorPlacement(
 }
 
 /** URL окна проекции: тот же dev-сервер или файл приложения с ?mode=projector. */
-async function loadProjectorContent(window: BrowserWindow): Promise<void> {
+async function loadProjectorContent(
+  window: BrowserWindow,
+  mode: ProjectorWindowMode | null,
+): Promise<void> {
+  const search =
+    mode === null ? 'mode=projector' : `mode=projector&windowMode=${mode}`;
   if (DEV_SERVER_URL) {
-    await window.loadURL(`${DEV_SERVER_URL}?mode=projector`);
+    await window.loadURL(`${DEV_SERVER_URL}?${search}`);
   } else {
     await window.loadFile(path.join(__dirname, '..', '..', 'dist', 'index.html'), {
-      search: 'mode=projector',
+      search,
     });
   }
 }
@@ -275,9 +292,13 @@ function createProjectorTransactionHost(): ProjectorWindowHost<BrowserWindow> {
     setFrameless: (frameless) => {
       projectorFrameless = frameless;
     },
-    create: (displayId, mode) => createProjectorBrowserWindow(displayId, mode),
+    create: (displayId, mode) => {
+      const window = createProjectorBrowserWindow(displayId, mode);
+      projectorWindowModes.set(window, mode);
+      return window;
+    },
     attach: (window) => attachProjectorWindowHandlers(window),
-    load: (window) => loadProjectorContent(window),
+    load: (window) => loadProjectorContent(window, projectorWindowModes.get(window) ?? null),
     applyPlacement: (window, displayId, mode) => {
       const display = findProjectorDisplay(displayId);
       applyProjectorPlacement(window, display, mode);
