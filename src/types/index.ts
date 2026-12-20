@@ -739,6 +739,17 @@ export interface ProjectorDisplayInfo {
   isPrimary: boolean;
 }
 
+/**
+ * Фактическая геометрия дисплея, на котором находится Stage Window
+ * (main → Stage, BUG-23): bounds в DIP + масштаб дисплея для дедупликации
+ * и обновления HiDPI-буфера. Координаты слоёв при этом не меняются.
+ */
+export interface ProjectorStageDisplayGeometry {
+  displayId: string;
+  bounds: ProjectorRectLike;
+  scaleFactor: number;
+}
+
 /** Параметры открытия окна проекции. */
 export interface ProjectorOpenParams {
   /** Идентификатор целевого дисплея. */
@@ -783,6 +794,12 @@ export interface ElectronApi {
   roomsDelete: (id: string) => Promise<boolean>;
   /** Список подключённых дисплеев. */
   projectorGetDisplays: () => Promise<ProjectorDisplayInfo[]>;
+  /** Фактическая геометрия дисплея, на котором находится окно проекции (Stage). */
+  projectorGetDisplayGeometry: () => Promise<ProjectorStageDisplayGeometry | null>;
+  /** Подписка Stage на изменение фактического дисплея окна проекции. */
+  onProjectorDisplayGeometry: (
+    handler: (geometry: ProjectorStageDisplayGeometry) => void,
+  ) => () => void;
   /** Создаёт (или обновляет) окно проекции на выбранном дисплее. */
   projectorOpen: (params: ProjectorOpenParams) => Promise<boolean>;
   /** Переключает режим уже открытого окна проекции (окно/без рамки/фулскрин). */

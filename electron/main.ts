@@ -9,6 +9,7 @@ import type {
   ProjectorDisplayInfo,
   ProjectorOpenParams,
   ProjectorSceneState,
+  ProjectorStageDisplayGeometry,
   ProjectorSyncOptions,
   ProjectorWindowMode,
   SavedProject,
@@ -32,6 +33,10 @@ import {
   isRectVisibleOnAnyDisplay,
   resolveProjectorDisplay,
 } from '../src/engine/projectorDisplay';
+import {
+  createProjectorStageDisplayGeometry,
+  decideProjectorStageGeometryUpdate,
+} from '../src/engine/projectorDisplayGeometry';
 import { normalizeProjectorWindowMode } from '../src/engine/projectorWindowSync';
 import {
   decideProjectorWindowClosed,
@@ -61,6 +66,14 @@ let projectorMode: ProjectorWindowMode | null = null;
 let projectorFrameless = false;
 /** Окна, закрываемые при пересоздании: их closed не шлёт ложное «закрыто». */
 const silentProjectorClosures = new WeakSet<BrowserWindow>();
+/**
+ * Последняя учтённая геометрия фактического дисплея для каждого окна Stage
+ * (дедупликация move/resize/display-metrics-changed, BUG-23).
+ */
+const projectorStageDisplayGeometries = new WeakMap<
+  BrowserWindow,
+  ProjectorStageDisplayGeometry
+>();
 
 /**
  * Фактический режим каждого созданного окна проекции: передаётся в URL
@@ -186,6 +199,67 @@ function resetProjectorWindowState(): void {
   projectorDisplayId = null;
   projectorMode = null;
   projectorFrameless = false;
+}
+
+/**
+ * Фактическая геометрия дисплея под окном проекции: screen.getDisplayMatching
+ * по текущим bounds окна (bounds в DIP + scaleFactor). null — окна нет.
+ */
+function resolveProjectorStageDisplayGeometry(
+  window: BrowserWindow | null,
+): ProjectorStageDisplayGeometry | null {
+  if (!window || window.isDestroyed()) return null;
+  try {
+    const display = screen.getDisplayMatching(window.getBounds());
+    return createProjectorStageDisplayGeometry(
+      String(display.id),
+      display.bounds,
+      display.scaleFactor,
+    );
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Читает фактическую геометрию Stage и обновляет кэш без отправки события
+ * (используется IPC-запросом Stage при монтировании). Возвращает актуальное
+ * значение; одинаковые значения не создают новых объектов.
+ */
+function readProjectorStageDisplayGeometry(
+  window: BrowserWindow | null,
+): ProjectorStageDisplayGeometry | null {
+  const incoming = resolveProjectorStageDisplayGeometry(window);
+  if (!window || !incoming) return incoming;
+  const previous = projectorStageDisplayGeometries.get(window) ?? null;
+  const decision = decideProjectorStageGeometryUpdate(previous, incoming);
+  if (decision.changed && decision.geometry) {
+    projectorStageDisplayGeometries.set(window, decision.geometry);
+    projectorDisplayId = decision.geometry.displayId;
+  }
+  return decision.geometry;
+}
+
+/**
+ * Уведомляет Stage Window об изменении фактического дисплея/его bounds.
+ * Дедупликация: move внутри того же дисплея и повторные события с теми же
+ * displayId/bounds/scaleFactor не отправляют IPC и не запускают цикл
+ * move → IPC → resize → move.
+ */
+function notifyProjectorStageDisplayGeometry(window: BrowserWindow | null): void {
+  if (!window || window.isDestroyed()) return;
+  const incoming = resolveProjectorStageDisplayGeometry(window);
+  if (!incoming) return;
+  const previous = projectorStageDisplayGeometries.get(window) ?? null;
+  const decision = decideProjectorStageGeometryUpdate(previous, incoming);
+  if (!decision.changed || !decision.geometry) return;
+  projectorStageDisplayGeometries.set(window, decision.geometry);
+  projectorDisplayId = decision.geometry.displayId;
+  try {
+    window.webContents.send('projector:displayGeometry', decision.geometry);
+  } catch {
+    // Окно проекции закрывается — уведомление не критично.
+  }
 }
 
 /**
@@ -395,7 +469,17 @@ function attachProjectorWindowHandlers(window: BrowserWindow): void {
   window.once('ready-to-show', () => {
     if (!window.isDestroyed()) window.show();
   });
+  /* Перемещение окна между уже подключёнными мониторами не обязано
+     генерировать display-* события: определяем фактический дисплей сами.
+     Дедупликация выше отбрасывает move внутри того же дисплея. */
+  const handleDisplayGeometryChange = (): void => {
+    notifyProjectorStageDisplayGeometry(window);
+  };
+  window.on('move', handleDisplayGeometryChange);
+  window.on('moved', handleDisplayGeometryChange);
+  window.on('resize', handleDisplayGeometryChange);
   window.on('closed', () => {
+    projectorStageDisplayGeometries.delete(window);
     const silentlyClosing = silentProjectorClosures.has(window);
     silentProjectorClosures.delete(window);
     const decision = decideProjectorWindowClosed({
@@ -442,6 +526,9 @@ function createProjectorTransactionHost(): ProjectorWindowHost<BrowserWindow> {
     applyPlacement: (window, displayId, mode) => {
       const display = findProjectorDisplay(displayId);
       applyProjectorPlacement(window, display, mode);
+      /* Перенос/пересоздание окна по команде пульта: сразу сообщаем Stage
+         фактический дисплей (дубликаты отсеются дедупликацией). */
+      notifyProjectorStageDisplayGeometry(window);
     },
     sendState: (window) => {
       if (lastProjectorState) {
@@ -510,6 +597,7 @@ function exitProjectorFullscreen(): boolean {
   const display = findProjectorDisplay(projectorDisplayId);
   projectorWindow.setFullScreen(false);
   applyProjectorPlacement(projectorWindow, display, 'borderless');
+  notifyProjectorStageDisplayGeometry(projectorWindow);
   setProjectorMode('borderless');
   return true;
 }
@@ -524,6 +612,10 @@ function notifyProjectorDisplaysChanged(): void {
       // Окно уже закрывается — уведомление не критично.
     }
   }
+  /* Stage получает актуальные bounds текущего дисплея (DIP), если они изменились. */
+  notifyProjectorStageDisplayGeometry(
+    projectorWindow && !projectorWindow.isDestroyed() ? projectorWindow : null,
+  );
 }
 
 /**
@@ -543,6 +635,7 @@ function ensureProjectorWindowOnAvailableDisplay(): void {
   const display = findProjectorDisplay(current.id);
   projectorDisplayId = String(display.id);
   applyProjectorPlacement(projectorWindow, display, projectorMode ?? 'windowed');
+  notifyProjectorStageDisplayGeometry(projectorWindow);
 }
 
 /* ------------------------------------------------------------------ */
@@ -967,6 +1060,14 @@ function registerIpcHandlers(): void {
   /* ---- Многоэкранный проектор 2.0 ---- */
   ipcMain.handle('projector:getDisplays', (): ProjectorDisplayInfo[] => listProjectorDisplays());
   ipcMain.handle(
+    'projector:getDisplayGeometry',
+    (event): ProjectorStageDisplayGeometry | null => {
+      if (!projectorWindow || projectorWindow.isDestroyed()) return null;
+      if (event.sender.id !== projectorWindow.webContents.id) return null;
+      return readProjectorStageDisplayGeometry(projectorWindow);
+    },
+  );
+  ipcMain.handle(
     'projector:open',
     async (_event, params: ProjectorOpenParams): Promise<boolean> => {
       if (typeof params !== 'object' || params === null) return false;
@@ -1179,6 +1280,7 @@ app.whenReady().then(() => {
       projectorDisplayId === String(display.id)
     ) {
       applyProjectorPlacement(projectorWindow, display, projectorMode ?? 'windowed');
+      notifyProjectorStageDisplayGeometry(projectorWindow);
     } else {
       ensureProjectorWindowOnAvailableDisplay();
     }

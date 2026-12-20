@@ -13,6 +13,7 @@ import type {
   ProjectorLayerViewMode,
   ProjectorOpenParams,
   ProjectorSceneState,
+  ProjectorStageDisplayGeometry,
   ProjectorSyncOptions,
   ProjectorWindowMode,
 } from '../types';
@@ -646,6 +647,12 @@ export interface ProjectorBridge {
   onCloseRequest: (handler: () => void) => () => void;
   /** Подписка на изменение списка/параметров дисплеев. */
   onDisplaysChanged: (handler: () => void) => () => void;
+  /** Фактическая геометрия дисплея Stage Window (Electron; null — браузер). */
+  getStageDisplayGeometry: () => Promise<ProjectorStageDisplayGeometry | null>;
+  /** Подписка Stage на перенос окна на другой дисплей/изменение его bounds. */
+  onStageDisplayGeometry: (
+    handler: (geometry: ProjectorStageDisplayGeometry) => void,
+  ) => () => void;
   /** Подписка на изменение фактического режима окна проекции. */
   onWindowModeChanged: (handler: (mode: ProjectorWindowMode) => void) => () => void;
   /** Сообщает пульту, что окно проекции закрылось (в браузере). */
@@ -692,6 +699,8 @@ export function createProjectorBridge(): ProjectorBridge {
       onRequest: () => () => undefined,
       onCloseRequest: () => () => undefined,
       onDisplaysChanged: (handler) => api.onProjectorDisplaysChanged(handler),
+      getStageDisplayGeometry: () => api.projectorGetDisplayGeometry(),
+      onStageDisplayGeometry: (handler) => api.onProjectorDisplayGeometry(handler),
       onWindowModeChanged: (handler) => api.onProjectorWindowModeChanged(handler),
       notifyClosed: () => undefined,
     };
@@ -778,6 +787,8 @@ export function createProjectorBridge(): ProjectorBridge {
       window.addEventListener('resize', handler);
       return () => window.removeEventListener('resize', handler);
     },
+    getStageDisplayGeometry: async () => null,
+    onStageDisplayGeometry: () => () => undefined,
     onWindowModeChanged: () => () => undefined,
     notifyClosed: () => post({ kind: 'closed' }),
   };

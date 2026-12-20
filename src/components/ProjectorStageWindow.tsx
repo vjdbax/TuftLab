@@ -21,6 +21,7 @@ import type {
 import { MousePointer2 } from 'lucide-react';
 import type {
   ProjectorSceneState,
+  ProjectorStageDisplayGeometry,
   ProjectorWindowMode,
 } from '../types';
 import {
@@ -44,11 +45,16 @@ import {
 } from '../engine/projectorStageUi';
 import {
   createProjectorViewportGeometry,
+  normalizeProjectorStageSize,
   projectorPointerToSourcePoint,
   projectorViewportPointToScenePoint,
   resolveProjectorScreenStageSize,
 } from '../engine/projectorGeometry';
 import type { ProjectorPoint } from '../engine/projectorGeometry';
+import {
+  normalizeProjectorStageDisplayGeometry,
+  sameProjectorStageDisplayGeometry,
+} from '../engine/projectorDisplayGeometry';
 import {
   beginProjectorLayerDrag,
   createProjectorFrameCoalescer,
@@ -100,7 +106,15 @@ export default function ProjectorStageWindow(): ReactElement {
   const [viewport, setViewport] = useState<ProjectorViewportSnapshot>(() =>
     readProjectorViewport(window.innerWidth, window.innerHeight, window.devicePixelRatio || 1),
   );
-  /** Логический размер дисплея Stage (window.screen); обновляется при смене режима/дисплея. */
+  const refreshViewportState = useCallback((): void => {
+    const next = readProjectorViewport(
+      window.innerWidth,
+      window.innerHeight,
+      window.devicePixelRatio || 1,
+    );
+    setViewport((previous) => (sameProjectorViewport(previous, next) ? previous : next));
+  }, []);
+  /** Логический размер дисплея Stage (window.screen) — fallback без Electron/событий. */
   const [screenSize, setScreenSize] = useState<{ width: number; height: number }>(() =>
     readWindowScreenSize(),
   );
@@ -110,6 +124,10 @@ export default function ProjectorStageWindow(): ReactElement {
       previous.width === next.width && previous.height === next.height ? previous : next,
     );
   }, []);
+  /** Фактическая геометрия дисплея под окном Stage (main → IPC, bounds DIP). */
+  const [displayGeometry, setDisplayGeometry] = useState<ProjectorStageDisplayGeometry | null>(
+    null,
+  );
   const [imagesVersion, setImagesVersion] = useState(0);
   const [dragging, setDragging] = useState(false);
   /**
@@ -123,10 +141,25 @@ export default function ProjectorStageWindow(): ReactElement {
   const size = { width: viewport.width, height: viewport.height };
 
   /** Логическая сцена = логический размер дисплея (window.screen, CSS px). */
-  const stageSize = useMemo(
+  const screenFallbackSize = useMemo(
     () => resolveProjectorScreenStageSize(screenSize.width, screenSize.height, size),
     [screenSize.width, screenSize.height, size.width, size.height],
   );
+  /**
+   * Основной источник логического размера — фактический дисплей Stage из
+   * main (bounds DIP, обновляется при move между мониторами и display-событиях).
+   * window.screen остаётся fallback (браузер/jsdom/до получения IPC).
+   */
+  const stageSize = useMemo(() => {
+    if (displayGeometry) {
+      return normalizeProjectorStageSize(
+        displayGeometry.bounds.width,
+        displayGeometry.bounds.height,
+        screenFallbackSize,
+      );
+    }
+    return screenFallbackSize;
+  }, [displayGeometry, screenFallbackSize]);
   /**
    * Единая геометрия Preview/Stage: zoom вписывает логическую сцену в
    * фактический viewport (окно/режим/размер), поэтому resize окна не меняет
@@ -214,9 +247,33 @@ export default function ProjectorStageWindow(): ReactElement {
       bridge.onWindowModeChanged((mode) => {
         setWindowMode(mode);
         refreshScreenSize();
+        refreshViewportState();
       }),
-    [bridge, refreshScreenSize],
+    [bridge, refreshScreenSize, refreshViewportState],
   );
+
+  /* Фактический дисплей Stage Window: main передаёт bounds DIP + scaleFactor
+     после переноса окна на другой монитор/изменения bounds. Дубликаты
+     (move внутри того же дисплея) отсекаются по displayId/bounds/scaleFactor. */
+  useEffect(() => {
+    let disposed = false;
+    const applyGeometry = (raw: unknown): void => {
+      if (disposed) return;
+      const normalized = normalizeProjectorStageDisplayGeometry(raw);
+      if (!normalized) return;
+      setDisplayGeometry((previous) =>
+        previous && sameProjectorStageDisplayGeometry(previous, normalized) ? previous : normalized,
+      );
+      /* При смене scaleFactor/дисплея обновляем DPR/размер canvas. */
+      refreshViewportState();
+    };
+    const unsubscribe = bridge.onStageDisplayGeometry(applyGeometry);
+    void bridge.getStageDisplayGeometry().then(applyGeometry, () => undefined);
+    return () => {
+      disposed = true;
+      unsubscribe();
+    };
+  }, [bridge, refreshViewportState]);
 
   /* Присылаем актуальное состояние и сообщаем о закрытии (браузер). */
   useEffect(() => {
@@ -251,13 +308,8 @@ export default function ProjectorStageWindow(): ReactElement {
 
   useEffect(() => {
     const refreshViewport = (): void => {
-      const next = readProjectorViewport(
-        window.innerWidth,
-        window.innerHeight,
-        window.devicePixelRatio || 1,
-      );
       // Равные метрики не создают новый state и не вызывают лишнюю перерисовку.
-      setViewport((previous) => (sameProjectorViewport(previous, next) ? previous : next));
+      refreshViewportState();
       refreshScreenSize();
     };
     window.addEventListener('resize', refreshViewport);
@@ -266,7 +318,7 @@ export default function ProjectorStageWindow(): ReactElement {
       window.removeEventListener('resize', refreshViewport);
       unsubscribeDisplays();
     };
-  }, [bridge, refreshScreenSize]);
+  }, [bridge, refreshScreenSize, refreshViewportState]);
 
   /* ------------------------ Загрузка изображений --------------------- */
 

@@ -62,6 +62,8 @@ function createFakeBridge(): ProjectorBridge {
     onRequest: unsub,
     onCloseRequest: unsub,
     onDisplaysChanged: unsub,
+    getStageDisplayGeometry: async () => null,
+    onStageDisplayGeometry: unsub,
     onWindowModeChanged: unsub,
     notifyClosed: () => undefined,
   };

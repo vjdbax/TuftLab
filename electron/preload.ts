@@ -5,6 +5,7 @@ import type {
   GuideSettings,
   ProjectorOpenParams,
   ProjectorSceneState,
+  ProjectorStageDisplayGeometry,
   ProjectorSyncOptions,
   ProjectorWindowMode,
   SavedProject,
@@ -82,6 +83,11 @@ const api: ElectronApi = {
     ipcRenderer.on('projector:displaysChanged', listener);
     return () => ipcRenderer.removeListener('projector:displaysChanged', listener);
   },
+  projectorGetDisplayGeometry: (): Promise<ProjectorStageDisplayGeometry | null> =>
+    ipcRenderer.invoke('projector:getDisplayGeometry'),
+  onProjectorDisplayGeometry: (
+    handler: (geometry: ProjectorStageDisplayGeometry) => void,
+  ): (() => void) => subscribe<ProjectorStageDisplayGeometry>('projector:displayGeometry', handler),
   onProjectorWindowModeChanged: (
     handler: (mode: ProjectorWindowMode) => void,
   ): (() => void) => {
