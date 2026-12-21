@@ -1610,6 +1610,67 @@ export function collectProtectedIslandPoints(
   return points;
 }
 
+/* ------------------------------------------------------------------ */
+/*  Общие шаги очистки labels (TASK 011)                               */
+/*  Используются и vectorDoc (traceQuantizedToDocument), и contourDoc   */
+/*  (buildSingleLineBezierContours); специфичные для документа шаги     */
+/*  (thin-detail pass, suppressAntialiasFringe) остаются раздельными.   */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Копия карты ярлыков с маскированием фона квантования (в −1).
+ * Общий шаг обоих документов; contourDoc дополнительно применяет rugMask
+ * (обратный маппинг prep → рабочий растр) уже поверх результата.
+ */
+export function maskBackgroundLabels(
+  sourceLabels: Int16Array,
+  outerBackgroundMask: Uint8Array | null,
+  backgroundClusterIndex: number | null
+): Int16Array {
+  const out = new Int16Array(sourceLabels);
+  if (outerBackgroundMask) {
+    for (let i = 0; i < out.length; i++) {
+      if (outerBackgroundMask[i] === 1) out[i] = -1;
+    }
+  } else if (backgroundClusterIndex !== null) {
+    for (let i = 0; i < out.length; i++) {
+      if (out[i] === backgroundClusterIndex) out[i] = -1;
+    }
+  }
+  return out;
+}
+
+/**
+ * Guard защиты мелких островков при растворении (ΔE > 24 или зона
+ * highDetailMask). `preserveSmallDetails === false` отключает защиту.
+ */
+export function createSmallIslandGuard(
+  paletteHex: readonly string[],
+  highDetailMask: Uint8Array | null,
+  preserveSmallDetails: boolean
+): SmallIslandGuard | null {
+  if (!preserveSmallDetails) return null;
+  return { palette: paletteHex.map((hex) => hexToRgb(hex)), highDetailMask };
+}
+
+/**
+ * Единая формула порога растворения мелких компонент (prep-пиксели):
+ *   max(minPixels, floor(detailThreshold * factor * areaScale)).
+ *
+ * Коэффициенты у документов разные осознанно (это не дублирование):
+ *  - vectorDoc:  factor 0.65 (0.35 в curveMode='poly'), minPixels 3 (2 в poly);
+ *  - contourDoc: factor 1.0, minPixels 2 — контурный граф чистится
+ *    консервативнее, т.к. не имеет слоевых заливок и thin-detail штрихов.
+ */
+export function resolveMinIslandPixels(
+  detailThreshold: number,
+  areaScale: number,
+  factor: number,
+  minPixels: number
+): number {
+  return Math.max(minPixels, Math.floor(detailThreshold * factor * areaScale));
+}
+
 /**
  * Растворяет компоненты ярлыков меньше `minPixels` в самого частого соседа.
  * С `guard` контрастные островки (ΔE к соседу > 24) и островки в зоне мелкой
@@ -1868,10 +1929,11 @@ export function traceQuantizedToDocument(
     outerBackgroundMask,
     pixelCounts,
   } = quantized;
-  const islandGuard: SmallIslandGuard | null =
-    settings.preserveSmallDetails === false
-      ? null
-      : { palette: palette.map(hexToRgb), highDetailMask };
+  const islandGuard: SmallIslandGuard | null = createSmallIslandGuard(
+    palette,
+    highDetailMask,
+    settings.preserveSmallDetails !== false
+  );
   const scaleX = outputWidth / width;
   const scaleY = outputHeight / height;
   const areaScale = scaleFactor * scaleFactor;
@@ -1909,20 +1971,9 @@ export function traceQuantizedToDocument(
     scaleFactor,
   };
 
-  const maskedLabels = new Int16Array(labels);
-  if (hasOuterMask) {
-    for (let i = 0; i < maskedLabels.length; i++) {
-      if (outerBackgroundMask![i] === 1) {
-        maskedLabels[i] = -1;
-      }
-    }
-  } else if (backgroundClusterIndex !== null) {
-    for (let i = 0; i < maskedLabels.length; i++) {
-      if (maskedLabels[i] === backgroundClusterIndex) {
-        maskedLabels[i] = -1;
-      }
-    }
-  }
+  /* Общая очистка (TASK 011): маскирование фона квантования — общий шаг
+     с contourDoc; далее специфика vectorDoc: thin-detail pass и dissolve. */
+  const maskedLabels = maskBackgroundLabels(labels, outerBackgroundMask, backgroundClusterIndex);
 
   /* Диагностика: число компонент до обработки тонких деталей. */
   if (diagnostics) {
@@ -1990,10 +2041,12 @@ export function traceQuantizedToDocument(
     );
   }
 
+  /* Общий dissolve (TASK 011): та же функция, что в contourDoc, но со
+     своими коэффициентами порога для vectorDoc (0.35/0.65 × detailThreshold). */
   const minIslandPixels =
     curveOptions.curveMode === 'poly'
-      ? Math.max(2, Math.floor(settings.detailThreshold * 0.35 * areaScale))
-      : Math.max(3, Math.floor(settings.detailThreshold * 0.65 * areaScale));
+      ? resolveMinIslandPixels(settings.detailThreshold, areaScale, 0.35, 2)
+      : resolveMinIslandPixels(settings.detailThreshold, areaScale, 0.65, 3);
   diagnostics?.pushStage('smallComponentProcessing');
   const cleanedLabels = dissolveSmallLabelComponents(
     labelsAfterThin,

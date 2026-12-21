@@ -44,8 +44,18 @@ import {
 import {
   traceQuantizedToDocument,
   dissolveSmallLabelComponents,
+  maskBackgroundLabels,
+  createSmallIslandGuard,
+  resolveMinIslandPixels,
   type SmallIslandGuard,
 } from './vektor/trace';
+import {
+  filterShortBoundaryChains,
+  CONTOUR_MIN_OPEN_LENGTH_WORKING_PX,
+  CONTOUR_MIN_CLOSED_PERIMETER_WORKING_PX,
+  CONTOUR_MIN_CLOSED_AREA_WORKING_PX2,
+  CONTOUR_FILTER_MIN_WORKING_DIM,
+} from './vektor/contourChainFilter';
 import { detectHighDetailGridMask } from './detailGridAnalysis';
 import {
   scaleVectorDocument,
@@ -759,20 +769,14 @@ export function buildSingleLineBezierContours(
   const vertexCount = vertexCols * (gridH + 1);
   const { backgroundClusterIndex, outerBackgroundMask, palette } = quantized;
 
-  /* 1) Ярлыки с учётом фона квантования и rugMask (обратный маппинг prep → рабочий растр). */
-  const labels = new Int16Array(quantized.labels);
-  for (let i = 0; i < labels.length; i++) {
-    if (labels[i] < 0) continue;
-    if (outerBackgroundMask && outerBackgroundMask[i] === 1) {
-      labels[i] = -1;
-    } else if (
-      !outerBackgroundMask &&
-      backgroundClusterIndex !== null &&
-      labels[i] === backgroundClusterIndex
-    ) {
-      labels[i] = -1;
-    }
-  }
+  /* 1) Ярлыки с учётом фона квантования (общий шаг с vectorDoc —
+     maskBackgroundLabels) и rugMask (специфика contourDoc: обратный маппинг
+     prep → рабочий растр). */
+  const labels = maskBackgroundLabels(
+    quantized.labels,
+    outerBackgroundMask,
+    backgroundClusterIndex
+  );
   if (rugMask && sourceWidth > 0 && sourceHeight > 0 && traceWidth > 0 && traceHeight > 0) {
     const safeScale = Math.max(1, scaleFactor);
     for (let py = 0; py < gridH; py++) {
@@ -794,13 +798,27 @@ export function buildSingleLineBezierContours(
     }
   }
 
-  /* 2) Очистка микро-пятен меньше detailThreshold * areaScale и 1–2 px каймы. */
+  /* 2) Очистка labels contourDoc (TASK 011 — явный порядок шагов):
+     - общий с vectorDoc шаг: dissolveSmallLabelComponents с общим guard
+       (createSmallIslandGuard) и общей формулой порога (resolveMinIslandPixels);
+       коэффициент contourDoc = 1.0 × detailThreshold × areaScale (у vectorDoc —
+       0.65 / 0.35), т.к. контурный граф чистится консервативнее;
+     - специфика contourDoc: suppressAntialiasFringe поглощает 1–2 px
+       антиалиасинговые каймы; в vectorDoc этот шаг не применяется;
+     - thin-detail pass в contourDoc не применяется: контуры строятся по
+       очищенным fill-ярлыкам (штрихи — отдельные open-paths vectorDoc). */
   const areaScale = scaleFactor * scaleFactor;
-  const minIslandPixels = Math.max(2, Math.floor((settings.detailThreshold ?? 12) * areaScale));
-  const guard: SmallIslandGuard | null =
-    settings.preserveSmallDetails === false
-      ? null
-      : { palette: quantized.palette.map(hexToRgbTuple), highDetailMask };
+  const minIslandPixels = resolveMinIslandPixels(
+    settings.detailThreshold ?? 12,
+    areaScale,
+    1.0,
+    2
+  );
+  const guard: SmallIslandGuard | null = createSmallIslandGuard(
+    quantized.palette,
+    highDetailMask,
+    settings.preserveSmallDetails !== false
+  );
   diagnostics?.pushStage('smallComponentProcessing');
   const dissolved = dissolveSmallLabelComponents(labels, gridW, gridH, minIslandPixels, guard);
   const cleaned = suppressAntialiasFringe(
@@ -960,6 +978,27 @@ export function buildSingleLineBezierContours(
   /* Диагностика: сырые цепочки границ до Безье (ссылка, без копии). */
   diagnostics?.recordRawChains(chains);
 
+  /* 4b) Фильтрация коротких границ до Bezier fitting (TASK 011).
+     Координаты цепочек — prep-пиксели (gridW×gridH = trace × scaleFactor),
+     пороги фильтра заданы в рабочих (source) px — как и метрики диагностики
+     (contourLengthPx/shortContourCount). Множитель source / grid учитывает
+     и scaleFactor, и downsample. На миниатюрах (< 64 px по стороне рабочего
+     растра) фильтр не применяется — иначе он удалил бы все контуры целиком. */
+  const workingW = sourceWidth > 0 ? sourceWidth : gridW;
+  const workingH = sourceHeight > 0 ? sourceHeight : gridH;
+  const workingPxPerCoordX = gridW > 0 ? workingW / gridW : 1;
+  const workingPxPerCoordY = gridH > 0 ? workingH / gridH : 1;
+  const filteredChains =
+    Math.min(workingW, workingH) < CONTOUR_FILTER_MIN_WORKING_DIM
+      ? chains
+      : filterShortBoundaryChains(chains, {
+          minOpenLengthWorkingPx: CONTOUR_MIN_OPEN_LENGTH_WORKING_PX,
+          minClosedPerimeterWorkingPx: CONTOUR_MIN_CLOSED_PERIMETER_WORKING_PX,
+          minClosedAreaWorkingPx2: CONTOUR_MIN_CLOSED_AREA_WORKING_PX2,
+          workingPxPerCoordX,
+          workingPxPerCoordY,
+        });
+
   /* 5) Подгонка Безье с фиксацией узловых концов. Сглаживание (Chaikin) выполняют
      сами fitOpenChainToBezierAnchors / fitClosedLoopToBezierAnchors, поэтому здесь
      только сжатие коллинеарных точек; аккуратный допуск не даёт кривым гулять на ±2 px. */
@@ -973,7 +1012,7 @@ export function buildSingleLineBezierContours(
   };
 
   const pathsByCluster = new Map<number, VectorPath[]>();
-  for (const chain of chains) {
+  for (const chain of filteredChains) {
     const compressed = compressCollinearPreserveCorners(chain.points, chain.closed);
     const anchors = chain.closed
       ? fitClosedLoopToBezierAnchors(compressed, fitOptions, false)

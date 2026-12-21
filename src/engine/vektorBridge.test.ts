@@ -804,6 +804,223 @@ describe('buildSingleLineBezierContours', () => {
 });
 
 /* ------------------------------------------------------------------ */
+/*  TASK 011: фильтрация коротких цепочек contourDoc                  */
+/* ------------------------------------------------------------------ */
+
+describe('TASK 011: фильтрация коротких границ contourDoc', () => {
+  function makeQuantizedFromLabels(
+    width: number,
+    height: number,
+    labels: Int16Array,
+    palette: string[]
+  ): QuantizedResult {
+    const counts = new Array<number>(palette.length).fill(0);
+    for (let i = 0; i < labels.length; i++) {
+      const label = labels[i];
+      if (label >= 0 && label < counts.length) counts[label]++;
+    }
+    return {
+      width,
+      height,
+      palette,
+      labels,
+      backgroundClusterIndex: null,
+      outerBackgroundMask: null,
+      pixelCounts: counts,
+    };
+  }
+
+  function collectSubpaths(doc: VectorDocument) {
+    return doc.layers.flatMap((layer) => layer.paths.flatMap((path) => path.subpaths));
+  }
+
+  it('граница двух крупных цветов остаётся корректной (одна открытая цепь)', () => {
+    // Рабочий растр 80×80 (фильтр активен, порог 14 px): граница 80 px сохраняется.
+    const width = 80;
+    const height = 80;
+    const labels = new Int16Array(width * height);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) labels[y * width + x] = x < width / 2 ? 0 : 1;
+    }
+    const quantized = makeQuantizedFromLabels(width, height, labels, ['#112233', '#445566']);
+    const rugMask = new Uint8Array(width * height).fill(1);
+    const doc = buildSingleLineBezierContours(quantized, rugMask, {
+      settings: defaultSettings,
+      scaleFactor: 1,
+      sourceWidth: width,
+      sourceHeight: height,
+      traceWidth: width,
+      traceHeight: height,
+    });
+    const subpaths = collectSubpaths(doc);
+    expect(subpaths).toHaveLength(1);
+    expect(subpaths[0].closed).toBe(false);
+  });
+
+  it('замкнутый контур крупного пятна сохраняется', () => {
+    const width = 80;
+    const height = 80;
+    const labels = new Int16Array(width * height).fill(-1);
+    for (let y = 25; y < 55; y++) {
+      for (let x = 25; x < 55; x++) labels[y * width + x] = 0;
+    }
+    const quantized = makeQuantizedFromLabels(width, height, labels, ['#336699']);
+    const rugMask = new Uint8Array(width * height).fill(1);
+    const doc = buildSingleLineBezierContours(quantized, rugMask, {
+      settings: defaultSettings,
+      scaleFactor: 1,
+      sourceWidth: width,
+      sourceHeight: height,
+      traceWidth: width,
+      traceHeight: height,
+    });
+    const subpaths = collectSubpaths(doc);
+    expect(subpaths).toHaveLength(1);
+    expect(subpaths[0].closed).toBe(true);
+  });
+
+  it('маленький, но значимый контрастный островок 3×3 сохраняется (не удаляется фильтром)', () => {
+    const width = 80;
+    const height = 80;
+    const labels = new Int16Array(width * height).fill(0);
+    for (let y = 40; y <= 42; y++) {
+      for (let x = 40; x <= 42; x++) labels[y * width + x] = 1;
+    }
+    const quantized = makeQuantizedFromLabels(width, height, labels, ['#FFFFFF', '#101010']);
+    const rugMask = new Uint8Array(width * height).fill(1);
+    const doc = buildSingleLineBezierContours(quantized, rugMask, {
+      settings: { ...defaultSettings, preserveSmallDetails: true },
+      scaleFactor: 1,
+      sourceWidth: width,
+      sourceHeight: height,
+      traceWidth: width,
+      traceHeight: height,
+    });
+    const subpaths = collectSubpaths(doc);
+    // Островок защищён guard-ом (контраст ΔE > 24), периметр 12 рабочих px ≥ 8.
+    expect(subpaths).toHaveLength(1);
+    expect(subpaths[0].closed).toBe(true);
+    expect(subpaths[0].points.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it('1-пиксельный шумовой островок растворяется до графа (до фильтра)', () => {
+    const width = 80;
+    const height = 80;
+    const labels = new Int16Array(width * height).fill(0);
+    labels[40 * width + 40] = 1;
+    const quantized = makeQuantizedFromLabels(width, height, labels, ['#FFFFFF', '#101010']);
+    const rugMask = new Uint8Array(width * height).fill(1);
+    const doc = buildSingleLineBezierContours(quantized, rugMask, {
+      settings: { ...defaultSettings, preserveSmallDetails: true },
+      scaleFactor: 1,
+      sourceWidth: width,
+      sourceHeight: height,
+      traceWidth: width,
+      traceHeight: height,
+    });
+    expect(collectSubpaths(doc)).toHaveLength(0);
+  });
+
+  it('маленькая защищённая петля 3×3 prep-px при scaleFactor 2 отсекается фильтром (периметр < 8 рабочих px)', () => {
+    // grid 200×200 (prep), trace 100×100, source 100×100 → множитель prep→working = 0.5.
+    const gridW = 200;
+    const gridH = 200;
+    const labels = new Int16Array(gridW * gridH).fill(0);
+    for (let y = 50; y <= 52; y++) {
+      for (let x = 50; x <= 52; x++) labels[y * gridW + x] = 1;
+    }
+    const quantized = makeQuantizedFromLabels(gridW, gridH, labels, ['#FFFFFF', '#101010']);
+    const doc = buildSingleLineBezierContours(quantized, null, {
+      settings: { ...defaultSettings, preserveSmallDetails: true },
+      scaleFactor: 2,
+      sourceWidth: 100,
+      sourceHeight: 100,
+      traceWidth: 100,
+      traceHeight: 100,
+    });
+    // Островок выжил после dissolve (контраст, ≥ 3 prep-px), но его рабочий периметр
+    // 12·0.5 = 6 px < 8, площадь 9·0.25 = 2.25 < 4 → фильтр отсекает петлю.
+    expect(collectSubpaths(doc)).toHaveLength(0);
+  });
+
+  it('порог учитывает scaleFactor: одна и та же граница проходит при 1× и отсекается при 2×/downsample', () => {
+    const makeAttachedIsland = (): Int16Array => {
+      const size = 200;
+      const labels = new Int16Array(size * size).fill(0);
+      for (let y = 0; y < 5; y++) {
+        for (let x = 100; x < 105; x++) labels[y * size + x] = 1;
+      }
+      return labels;
+    };
+    // Контрастный островок 5×5, примыкающий к верхней границе: открытая цепь
+    // (100,0) → (100,5) → (105,5) → (105,0), длина 15 prep-px.
+    const doc1 = buildSingleLineBezierContours(
+      makeQuantizedFromLabels(200, 200, makeAttachedIsland(), ['#112233', '#F0F0F0']),
+      null,
+      {
+        settings: defaultSettings,
+        scaleFactor: 1,
+        sourceWidth: 200,
+        sourceHeight: 200,
+        traceWidth: 200,
+        traceHeight: 200,
+      }
+    );
+    // 1×: 15 prep-px = 15 рабочих px ≥ 14 → цепь сохраняется.
+    expect(collectSubpaths(doc1)).toHaveLength(1);
+
+    const doc2 = buildSingleLineBezierContours(
+      makeQuantizedFromLabels(200, 200, makeAttachedIsland(), ['#112233', '#F0F0F0']),
+      null,
+      {
+        settings: defaultSettings,
+        scaleFactor: 2,
+        sourceWidth: 100,
+        sourceHeight: 100,
+        traceWidth: 100,
+        traceHeight: 100,
+      }
+    );
+    // 2× и source=trace=100: 15 prep-px = 7.5 рабочих px < 14 → цепь отсекается.
+    expect(collectSubpaths(doc2)).toHaveLength(0);
+  });
+
+  it('узкая контрастная линия между двумя цветами сохраняется (обе границы длинные)', () => {
+    const width = 120;
+    const height = 80;
+    const labels = new Int16Array(width * height);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        labels[y * width + x] = x < 58 ? 0 : x < 60 ? 2 : 1;
+      }
+    }
+    const quantized = makeQuantizedFromLabels(width, height, labels, [
+      '#FFFFFF',
+      '#FFFF00',
+      '#000000',
+    ]);
+    const rugMask = new Uint8Array(width * height).fill(1);
+    const doc = buildSingleLineBezierContours(quantized, rugMask, {
+      settings: defaultSettings,
+      scaleFactor: 1,
+      sourceWidth: width,
+      sourceHeight: height,
+      traceWidth: width,
+      traceHeight: height,
+    });
+    const subpaths = collectSubpaths(doc);
+    expect(subpaths).toHaveLength(2);
+    for (const sub of subpaths) {
+      expect(sub.closed).toBe(false);
+      expect(sub.points.length).toBeGreaterThanOrEqual(2);
+    }
+    const xs = subpaths.map((sub) => sub.points[0].x).sort((a, b) => a - b);
+    expect(xs[0]).toBeCloseTo(58, 1);
+    expect(xs[1]).toBeCloseTo(60, 1);
+  });
+});
+
+/* ------------------------------------------------------------------ */
 /*  suppressAntialiasFringe при суперсемплинге 2×                      */
 /* ------------------------------------------------------------------ */
 
