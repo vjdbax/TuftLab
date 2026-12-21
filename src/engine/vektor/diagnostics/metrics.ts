@@ -6,11 +6,12 @@
  */
 import type {
   AnchorPoint,
+  Point2D,
   VectorDocument,
   VectorPath,
   VectorSubpath,
 } from '../types';
-import { evaluateCubicBezier, pointInPolygon } from '../geometry';
+import { evaluateCubicBezier, pointInPolygon, polygonSignedArea } from '../geometry';
 import type {
   BBox,
   ColorDroppedCluster,
@@ -270,22 +271,198 @@ function isFinitePoint(p: AnchorPoint): boolean {
   );
 }
 
-/** Канонический ключ subpath для поиска полных дубликатов (округление 1 px). */
-export function canonicalSubpathKey(subpath: VectorSubpath): string {
-  const pts = subpath.points.map((p) => {
-    const x = Math.round(p.x);
-    const y = Math.round(p.y);
-    return `${Number.isFinite(x) ? x : 'NaN'},${Number.isFinite(y) ? y : 'NaN'}`;
-  });
-  if (subpath.closed && pts.length > 1) {
-    let minIdx = 0;
-    for (let i = 1; i < pts.length; i++) {
-      if (pts[i] < pts[minIdx]) minIdx = i;
-    }
-    const rotated = pts.slice(minIdx).concat(pts.slice(0, minIdx));
-    return `c:${rotated.join(';')}`;
+/* ------------------------------------------------------------------ */
+/*  Дубликаты subpath'ов (TASK 008.1)                                  */
+/* ------------------------------------------------------------------ */
+
+/** Допуск точного сравнения геометрии (anchors + handles), px. */
+export const EXACT_DUPLICATE_EPSILON_PX = 1e-6;
+/** Допуск приблизительного совпадения anchors, px (handles не учитываются). */
+export const APPROX_DUPLICATE_TOLERANCE_PX = 1;
+
+/** Предварительные (инвариантные к сдвигу/направлению) данные subpath'а. */
+interface SubpathGeometry {
+  closed: boolean;
+  count: number;
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+}
+
+/**
+ * Собирает геометрию для кандидата в дубликаты.
+ * null — если слишком мало точек или есть не-числовые координаты
+ * (такие subpath'ы исключаются из сравнения).
+ */
+function measureSubpathGeometry(subpath: VectorSubpath): SubpathGeometry | null {
+  const pts = subpath.points;
+  if (pts.length < 2) return null;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const p of pts) {
+    if (!isFinitePoint(p)) return null;
+    if (p.x < minX) minX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y > maxY) maxY = p.y;
   }
-  return `o:${pts.join(';')}`;
+  return { closed: subpath.closed, count: pts.length, minX, minY, maxX, maxY };
+}
+
+/** Один проход выравнивания: a[i] ↔ b[(i+rotation) mod n], reversed — обратный обход. */
+function alignmentMatches(
+  a: readonly AnchorPoint[],
+  b: readonly AnchorPoint[],
+  rotation: number,
+  reversed: boolean,
+  compare: (pa: AnchorPoint, pb: AnchorPoint, swapped: boolean) => boolean
+): boolean {
+  const n = a.length;
+  for (let i = 0; i < n; i++) {
+    const idx = (i + rotation) % n;
+    const j = reversed ? n - 1 - idx : idx;
+    if (!compare(a[i], b[j], reversed)) return false;
+  }
+  return true;
+}
+
+/**
+ * Перебирает все допустимые выравнивания двух контуров одинаковой длины:
+ * циклический сдвиг (только замкнутые) × два направления обхода.
+ * При обратном направлении handles инвертируются (handleIn ↔ handleOut).
+ */
+function anyAlignmentMatches(
+  a: readonly AnchorPoint[],
+  b: readonly AnchorPoint[],
+  closed: boolean,
+  compare: (pa: AnchorPoint, pb: AnchorPoint, swapped: boolean) => boolean
+): boolean {
+  const n = a.length;
+  if (closed) {
+    for (let k = 0; k < n; k++) {
+      if (alignmentMatches(a, b, k, false, compare)) return true;
+    }
+    for (let k = 0; k < n; k++) {
+      if (alignmentMatches(a, b, k, true, compare)) return true;
+    }
+  } else {
+    if (alignmentMatches(a, b, 0, false, compare)) return true;
+    if (alignmentMatches(a, b, 0, true, compare)) return true;
+  }
+  return false;
+}
+
+/** Сравнение полной геометрии: anchor + handleIn + handleOut (с инверсией при reversed). */
+function exactAnchorCompare(
+  pa: AnchorPoint,
+  pb: AnchorPoint,
+  swapped: boolean
+): boolean {
+  const eps = EXACT_DUPLICATE_EPSILON_PX;
+  if (Math.abs(pa.x - pb.x) > eps || Math.abs(pa.y - pb.y) > eps) return false;
+  const bIn = swapped ? pb.handleOut : pb.handleIn;
+  const bOut = swapped ? pb.handleIn : pb.handleOut;
+  return (
+    Math.abs(pa.handleIn.x - bIn.x) <= eps &&
+    Math.abs(pa.handleIn.y - bIn.y) <= eps &&
+    Math.abs(pa.handleOut.x - bOut.x) <= eps &&
+    Math.abs(pa.handleOut.y - bOut.y) <= eps
+  );
+}
+
+/** Сравнение только координат anchors (handles игнорируются). */
+function approxAnchorCompare(
+  pa: AnchorPoint,
+  pb: AnchorPoint,
+  _swapped: boolean
+): boolean {
+  const eps = APPROX_DUPLICATE_TOLERANCE_PX;
+  return Math.abs(pa.x - pb.x) <= eps && Math.abs(pa.y - pb.y) <= eps;
+}
+
+/**
+ * Необходимое условие совпадения в пределах eps: bbox одного контура
+ * лежит в пределах eps от bbox другого (инвариантно к сдвигу и направлению).
+ */
+function bboxWithin(a: SubpathGeometry, b: SubpathGeometry, eps: number): boolean {
+  return (
+    a.minX >= b.minX - eps &&
+    a.maxX <= b.maxX + eps &&
+    a.minY >= b.minY - eps &&
+    a.maxY <= b.maxY + eps
+  );
+}
+
+/** Точное геометрическое совпадение (все выравнивания, handles учитываются). */
+function subpathsExactlyEqual(
+  a: VectorSubpath,
+  b: VectorSubpath,
+  ga: SubpathGeometry,
+  gb: SubpathGeometry
+): boolean {
+  if (ga.closed !== gb.closed || ga.count !== gb.count) return false;
+  if (!bboxWithin(ga, gb, EXACT_DUPLICATE_EPSILON_PX)) return false;
+  return anyAlignmentMatches(a.points, b.points, ga.closed, exactAnchorCompare);
+}
+
+/** Приблизительное совпадение: anchors в пределах 1 px, handles не учитываются. */
+function subpathsApproximatelyEqual(
+  a: VectorSubpath,
+  b: VectorSubpath,
+  ga: SubpathGeometry,
+  gb: SubpathGeometry
+): boolean {
+  if (ga.closed !== gb.closed || ga.count !== gb.count) return false;
+  if (!bboxWithin(ga, gb, APPROX_DUPLICATE_TOLERANCE_PX)) return false;
+  return anyAlignmentMatches(a.points, b.points, ga.closed, approxAnchorCompare);
+}
+
+interface DuplicateGroups {
+  /** Ключ: замкнутость + число точек → все встреченные кандидаты (в порядке документа). */
+  groups: Map<string, { subpath: VectorSubpath; geom: SubpathGeometry }[]>;
+  exact: number;
+  approximate: number;
+}
+
+function createDuplicateGroups(): DuplicateGroups {
+  return { groups: new Map(), exact: 0, approximate: 0 };
+}
+
+/**
+ * Классифицирует subpath относительно всех ранее встреченных кандидатов
+ * той же группы: точный дубликат → exact, иначе совпадение anchors в 1 px
+ * → approximate, иначе — новый кандидат. Возвращает 'exact' | 'approx' | null.
+ */
+function classifyDuplicate(
+  groups: DuplicateGroups,
+  subpath: VectorSubpath,
+  geom: SubpathGeometry
+): 'exact' | 'approx' | null {
+  const key = `${geom.closed ? 'c' : 'o'}:${geom.count}`;
+  const seen = groups.groups.get(key);
+  if (!seen) {
+    groups.groups.set(key, [{ subpath, geom }]);
+    return null;
+  }
+  for (const prev of seen) {
+    if (subpathsExactlyEqual(subpath, prev.subpath, geom, prev.geom)) {
+      groups.exact++;
+      seen.push({ subpath, geom });
+      return 'exact';
+    }
+  }
+  for (const prev of seen) {
+    if (subpathsApproximatelyEqual(subpath, prev.subpath, geom, prev.geom)) {
+      groups.approximate++;
+      seen.push({ subpath, geom });
+      return 'approx';
+    }
+  }
+  seen.push({ subpath, geom });
+  return null;
 }
 
 function measureSubpathAnomalies(
@@ -345,8 +522,7 @@ export function computeDocumentMetrics(doc: VectorDocument): DocumentMetrics {
   let shortContourCount = 0;
   const nodesPerSubpath: number[] = [];
   const lengths: number[] = [];
-  const seenKeys = new Set<string>();
-  let duplicateSubpaths = 0;
+  const duplicateGroups = createDuplicateGroups();
   let bbox: BBox | null = null;
 
   for (const path of paths) {
@@ -364,11 +540,8 @@ export function computeDocumentMetrics(doc: VectorDocument): DocumentMetrics {
 
       measureSubpathAnomalies(subpath, anomalies);
 
-      if (pts.length > 0) {
-        const key = canonicalSubpathKey(subpath);
-        if (seenKeys.has(key)) duplicateSubpaths++;
-        else seenKeys.add(key);
-      }
+      const geom = measureSubpathGeometry(subpath);
+      if (geom) classifyDuplicate(duplicateGroups, subpath, geom);
 
       if (pts.length >= 2) {
         const poly = discretizeSubpath(subpath);
@@ -404,7 +577,8 @@ export function computeDocumentMetrics(doc: VectorDocument): DocumentMetrics {
     lengthHistogram: buildLengthHistogram(lengths),
     bbox,
     anomalies,
-    duplicateSubpaths,
+    exactDuplicateSubpaths: duplicateGroups.exact,
+    approximateDuplicateSubpaths: duplicateGroups.approximate,
   };
 }
 
@@ -535,25 +709,74 @@ function pathHasValidGeometry(path: VectorPath): boolean {
   return false;
 }
 
-function countHoleSubpaths(path: VectorPath): number {
-  const closed = path.subpaths.filter((s) => s.closed && s.points.length >= 3);
-  if (closed.length < 2) return 0;
-  let holes = 0;
-  for (let i = 0; i < closed.length; i++) {
-    const inner = closed[i];
-    if (!Number.isFinite(inner.points[0].x) || !Number.isFinite(inner.points[0].y)) {
-      continue;
-    }
-    for (let j = 0; j < closed.length; j++) {
-      if (i === j) continue;
-      const outer = closed[j];
-      if (pointInPolygon(inner.points[0], outer.points)) {
-        holes++;
+/**
+ * Иерархия вложенности замкнутых колец одного VectorPath (even-odd).
+ *
+ * Валидность: ≥3 точек, все координаты конечны, площадь контура ≠ 0.
+ * Непосредственный родитель — содержащее кольцо с минимальной площадью;
+ * глубина = глубина родителя + 1. Классификация: глубина 0 — внешний
+ * контур, нечётная глубина — отверстие, чётная ≥ 2 — внутренний остров.
+ * Открытые и вырожденные кольца исключены; непересекающиеся кольца
+ * независимы (их точки-представители не попадают внутрь друг друга).
+ */
+function classifyPathNesting(path: VectorPath): {
+  holes: number;
+  externals: number;
+  islands: number;
+  maxDepth: number;
+} {
+  interface Ring {
+    points: Point2D[];
+    area: number;
+    depth: number;
+  }
+  const rings: Ring[] = [];
+  for (const subpath of path.subpaths) {
+    if (!subpath.closed || subpath.points.length < 3) continue;
+    let finite = true;
+    for (const p of subpath.points) {
+      if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) {
+        finite = false;
         break;
       }
     }
+    if (!finite) continue;
+    const points = subpath.points.map((p) => ({ x: p.x, y: p.y }));
+    const area = polygonSignedArea(points);
+    if (area === 0) continue;
+    rings.push({ points, area: Math.abs(area), depth: 0 });
   }
-  return holes;
+
+  let holes = 0;
+  let externals = 0;
+  let islands = 0;
+  let maxDepth = 0;
+
+  // Глубина вычисляется в порядке убывания площади, чтобы родитель
+  // (кольцо бо́льшей площади) уже имел свою глубину.
+  const byArea = [...rings].sort((a, b) => b.area - a.area);
+  for (let i = 0; i < byArea.length; i++) {
+    const child = byArea[i];
+    let parentArea = Infinity;
+    let parentDepth = -1;
+    for (let j = 0; j < byArea.length; j++) {
+      if (i === j) continue;
+      const other = byArea[j];
+      if (other.area <= child.area) continue;
+      if (!pointInPolygon(child.points[0], other.points)) continue;
+      if (other.area < parentArea) {
+        parentArea = other.area;
+        parentDepth = other.depth;
+      }
+    }
+    child.depth = parentDepth + 1;
+    if (child.depth > maxDepth) maxDepth = child.depth;
+    if (child.depth === 0) externals++;
+    else if (child.depth % 2 === 1) holes++;
+    else islands++;
+  }
+
+  return { holes, externals, islands, maxDepth };
 }
 
 export function computeLayerTopologyMetrics(
@@ -566,6 +789,10 @@ export function computeLayerTopologyMetrics(
   let pathCount = 0;
   let subpathCount = 0;
   let holeSubpathCount = 0;
+  let externalContourCount = 0;
+  let internalIslandCount = 0;
+  let nestedSubpathCount = 0;
+  let maxNestingDepth = 0;
 
   for (const layer of doc.layers) {
     if (!HEX_COLOR_RE.test(layer.color)) invalidColorLayerCount++;
@@ -577,7 +804,12 @@ export function computeLayerTopologyMetrics(
     for (const path of layer.paths) {
       pathCount++;
       subpathCount += path.subpaths.length;
-      holeSubpathCount += countHoleSubpaths(path);
+      const nesting = classifyPathNesting(path);
+      holeSubpathCount += nesting.holes;
+      externalContourCount += nesting.externals;
+      internalIslandCount += nesting.islands;
+      nestedSubpathCount += nesting.holes + nesting.islands;
+      if (nesting.maxDepth > maxNestingDepth) maxNestingDepth = nesting.maxDepth;
       if (pathHasValidGeometry(path)) anyValid = true;
     }
     if (!anyValid) invalidGeometryLayerCount++;
@@ -590,6 +822,10 @@ export function computeLayerTopologyMetrics(
     pathCount,
     subpathCount,
     holeSubpathCount,
+    externalContourCount,
+    internalIslandCount,
+    nestedSubpathCount,
+    maxNestingDepth,
     disconnectedComponentCount,
     invalidColorLayerCount,
   };

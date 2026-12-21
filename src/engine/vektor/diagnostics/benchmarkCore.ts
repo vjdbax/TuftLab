@@ -69,7 +69,8 @@ export interface BenchmarkCaseResult {
 }
 
 export interface BenchmarkReport {
-  version: 1;
+  /** Версия формата: 2 — точные дубликаты + классификация вложенности (TASK 008.1). */
+  version: 2;
   startedAtIso: string;
   durationMs: number;
   environment: BenchmarkEnvironment;
@@ -242,7 +243,7 @@ export function runBenchmarkSuite(
   }
 
   return {
-    version: 1,
+    version: 2,
     startedAtIso,
     durationMs: round2(now() - suiteStart),
     environment: options.environment ?? detectEnvironment(),

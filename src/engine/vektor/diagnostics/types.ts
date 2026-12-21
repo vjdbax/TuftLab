@@ -190,8 +190,23 @@ export interface DocumentMetrics {
   lengthHistogram: number[];
   bbox: BBox | null;
   anomalies: GeometryAnomalies;
-  /** Полные дубликаты subpath'ов (канонический ключ, округление 1 px). */
-  duplicateSubpaths: number;
+  /**
+   * Геометрически точные дубликаты subpath'ов: совпадают координаты
+   * anchors, handleIn/handleOut (допуск EXACT_DUPLICATE_EPSILON_PX),
+   * замкнутость; для замкнутых учитывается циклический сдвиг начала и
+   * обратное направление обхода (с перестановкой handles). Каждый subpath
+   * сравнивается с ранее принятыми представителями своей группы
+   * (замкнутость + число точек); точный дубликат имеет приоритет над
+   * приблизительным.
+   */
+  exactDuplicateSubpaths: number;
+  /**
+   * Возможные близкие дубликаты: anchors совпадают в пределах
+   * APPROX_DUPLICATE_TOLERANCE_PX (1 px) при некотором сдвиге/направлении,
+   * handles НЕ сравниваются; точные дубликаты сюда не попадают.
+   * Оценочный показатель близости, а не геометрическая идентичность.
+   */
+  approximateDuplicateSubpaths: number;
 }
 
 /** Метрики цветов. */
@@ -254,8 +269,27 @@ export interface LayerTopologyMetrics {
   invalidGeometryLayerCount: number;
   pathCount: number;
   subpathCount: number;
-  /** Замкнутые subpath'ы, лежащие внутри другого subpath того же path (отверстия). */
+  /**
+   * Отверстия: валидные замкнутые кольца НЕЧЁТНОЙ глубины вложенности
+   * внутри одного VectorPath (even-odd). Открытые и вырожденные/невалидные
+   * кольца исключены; родитель — непосредственно содержащее кольцо
+   * минимальной площади.
+   */
   holeSubpathCount: number;
+  /**
+   * Внешние контуры: валидные замкнутые кольца глубины 0
+   * (нет содержащего кольца в том же path).
+   */
+  externalContourCount: number;
+  /**
+   * Внутренние островки: валидные замкнутые кольца ЧЁТНОЙ глубины ≥ 2
+   * (остров внутри отверстия и т.п.).
+   */
+  internalIslandCount: number;
+  /** Все вложенные кольца (глубина ≥ 1) = отверстия + внутренние островки. */
+  nestedSubpathCount: number;
+  /** Максимальная глубина вложенности колец в пределах одного path (0 = без вложенности). */
+  maxNestingDepth: number;
   /** Связных компонент по colorMap (рабочий растр). */
   disconnectedComponentCount: number;
   /** Слои с пустым цветом/невалидным hex. */

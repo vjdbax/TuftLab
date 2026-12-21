@@ -396,7 +396,8 @@ describe('Диагностика векторизации (TASK 008)', () => {
     expect(metrics.anomalies.nonFiniteCoordinates).toBeGreaterThanOrEqual(1);
     expect(metrics.anomalies.duplicateConsecutivePoints).toBeGreaterThanOrEqual(1);
     expect(metrics.anomalies.zeroLengthSegments).toBeGreaterThanOrEqual(1);
-    expect(metrics.duplicateSubpaths).toBe(1);
+    expect(metrics.exactDuplicateSubpaths).toBe(1);
+    expect(metrics.approximateDuplicateSubpaths).toBe(0);
 
     const topology = computeLayerTopologyMetrics(doc, 0);
     expect(topology.emptyLayerCount).toBe(1);
@@ -438,7 +439,7 @@ describe('Диагностика векторизации (TASK 008)', () => {
     expect(report.cases[1].report).toBeUndefined();
     expect(report.cases[2].ok).toBe(true);
     expect(report.cases[2].report).toBeDefined();
-    expect(report.version).toBe(1);
+    expect(report.version).toBe(2);
     expect(report.settings).toBeDefined();
   });
 
@@ -487,6 +488,271 @@ describe('Диагностика векторизации (TASK 008)', () => {
       expect(image.width).toBeGreaterThan(0);
       expect(image.height).toBeGreaterThan(0);
     }
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/*  TASK 008.1: точность метрик дубликатов и вложенности               */
+/* ------------------------------------------------------------------ */
+
+/** Anchor с заданными handles (по умолчанию — «линия», handles = точка). */
+function anchorWith(
+  x: number,
+  y: number,
+  inOff: [number, number] = [0, 0],
+  outOff: [number, number] = [0, 0]
+) {
+  return {
+    x,
+    y,
+    handleIn: { x: x + inOff[0], y: y + inOff[1] },
+    handleOut: { x: x + outOff[0], y: y + outOff[1] },
+    type: 'corner' as const,
+  };
+}
+
+function subpath(points: ReturnType<typeof anchor>[], closed: boolean): VectorSubpath {
+  return { id: `s${Math.random().toString(36).slice(2)}`, points, closed };
+}
+
+function docOf(subpaths: VectorSubpath[]): VectorDocument {
+  const path: VectorPath = {
+    id: 'p0',
+    name: 'p',
+    subpaths,
+    fill: '#000000',
+    stroke: 'none',
+    strokeWidth: 0,
+    opacity: 1,
+  };
+  const layer: VectorLayer = {
+    id: 'l0',
+    name: 'l',
+    color: '#000000',
+    visible: true,
+    locked: false,
+    opacity: 1,
+    paths: [path],
+  };
+  return {
+    id: 'd0',
+    name: 'doc',
+    width: 100,
+    height: 100,
+    layers: [layer],
+  };
+}
+
+describe('TASK 008.1: дубликаты subpath', () => {
+  const square = (s: number, ox = 0, oy = 0): ReturnType<typeof anchor>[] => [
+    anchorWith(ox, oy),
+    anchorWith(ox + s, oy),
+    anchorWith(ox + s, oy + s),
+    anchorWith(ox, oy + s),
+  ];
+  const openLine = (): ReturnType<typeof anchor>[] => [
+    anchorWith(0, 0),
+    anchorWith(10, 0),
+    anchorWith(10, 10),
+  ];
+
+  it('1. Одинаковые открытые subpaths — exact duplicate', () => {
+    const doc = docOf([subpath(openLine(), false), subpath(openLine(), false)]);
+    const m = computeDocumentMetrics(doc);
+    expect(m.exactDuplicateSubpaths).toBe(1);
+    expect(m.approximateDuplicateSubpaths).toBe(0);
+  });
+
+  it('2. Одинаковые замкнутые subpaths — exact duplicate', () => {
+    const doc = docOf([subpath(square(20), true), subpath(square(20), true)]);
+    const m = computeDocumentMetrics(doc);
+    expect(m.exactDuplicateSubpaths).toBe(1);
+    expect(m.approximateDuplicateSubpaths).toBe(0);
+  });
+
+  it('3. Замкнутый контур с другим начальным anchor — exact duplicate (циклический сдвиг)', () => {
+    const shifted = [square(20)[1], square(20)[2], square(20)[3], square(20)[0]];
+    const doc = docOf([subpath(square(20), true), subpath(shifted, true)]);
+    const m = computeDocumentMetrics(doc);
+    expect(m.exactDuplicateSubpaths).toBe(1);
+    expect(m.approximateDuplicateSubpaths).toBe(0);
+  });
+
+  it('4. Обратное направление обхода — exact duplicate (handles переставлены)', () => {
+    // Прямоугольник с асимметричными handles: обход против часовой стрелки.
+    const cw = [
+      anchorWith(0, 0, [0, 0], [5, 0]),
+      anchorWith(20, 0, [0, 0], [0, 5]),
+      anchorWith(20, 10, [0, 0], [-5, 0]),
+      anchorWith(0, 10, [0, 0], [0, -5]),
+    ];
+    // Геометрически корректный обратный обход: порядок точек разворачивается,
+    // а у каждого anchor handleIn ↔ handleOut (инверсия касательных).
+    const ccw = [cw[0], cw[3], cw[2], cw[1]].map((p) => ({
+      ...p,
+      handleIn: p.handleOut,
+      handleOut: p.handleIn,
+    }));
+    const doc = docOf([subpath(cw, true), subpath(ccw, true)]);
+    const m = computeDocumentMetrics(doc);
+    expect(m.exactDuplicateSubpaths).toBe(1);
+  });
+
+  it('5. Одинаковые anchors, но разные handles — НЕ exact duplicate', () => {
+    const straight = square(20).map((p) => ({ ...p }));
+    const curved = square(20).map((p, i) =>
+      i === 0 ? anchorWith(p.x, p.y, [0, 0], [8, 0]) : { ...p }
+    );
+    const doc = docOf([subpath(straight, true), subpath(curved, true)]);
+    const m = computeDocumentMetrics(doc);
+    expect(m.exactDuplicateSubpaths).toBe(0);
+    // Handles не учитываются в approximate — anchors совпадают в 1 px.
+    expect(m.approximateDuplicateSubpaths).toBe(1);
+  });
+
+  it('6. Разные координаты, совпадающие после округления — НЕ exact duplicate', () => {
+    const a = [anchorWith(1.4, 1.4), anchorWith(10.4, 1.4), anchorWith(10.4, 10.4)];
+    const b = [anchorWith(1.6, 1.6), anchorWith(10.6, 1.6), anchorWith(10.6, 10.6)];
+    const doc = docOf([subpath(a, false), subpath(b, false)]);
+    const m = computeDocumentMetrics(doc);
+    expect(m.exactDuplicateSubpaths).toBe(0);
+    // Близкие координаты (Δ ≤ 1 px) фиксируются приблизительной метрикой.
+    expect(m.approximateDuplicateSubpaths).toBe(1);
+  });
+
+  it('7. Два близких, но разных контура — approximate, не exact', () => {
+    const a = square(20);
+    const b = square(20, 0.5, 0.5); // сдвиг 0.5 px
+    const doc = docOf([subpath(a, true), subpath(b, true)]);
+    const m = computeDocumentMetrics(doc);
+    expect(m.exactDuplicateSubpaths).toBe(0);
+    expect(m.approximateDuplicateSubpaths).toBe(1);
+  });
+
+  it('Разная замкнутость и разное число точек не считаются дубликатами', () => {
+    const doc = docOf([
+      subpath(square(20), true),
+      subpath([...square(20), anchorWith(5, 5)], true), // +1 точка
+      subpath(openLine(), false),
+      subpath(openLine(), false),
+    ]);
+    const m = computeDocumentMetrics(doc);
+    expect(m.exactDuplicateSubpaths).toBe(1); // только открытая пара
+  });
+});
+
+describe('TASK 008.1: вложенность контуров (отверстия/островки)', () => {
+  const ring = (size: number, ox = 0, oy = 0): ReturnType<typeof anchor>[] => [
+    anchorWith(ox, oy),
+    anchorWith(ox + size, oy),
+    anchorWith(ox + size, oy + size),
+    anchorWith(ox, oy + size),
+  ];
+
+  it('1. Один внешний контур — 0 отверстий', () => {
+    const m = computeLayerTopologyMetrics(docOf([subpath(ring(50), true)]), 0);
+    expect(m.holeSubpathCount).toBe(0);
+    expect(m.externalContourCount).toBe(1);
+    expect(m.internalIslandCount).toBe(0);
+    expect(m.nestedSubpathCount).toBe(0);
+    expect(m.maxNestingDepth).toBe(0);
+  });
+
+  it('2. Внешний контур + одно отверстие — одно отверстие', () => {
+    const m = computeLayerTopologyMetrics(
+      docOf([subpath(ring(50), true), subpath(ring(10, 20, 20), true)]),
+      0
+    );
+    expect(m.holeSubpathCount).toBe(1);
+    expect(m.externalContourCount).toBe(1);
+    expect(m.internalIslandCount).toBe(0);
+    expect(m.nestedSubpathCount).toBe(1);
+    expect(m.maxNestingDepth).toBe(1);
+  });
+
+  it('3. Внешний + отверстие + остров — 1 отверстие и 1 остров', () => {
+    const m = computeLayerTopologyMetrics(
+      docOf([
+        subpath(ring(80), true),
+        subpath(ring(40, 20, 20), true),
+        subpath(ring(10, 30, 30), true),
+      ]),
+      0
+    );
+    expect(m.holeSubpathCount).toBe(1);
+    expect(m.internalIslandCount).toBe(1);
+    expect(m.externalContourCount).toBe(1);
+    expect(m.nestedSubpathCount).toBe(2);
+    expect(m.maxNestingDepth).toBe(2);
+  });
+
+  it('4. Два независимых внешних контура — 0 отверстий', () => {
+    const m = computeLayerTopologyMetrics(
+      docOf([subpath(ring(30), true), subpath(ring(30, 60, 60), true)]),
+      0
+    );
+    expect(m.holeSubpathCount).toBe(0);
+    expect(m.externalContourCount).toBe(2);
+    expect(m.nestedSubpathCount).toBe(0);
+  });
+
+  it('5. Несколько отверстий в одном внешнем контуре', () => {
+    const m = computeLayerTopologyMetrics(
+      docOf([
+        subpath(ring(90), true),
+        subpath(ring(15, 10, 10), true),
+        subpath(ring(15, 60, 10), true),
+        subpath(ring(15, 10, 60), true),
+      ]),
+      0
+    );
+    expect(m.holeSubpathCount).toBe(3);
+    expect(m.externalContourCount).toBe(1);
+    expect(m.internalIslandCount).toBe(0);
+    expect(m.maxNestingDepth).toBe(1);
+  });
+
+  it('6. Открытые subpaths не участвуют в классификации', () => {
+    const m = computeLayerTopologyMetrics(
+      docOf([subpath(ring(50), true), subpath(ring(10, 20, 20), false)]),
+      0
+    );
+    expect(m.holeSubpathCount).toBe(0);
+    expect(m.externalContourCount).toBe(1);
+    expect(m.nestedSubpathCount).toBe(0);
+  });
+
+  it('7. Вырожденные/невалидные контуры не участвуют', () => {
+    const degenerate = subpath([anchorWith(5, 5), anchorWith(15, 5)], true); // 2 точки
+    const zeroArea = subpath([anchorWith(0, 0), anchorWith(10, 0), anchorWith(20, 0)], true);
+    const nanRing = subpath(
+      [
+        anchorWith(1, 1),
+        { ...anchorWith(2, 1), x: NaN, handleIn: { x: NaN, y: 1 }, handleOut: { x: NaN, y: 1 } },
+        anchorWith(2, 2),
+      ],
+      true
+    );
+    const m = computeLayerTopologyMetrics(
+      docOf([subpath(ring(50), true), degenerate, zeroArea, nanRing]),
+      0
+    );
+    expect(m.holeSubpathCount).toBe(0);
+    expect(m.externalContourCount).toBe(1);
+    expect(m.nestedSubpathCount).toBe(0);
+  });
+
+  it('8. Вложенные контуры с разными направлениями обхода', () => {
+    const outerCW = ring(80);
+    const holeCCW = [ring(30, 25, 25)[0], ring(30, 25, 25)[3], ring(30, 25, 25)[2], ring(30, 25, 25)[1]];
+    const islandCW = ring(10, 35, 35);
+    const m = computeLayerTopologyMetrics(
+      docOf([subpath(outerCW, true), subpath(holeCCW, true), subpath(islandCW, true)]),
+      0
+    );
+    expect(m.holeSubpathCount).toBe(1);
+    expect(m.internalIslandCount).toBe(1);
+    expect(m.maxNestingDepth).toBe(2);
   });
 });
 
