@@ -1,0 +1,412 @@
+/**
+ * Тесты оптимизации polyline bridging (TASK 010).
+ *
+ * Помимо 10 обязательных сценариев, здесь лежит эталонная копия старого
+ * greedy-алгоритма (referenceBridgeNearbyPolylines) для побайтового сравнения
+ * результатов на случайных и стрессовых входах.
+ */
+import { describe, expect, it } from 'vitest';
+import { bridgeNearbyPolylines } from './thinDetails';
+import type { Point2D } from './types';
+
+/* ------------------------------------------------------------------ */
+/*  Эталонная (старая) реализация — копия до оптимизации TASK 010       */
+/* ------------------------------------------------------------------ */
+
+function referenceBridgeNearbyPolylines(chains: Point2D[][], maxGap: number): Point2D[][] {
+  if (chains.length <= 1) return chains;
+  const working = chains.map((c) => [...c]);
+
+  const endTangent = (pts: Point2D[], atEnd: boolean): Point2D => {
+    const n = pts.length;
+    if (n < 2) return { x: 1, y: 0 };
+    const i0 = atEnd ? Math.max(0, n - 4) : 0;
+    const i1 = atEnd ? n - 1 : Math.min(n - 1, 3);
+    const dx = pts[i1].x - pts[i0].x;
+    const dy = pts[i1].y - pts[i0].y;
+    const len = Math.hypot(dx, dy) || 1;
+    return atEnd ? { x: dx / len, y: dy / len } : { x: -dx / len, y: -dy / len };
+  };
+
+  let mergedAny = true;
+  while (mergedAny) {
+    mergedAny = false;
+    for (let i = 0; i < working.length && !mergedAny; i++) {
+      for (let j = i + 1; j < working.length && !mergedAny; j++) {
+        const a = working[i];
+        const b = working[j];
+        const endsA = [
+          { pt: a[0], atEnd: false },
+          { pt: a[a.length - 1], atEnd: true },
+        ];
+        const endsB = [
+          { pt: b[0], atEnd: false },
+          { pt: b[b.length - 1], atEnd: true },
+        ];
+
+        for (const ea of endsA) {
+          for (const eb of endsB) {
+            const dx = eb.pt.x - ea.pt.x;
+            const dy = eb.pt.y - ea.pt.y;
+            const dist = Math.hypot(dx, dy);
+            if (dist > maxGap || dist < 1e-4) continue;
+
+            const dirX = dx / dist;
+            const dirY = dy / dist;
+            const ta = endTangent(a, ea.atEnd);
+            const tb = endTangent(b, eb.atEnd);
+            const alignA = ta.x * dirX + ta.y * dirY;
+            const alignB = -(tb.x * dirX + tb.y * dirY);
+
+            if (alignA >= 0.65 && alignB >= 0.65) {
+              const first = ea.atEnd ? a : [...a].reverse();
+              const second = eb.atEnd ? [...b].reverse() : b;
+              working[i] = first.concat(second);
+              working.splice(j, 1);
+              mergedAny = true;
+              break;
+            }
+          }
+          if (mergedAny) break;
+        }
+      }
+    }
+  }
+
+  return working;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Вспомогательные построители                                        */
+/* ------------------------------------------------------------------ */
+
+/** Прямая цепочка из count равномерных точек от (x0,y0) к (x1,y1). */
+function straight(
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  count = 5
+): Point2D[] {
+  const pts: Point2D[] = [];
+  for (let i = 0; i < count; i++) {
+    const t = i / (count - 1);
+    pts.push({ x: x0 + (x1 - x0) * t, y: y0 + (y1 - y0) * t });
+  }
+  return pts;
+}
+
+function cloneChains(chains: Point2D[][]): Point2D[][] {
+  return chains.map((c) => c.map((p) => ({ x: p.x, y: p.y })));
+}
+
+function totalPoints(chains: Point2D[][]): number {
+  return chains.reduce((sum, c) => sum + c.length, 0);
+}
+
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/*  1–10: обязательные сценарии                                        */
+/* ------------------------------------------------------------------ */
+
+describe('bridgeNearbyPolylines (TASK 010)', () => {
+  it('1. Две коллинеарные цепочки с допустимым gap объединяются', () => {
+    const a = straight(0, 0, 10, 0);
+    const b = straight(12, 0, 22, 0);
+    const result = bridgeNearbyPolylines([a, b], 2.5);
+    expect(result).toHaveLength(1);
+    expect(result[0]).toHaveLength(10);
+    expect(result[0].slice(0, 5)).toEqual(a);
+    expect(result[0].slice(5)).toEqual(b);
+    expect(result).toEqual(referenceBridgeNearbyPolylines([a, b], 2.5));
+  });
+
+  it('2. Цепочки за пределами maxGap не объединяются', () => {
+    const a = straight(0, 0, 10, 0);
+    const b = straight(12.6, 0, 22.6, 0);
+    const result = bridgeNearbyPolylines([a, b], 2.5);
+    expect(result).toHaveLength(2);
+    expect(result).toEqual([a, b]);
+    expect(result).toEqual(referenceBridgeNearbyPolylines([a, b], 2.5));
+  });
+
+  it('3. Невыровненные цепочки не объединяются', () => {
+    const a = straight(0, 0, 10, 0);
+    const perpendicular = straight(12, 0, 12, 10);
+    expect(bridgeNearbyPolylines([a, perpendicular], 2.5)).toEqual([a, perpendicular]);
+
+    const theta = (50 * Math.PI) / 180;
+    const turned = straight(
+      12,
+      0,
+      12 + 10 * Math.cos(theta),
+      10 * Math.sin(theta)
+    );
+    expect(bridgeNearbyPolylines([a, turned], 2.5)).toHaveLength(2);
+    expect(bridgeNearbyPolylines([a, turned], 2.5)).toEqual(
+      referenceBridgeNearbyPolylines([a, turned], 2.5)
+    );
+  });
+
+  it('4. Обратная ориентация концов обрабатывается правильно', () => {
+    const ascending = straight(0, 0, 10, 0);
+    const bReversed = straight(22, 0, 12, 0);
+    const endToEnd = bridgeNearbyPolylines([ascending, bReversed], 2.5);
+    expect(endToEnd).toHaveLength(1);
+    expect(endToEnd[0]).toEqual([
+      ...straight(0, 0, 10, 0),
+      ...straight(12, 0, 22, 0),
+    ]);
+    expect(endToEnd).toEqual(referenceBridgeNearbyPolylines([ascending, bReversed], 2.5));
+
+    const aReversed = straight(10, 0, 0, 0);
+    const bNormal = straight(12, 0, 22, 0);
+    const startToStart = bridgeNearbyPolylines([aReversed, bNormal], 2.5);
+    expect(startToStart).toHaveLength(1);
+    expect(startToStart[0]).toEqual([
+      ...straight(0, 0, 10, 0),
+      ...straight(12, 0, 22, 0),
+    ]);
+    expect(startToStart).toEqual(
+      referenceBridgeNearbyPolylines([aReversed, bNormal], 2.5)
+    );
+  });
+
+  it('5. Несколько возможных кандидатов дают детерминированный результат', () => {
+    const a = straight(0, 0, 10, 0);
+    const b = straight(12, 0, 22, 0);
+    const c = straight(12.2, 0.2, 22.2, 0.2);
+    const firstRun = bridgeNearbyPolylines([a, b, c], 3);
+    const secondRun = bridgeNearbyPolylines([a, b, c], 3);
+
+    expect(secondRun).toEqual(firstRun);
+    expect(firstRun).toHaveLength(2);
+    expect(firstRun[0]).toHaveLength(10);
+    expect(firstRun[1]).toEqual(c);
+    expect(firstRun).toEqual(referenceBridgeNearbyPolylines([a, b, c], 3));
+
+    // Более ранний кандидат выбирается первым (B раньше C).
+    const cFirst = bridgeNearbyPolylines([a, c, b], 3);
+    expect(cFirst[0]).toEqual([...straight(0, 0, 10, 0), ...c]);
+  });
+
+  it('6. Перестановка входных цепочек не вызывает непредусмотренных изменений', () => {
+    const a = straight(0, 0, 10, 0);
+    const b = straight(12, 0, 22, 0);
+    const c = straight(24, 0, 34, 0);
+    const baselinePoints = totalPoints([a, b, c]);
+
+    const permutations: Point2D[][][] = [
+      [a, b, c],
+      [a, c, b],
+      [b, a, c],
+      [b, c, a],
+      [c, a, b],
+      [c, b, a],
+    ];
+    for (const input of permutations) {
+      const snapshot = cloneChains(input);
+      const result = bridgeNearbyPolylines(input, 2.5);
+      expect(result).toEqual(referenceBridgeNearbyPolylines(input, 2.5));
+      // Ни один входной массив/точка не мутирован.
+      expect(input).toEqual(snapshot);
+      // Конкатенация сохраняет все исходные точки и их координаты.
+      expect(totalPoints(result)).toBe(baselinePoints);
+      const flat = result.flat().map((p) => `${p.x},${p.y}`).sort();
+      const expected = snapshot.flat().map((p) => `${p.x},${p.y}`).sort();
+      expect(flat).toEqual(expected);
+    }
+  });
+
+  it('7. Пустой массив и одна цепочка', () => {
+    expect(bridgeNearbyPolylines([], 5)).toEqual([]);
+    const single = [straight(0, 0, 10, 0)];
+    const singleResult = bridgeNearbyPolylines(single, 5);
+    expect(singleResult).toEqual(single);
+    expect(singleResult).toHaveLength(1);
+    expect(bridgeNearbyPolylines([single[0]], 0)).toEqual(single);
+    expect(referenceBridgeNearbyPolylines([], 5)).toEqual([]);
+  });
+
+  it('8. Несколько последовательных слияний', () => {
+    const a = straight(0, 0, 10, 0);
+    const b = straight(12, 0, 22, 0);
+    const c = straight(24, 0, 34, 0);
+    const result = bridgeNearbyPolylines([a, b, c], 2.5);
+    expect(result).toHaveLength(1);
+    expect(result[0]).toHaveLength(15);
+    expect(result[0]).toEqual([
+      ...straight(0, 0, 10, 0),
+      ...straight(12, 0, 22, 0),
+      ...straight(24, 0, 34, 0),
+    ]);
+    expect(result).toEqual(referenceBridgeNearbyPolylines([a, b, c], 2.5));
+
+    // A–B не подходит по gap, B–C сливаются: порядок и состав сохраняются.
+    const far = straight(0, 0, 10, 0);
+    const mid = straight(13, 0, 23, 0);
+    const near = straight(25, 0, 35, 0);
+    const partial = bridgeNearbyPolylines([far, mid, near], 2.5);
+    expect(partial).toHaveLength(2);
+    expect(partial[0]).toEqual(far);
+    expect(partial[1]).toEqual([...mid, ...near]);
+    expect(partial).toEqual(referenceBridgeNearbyPolylines([far, mid, near], 2.5));
+  });
+
+  it('9. Несколько пространственно удалённых кластеров', () => {
+    const chains: Point2D[][] = [];
+    for (const baseX of [0, 100, 200]) {
+      chains.push(straight(baseX, 0, baseX + 10, 0));
+      chains.push(straight(baseX + 12, 0, baseX + 22, 0));
+      chains.push(straight(baseX + 24, 0, baseX + 34, 0));
+    }
+    const result = bridgeNearbyPolylines(chains, 2.5);
+    expect(result).toHaveLength(3);
+    for (let i = 0; i < 3; i++) {
+      expect(result[i]).toHaveLength(15);
+      expect(result[i][0].x).toBe(i * 100);
+      expect(result[i][14].x).toBe(i * 100 + 34);
+    }
+    expect(result).toEqual(referenceBridgeNearbyPolylines(chains, 2.5));
+  });
+
+  it('10. Пограничные случаи около maxGap и alignment threshold', () => {
+    const a = straight(0, 0, 10, 0);
+
+    // dist === maxGap — допустимо (строгое > отсекает только большие).
+    const exact = straight(12.5, 0, 22.5, 0);
+    expect(bridgeNearbyPolylines([a, exact], 2.5)).toHaveLength(1);
+
+    // dist чуть больше maxGap — не объединяется.
+    const over = straight(12.500001, 0, 22.500001, 0);
+    expect(bridgeNearbyPolylines([a, over], 2.5)).toHaveLength(2);
+
+    // dist < 1e-4 (включая совпадающие концы) — не объединяется.
+    const tooClose = straight(10 + 5e-5, 0, 20 + 5e-5, 0);
+    expect(bridgeNearbyPolylines([a, tooClose], 2.5)).toHaveLength(2);
+    const coincident = straight(10, 0, 20, 0);
+    expect(bridgeNearbyPolylines([a, coincident], 2.5)).toHaveLength(2);
+
+    // alignment: cos(49°) ≈ 0.656 > 0.65 — объединяется; cos(50°) ≈ 0.643 — нет.
+    const makeAngled = (deg: number): Point2D[] => {
+      const theta = (deg * Math.PI) / 180;
+      const ux = Math.cos(theta);
+      const uy = Math.sin(theta);
+      const pts: Point2D[] = [];
+      for (let i = 0; i < 5; i++) pts.push({ x: 12 + ux * i, y: uy * i });
+      return pts;
+    };
+    expect(bridgeNearbyPolylines([a, makeAngled(49)], 2.5)).toHaveLength(1);
+    expect(bridgeNearbyPolylines([a, makeAngled(50)], 2.5)).toHaveLength(2);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/*  Эквивалентность старой и новой реализаций                         */
+/* ------------------------------------------------------------------ */
+
+describe('bridgeNearbyPolylines: эквивалентность старой реализации', () => {
+  function makeRandomChains(
+    rand: () => number,
+    chainCount: number,
+    maxGap: number
+  ): Point2D[][] {
+    const clusters = 2 + Math.floor(rand() * 3);
+    const centers: Array<{ x: number; y: number }> = [];
+    for (let i = 0; i < clusters; i++) {
+      centers.push({ x: rand() * 40, y: rand() * 40 });
+    }
+    const chains: Point2D[][] = [];
+    for (let i = 0; i < chainCount; i++) {
+      const center = centers[Math.floor(rand() * centers.length)];
+      const angle = rand() * Math.PI * 2;
+      const step = 0.5 + rand() * 1.8;
+      const pointCount = 2 + Math.floor(rand() * 4);
+      const pts: Point2D[] = [];
+      let x = center.x + (rand() - 0.5) * maxGap * 2;
+      let y = center.y + (rand() - 0.5) * maxGap * 2;
+      for (let k = 0; k < pointCount; k++) {
+        pts.push({ x, y });
+        x += Math.cos(angle) * step;
+        y += Math.sin(angle) * step;
+      }
+      if (rand() < 0.5) pts.reverse();
+      chains.push(pts);
+    }
+    return chains;
+  }
+
+  it('Случайные наборы цепочек: новый результат совпадает со старым', () => {
+    const rand = mulberry32(0x010010);
+    for (let caseIndex = 0; caseIndex < 60; caseIndex++) {
+      const maxGap = 1.5 + rand() * 3.5;
+      const chainCount = 4 + Math.floor(rand() * 18);
+      const chains = makeRandomChains(rand, chainCount, maxGap);
+      const expected = referenceBridgeNearbyPolylines(chains, maxGap);
+      const actual = bridgeNearbyPolylines(chains, maxGap);
+      expect(actual).toEqual(expected);
+      expect(totalPoints(actual)).toBe(totalPoints(chains));
+    }
+  });
+
+  it('Плотные кластеры с большим числом слияний: результат совпадает со старым', () => {
+    const rand = mulberry32(0x0b4d6e);
+    for (let caseIndex = 0; caseIndex < 6; caseIndex++) {
+      const maxGap = 1.5 + rand() * 1.5;
+      const chains = makeRandomChains(rand, 45, maxGap);
+      const expected = referenceBridgeNearbyPolylines(chains, maxGap);
+      const actual = bridgeNearbyPolylines(chains, maxGap);
+      expect(actual).toEqual(expected);
+      expect(totalPoints(actual)).toBe(totalPoints(chains));
+    }
+  });
+
+  it('Большой кластер (1200 цепочек) обрабатывается быстро и детерминированно', () => {
+    const rand = mulberry32(0x777);
+    const chains: Point2D[][] = [];
+    const centers = [
+      { x: 20, y: 20 },
+      { x: 80, y: 20 },
+      { x: 50, y: 80 },
+    ];
+    for (let i = 0; i < 1200; i++) {
+      const center = centers[i % centers.length];
+      const angle = rand() * Math.PI * 2;
+      const x = center.x + (rand() - 0.5) * 18;
+      const y = center.y + (rand() - 0.5) * 18;
+      const len = 1 + rand() * 2;
+      chains.push([
+        { x, y },
+        { x: x + Math.cos(angle) * len, y: y + Math.sin(angle) * len },
+        { x: x + Math.cos(angle) * len * 2, y: y + Math.sin(angle) * len * 2 },
+      ]);
+    }
+    const t0 = performance.now();
+    const first = bridgeNearbyPolylines(chains, 3);
+    const elapsed = performance.now() - t0;
+    const second = bridgeNearbyPolylines(chains, 3);
+
+    expect(second).toEqual(first);
+    expect(first.length).toBeLessThan(chains.length);
+    expect(totalPoints(first)).toBe(totalPoints(chains));
+    expect(elapsed).toBeLessThan(3000);
+  });
+
+  it('Пустые входы и нулевой/отрицательный maxGap не ломают поведение', () => {
+    const a = straight(0, 0, 10, 0);
+    const b = straight(12, 0, 22, 0);
+    expect(bridgeNearbyPolylines([a, b], 0)).toEqual([a, b]);
+    expect(bridgeNearbyPolylines([a, b], -5)).toEqual([a, b]);
+    expect(bridgeNearbyPolylines([a, b], 2.5)).toHaveLength(1);
+  });
+});

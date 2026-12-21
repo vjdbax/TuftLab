@@ -200,13 +200,28 @@ function traceSkeletonPolylines(
 /**
  * Merges broken collinear whisker/hair fragments that lie close to each other
  * (e.g. a thin dashed whisker separated by 1-2 quantized pixels).
+ *
+ * Greedy semantics are preserved exactly: at every step the first valid pair in
+ * the current chain order (i < j) is merged with the first valid end
+ * combination (a.start/a.end × b.start/b.end), and the merged chain stays at
+ * position i. Because merging only removes chain j (j > i) and keeps the
+ * relative order of all remaining chains, "current chain order" is always the
+ * original index order among alive chains. A binary heap ordered by (i, j)
+ * yields the same next pair as the original nested scan.
+ *
+ * Only the geometry of the merged chain i changes, so candidate relations are
+ * recomputed locally: endpoints of alive chains live in a uniform grid with
+ * cell size slightly larger than maxGap (any endpoint within maxGap lies in
+ * the 3×3 cell neighbourhood), and only pairs touching chain i are revalidated
+ * after a merge.
  */
-function bridgeNearbyPolylines(
+export function bridgeNearbyPolylines(
   chains: Point2D[][],
   maxGap: number
 ): Point2D[][] {
   if (chains.length <= 1) return chains;
   const working = chains.map((c) => [...c]);
+  if (maxGap < 1e-4) return working;
 
   const endTangent = (pts: Point2D[], atEnd: boolean): Point2D => {
     const n = pts.length;
@@ -219,52 +234,221 @@ function bridgeNearbyPolylines(
     return atEnd ? { x: dx / len, y: dy / len } : { x: -dx / len, y: -dy / len };
   };
 
-  let mergedAny = true;
-  while (mergedAny) {
-    mergedAny = false;
-    for (let i = 0; i < working.length && !mergedAny; i++) {
-      for (let j = i + 1; j < working.length && !mergedAny; j++) {
-        const a = working[i];
-        const b = working[j];
-        const endsA = [
-          { pt: a[0], atEnd: false },
-          { pt: a[a.length - 1], atEnd: true },
-        ];
-        const endsB = [
-          { pt: b[0], atEnd: false },
-          { pt: b[b.length - 1], atEnd: true },
-        ];
+  /** First valid end combination for (a, b) in the original scan order. */
+  const findBridgeCombo = (
+    a: Point2D[],
+    b: Point2D[],
+    gap: number
+  ): { aAtEnd: boolean; bAtEnd: boolean } | null => {
+    for (let aEnd = 0; aEnd < 2; aEnd++) {
+      const pa = aEnd === 1 ? a[a.length - 1] : a[0];
+      if (!pa) continue;
+      const ta = endTangent(a, aEnd === 1);
+      for (let bEnd = 0; bEnd < 2; bEnd++) {
+        const pb = bEnd === 1 ? b[b.length - 1] : b[0];
+        if (!pb) continue;
+        const dx = pb.x - pa.x;
+        const dy = pb.y - pa.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist > gap || dist < 1e-4) continue;
 
-        for (const ea of endsA) {
-          for (const eb of endsB) {
-            const dx = eb.pt.x - ea.pt.x;
-            const dy = eb.pt.y - ea.pt.y;
-            const dist = Math.hypot(dx, dy);
-            if (dist > maxGap || dist < 1e-4) continue;
+        const dirX = dx / dist;
+        const dirY = dy / dist;
+        const tb = endTangent(b, bEnd === 1);
+        const alignA = ta.x * dirX + ta.y * dirY;
+        const alignB = -(tb.x * dirX + tb.y * dirY);
 
-            const dirX = dx / dist;
-            const dirY = dy / dist;
-            const ta = endTangent(a, ea.atEnd);
-            const tb = endTangent(b, eb.atEnd);
-            const alignA = ta.x * dirX + ta.y * dirY;
-            const alignB = -(tb.x * dirX + tb.y * dirY);
-
-            if (alignA >= 0.65 && alignB >= 0.65) {
-              const first = ea.atEnd ? a : [...a].reverse();
-              const second = eb.atEnd ? [...b].reverse() : b;
-              working[i] = first.concat(second);
-              working.splice(j, 1);
-              mergedAny = true;
-              break;
-            }
-          }
-          if (mergedAny) break;
+        if (alignA >= 0.65 && alignB >= 0.65) {
+          return { aAtEnd: aEnd === 1, bAtEnd: bEnd === 1 };
         }
       }
     }
+    return null;
+  };
+
+  const count = working.length;
+  const alive = new Uint8Array(count).fill(1);
+  const version = new Int32Array(count);
+  const adjacency: Set<number>[] = Array.from({ length: count }, () => new Set<number>());
+
+  /* Cell slightly larger than maxGap so any pair within maxGap is guaranteed
+     to fall into the same or an adjacent cell (3×3 neighbourhood). */
+  const cellSize = Math.max(maxGap * (1 + 1e-9), 1e-6);
+  const cells = new Map<string, Set<number>>();
+  const endpointKey = new Array<string>(count * 2).fill('');
+  const cellKey = (x: number, y: number): string =>
+    `${Math.floor(x / cellSize)},${Math.floor(y / cellSize)}`;
+
+  const insertEndpoint = (id: number, x: number, y: number): void => {
+    const key = cellKey(x, y);
+    endpointKey[id] = key;
+    let bucket = cells.get(key);
+    if (!bucket) {
+      bucket = new Set<number>();
+      cells.set(key, bucket);
+    }
+    bucket.add(id);
+  };
+
+  const removeEndpoint = (id: number): void => {
+    const key = endpointKey[id];
+    if (!key) return;
+    const bucket = cells.get(key);
+    if (bucket) {
+      bucket.delete(id);
+      if (bucket.size === 0) cells.delete(key);
+    }
+    endpointKey[id] = '';
+  };
+
+  const addChainEndpoints = (chain: number): void => {
+    const pts = working[chain];
+    if (pts.length === 0) return;
+    insertEndpoint(chain * 2, pts[0].x, pts[0].y);
+    insertEndpoint(chain * 2 + 1, pts[pts.length - 1].x, pts[pts.length - 1].y);
+  };
+
+  const removeChainEndpoints = (chain: number): void => {
+    removeEndpoint(chain * 2);
+    removeEndpoint(chain * 2 + 1);
+  };
+
+  /** Calls visit(other) once for every alive chain with an endpoint near chain's ends. */
+  const visitNeighborChains = (chain: number, visit: (other: number) => void): void => {
+    const pts = working[chain];
+    if (pts.length === 0) return;
+    const seen = new Set<number>();
+    for (let end = 0; end < 2; end++) {
+      const pt = end === 1 ? pts[pts.length - 1] : pts[0];
+      const cx = Math.floor(pt.x / cellSize);
+      const cy = Math.floor(pt.y / cellSize);
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const bucket = cells.get(`${cx + dx},${cy + dy}`);
+          if (!bucket) continue;
+          for (const endpointId of bucket) {
+            const other = endpointId >> 1;
+            if (other === chain || alive[other] === 0 || seen.has(other)) continue;
+            seen.add(other);
+            visit(other);
+          }
+        }
+      }
+    }
+  };
+
+  interface PendingPair {
+    lo: number;
+    hi: number;
+    loVersion: number;
+    hiVersion: number;
+  }
+  const heap: PendingPair[] = [];
+  const pairBefore = (a: PendingPair, b: PendingPair): boolean =>
+    a.lo !== b.lo ? a.lo < b.lo : a.hi < b.hi;
+
+  const heapPush = (item: PendingPair): void => {
+    heap.push(item);
+    let idx = heap.length - 1;
+    while (idx > 0) {
+      const parent = (idx - 1) >> 1;
+      if (!pairBefore(heap[idx], heap[parent])) break;
+      const tmp = heap[parent];
+      heap[parent] = heap[idx];
+      heap[idx] = tmp;
+      idx = parent;
+    }
+  };
+
+  const heapPop = (): PendingPair => {
+    const top = heap[0];
+    const last = heap.pop()!;
+    if (heap.length > 0) {
+      heap[0] = last;
+      let idx = 0;
+      for (;;) {
+        const left = idx * 2 + 1;
+        const right = left + 1;
+        let smallest = idx;
+        if (left < heap.length && pairBefore(heap[left], heap[smallest])) smallest = left;
+        if (right < heap.length && pairBefore(heap[right], heap[smallest])) smallest = right;
+        if (smallest === idx) break;
+        const tmp = heap[idx];
+        heap[idx] = heap[smallest];
+        heap[smallest] = tmp;
+        idx = smallest;
+      }
+    }
+    return top;
+  };
+
+  const addPair = (a: number, b: number): void => {
+    if (adjacency[a].has(b)) return;
+    adjacency[a].add(b);
+    adjacency[b].add(a);
+    const lo = Math.min(a, b);
+    const hi = Math.max(a, b);
+    heapPush({ lo, hi, loVersion: version[lo], hiVersion: version[hi] });
+  };
+
+  for (let i = 0; i < count; i++) addChainEndpoints(i);
+  for (let i = 0; i < count; i++) {
+    visitNeighborChains(i, (other) => {
+      if (other <= i) return;
+      if (findBridgeCombo(working[i], working[other], maxGap) !== null) addPair(i, other);
+    });
   }
 
-  return working;
+  while (heap.length > 0) {
+    const pending = heapPop();
+    const i = pending.lo;
+    const j = pending.hi;
+    if (alive[i] === 0 || alive[j] === 0) continue;
+    if (version[i] !== pending.loVersion || version[j] !== pending.hiVersion) continue;
+    if (!adjacency[i].has(j)) continue;
+
+    const combo = findBridgeCombo(working[i], working[j], maxGap);
+    if (!combo) {
+      adjacency[i].delete(j);
+      adjacency[j].delete(i);
+      continue;
+    }
+
+    const a = working[i];
+    const b = working[j];
+    const eaEnd = combo.aAtEnd;
+    const ebEnd = combo.bAtEnd;
+    const first = eaEnd ? a : [...a].reverse();
+    const second = ebEnd ? [...b].reverse() : b;
+    const merged = first.concat(second);
+
+    for (const other of adjacency[i]) adjacency[other].delete(i);
+    adjacency[i].clear();
+    for (const other of adjacency[j]) adjacency[other].delete(j);
+    adjacency[j].clear();
+    removeChainEndpoints(i);
+    removeChainEndpoints(j);
+
+    working[i] = merged;
+    alive[j] = 0;
+    version[i]++;
+    version[j]++;
+    addChainEndpoints(i);
+
+    /* Only chain i changed geometry: refresh relations in its local neighbourhood. */
+    visitNeighborChains(i, (other) => {
+      if (adjacency[i].has(other)) return;
+      if (findBridgeCombo(working[i], working[other], maxGap) !== null) {
+        addPair(i, other);
+      }
+    });
+  }
+
+  const result: Point2D[][] = [];
+  for (let i = 0; i < count; i++) {
+    if (alive[i] === 1) result.push(working[i]);
+  }
+  return result;
 }
 
 /**
