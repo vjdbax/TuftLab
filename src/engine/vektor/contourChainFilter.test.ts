@@ -5,10 +5,13 @@
 import { describe, expect, it } from 'vitest';
 import {
   filterShortBoundaryChains,
+  filterBoundaryChainsWithJunctionProtection,
   CONTOUR_MIN_OPEN_LENGTH_WORKING_PX,
   CONTOUR_MIN_CLOSED_PERIMETER_WORKING_PX,
   CONTOUR_MIN_CLOSED_AREA_WORKING_PX2,
   type BoundaryChainFilterOptions,
+  type JunctionBoundaryChain,
+  type JunctionFilterOptions,
 } from './contourChainFilter';
 
 interface TestChain {
@@ -309,5 +312,230 @@ describe('filterShortBoundaryChains (TASK 011)', () => {
     };
     // Периметр 6 < 8, площадь 0 < 4 → удаляется.
     expect(filterShortBoundaryChains([closedTwoPoints], defaultOptions)).toHaveLength(0);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/*  TASK 011.1: защита значимых коротких фрагментов в узлах графа      */
+/* ------------------------------------------------------------------ */
+
+interface TestJunctionChain extends JunctionBoundaryChain {
+  tag: string;
+}
+
+function jchain(
+  tag: string,
+  coords: Array<[number, number]>,
+  closed: boolean,
+  clusterIdx: number,
+  pairLo: number,
+  pairHi: number,
+  startVertex: number,
+  endVertex: number
+): TestJunctionChain {
+  return {
+    tag,
+    points: coords.map(([x, y]) => ({ x, y })),
+    closed,
+    clusterIdx,
+    pairLo,
+    pairHi,
+    startVertex,
+    endVertex,
+  };
+}
+
+function junctionOptions(degrees: Record<number, number> = {}): JunctionFilterOptions {
+  return {
+    ...defaultOptions,
+    vertexDegree: (vertex) => degrees[vertex] ?? 0,
+  };
+}
+
+describe('filterBoundaryChainsWithJunctionProtection (TASK 011.1)', () => {
+  it('1. Прямое продолжение того же кластера объединяется без разрыва и дубликата узла', () => {
+    const c = jchain('C', [[0, 0], [10, 0], [20, 0]], false, 0, 0, 1, 1, 2);
+    const s = jchain('S', [[20, 0], [21, 0], [26, 0]], false, 0, 0, 2, 2, 3);
+    const result = filterBoundaryChainsWithJunctionProtection(
+      [c, s],
+      junctionOptions({ 1: 1, 2: 3, 3: 1 })
+    );
+    expect(result).toHaveLength(1);
+    expect(result[0].closed).toBe(false);
+    expect(result[0].clusterIdx).toBe(0);
+    expect(result[0].startVertex).toBe(1);
+    expect(result[0].endVertex).toBe(3);
+    expect(result[0].points).toEqual(
+      [[0, 0], [10, 0], [20, 0], [21, 0], [26, 0]].map(([x, y]) => ({ x, y }))
+    );
+    // Узел (20,0) не продублирован.
+    expect(new Set(result[0].points.map((p) => `${p.x},${p.y}`)).size).toBe(5);
+    // Исходные цепочки не мутированы.
+    expect(c.points).toEqual([[0, 0], [10, 0], [20, 0]].map(([x, y]) => ({ x, y })));
+    expect(s.points).toEqual([[20, 0], [21, 0], [26, 0]].map(([x, y]) => ({ x, y })));
+    expect(result[0]).not.toBe(c);
+  });
+
+  it('2. Короткий фрагмент-мост соединяет две длинные цепи в одну (без роста subpaths)', () => {
+    const c1 = jchain('C1', [[0, 0], [10, 0], [20, 0]], false, 0, 0, 1, 1, 2);
+    const s = jchain('S', [[20, 0], [21, 0], [26, 0]], false, 0, 0, 2, 2, 3);
+    const c2 = jchain('C2', [[26, 0], [27, 0], [40, 0]], false, 0, 0, 1, 3, 4);
+    const result = filterBoundaryChainsWithJunctionProtection(
+      [s, c1, c2],
+      junctionOptions({ 1: 1, 2: 3, 3: 3, 4: 1 })
+    );
+    expect(result).toHaveLength(1);
+    expect(result[0].points).toEqual(
+      [[0, 0], [10, 0], [20, 0], [21, 0], [26, 0], [27, 0], [40, 0]].map(([x, y]) => ({ x, y }))
+    );
+    expect(result[0].startVertex).toBe(1);
+    expect(result[0].endVertex).toBe(4);
+    expect(result[0].clusterIdx).toBe(0);
+  });
+
+  it('3. Угол на узле степени 4: короткая цепочка сохраняется отдельно и не объединяется', () => {
+    const c = jchain('C', [[0, 0], [0, 20]], false, 0, 0, 1, 1, 2);
+    const s = jchain('S', [[0, 20], [-6, 20]], false, 0, 0, 2, 2, 3);
+    const result = filterBoundaryChainsWithJunctionProtection(
+      [c, s],
+      junctionOptions({ 1: 1, 2: 4, 3: 1 })
+    );
+    expect(result).toHaveLength(2);
+    expect(result[0]).toBe(c);
+    expect(result[1]).toBe(s);
+    expect(s.points).toEqual([[0, 20], [-6, 20]].map(([x, y]) => ({ x, y })));
+  });
+
+  it('4. Шумовое перпендикулярное ответвление на узле степени 3 отбрасывается', () => {
+    const c = jchain('C', [[0, 0], [20, 0]], false, 0, 0, 1, 1, 2);
+    const noise = jchain('N', [[20, 0], [20, 6]], false, 1, 1, 2, 2, 3);
+    const result = filterBoundaryChainsWithJunctionProtection(
+      [c, noise],
+      junctionOptions({ 1: 1, 2: 3, 3: 1 })
+    );
+    expect(result).toHaveLength(1);
+    expect(result[0]).toBe(c);
+  });
+
+  it('5. Геометрически несовместимые цепочки в одном узле не объединяются', () => {
+    // Коллинеарные, но без общего цвета (4-цветный перекрёсток, deg-4).
+    const c = jchain('C', [[0, 0], [20, 0]], false, 0, 0, 1, 1, 2);
+    const otherColors = jchain('X', [[20, 0], [26, 0]], false, 2, 2, 3, 2, 3);
+    let result = filterBoundaryChainsWithJunctionProtection(
+      [c, otherColors],
+      junctionOptions({ 1: 1, 2: 4, 3: 1 })
+    );
+    expect(result).toHaveLength(1);
+    expect(result[0]).toBe(c);
+
+    // Две длинные перпендикулярные цепи с общим цветом — не объединяются.
+    const longPerp = jchain('L', [[20, 0], [20, 30]], false, 0, 0, 2, 2, 4);
+    result = filterBoundaryChainsWithJunctionProtection(
+      [c, longPerp],
+      junctionOptions({ 1: 1, 2: 3, 3: 1, 4: 1 })
+    );
+    expect(result).toHaveLength(2);
+    expect(result[0]).toBe(c);
+    expect(result[1]).toBe(longPerp);
+  });
+
+  it('6. Цепочки разных кластеров не объединяются (сохраняются отдельно при опоре с обеих сторон)', () => {
+    const cLeft = jchain('CL', [[0, 0], [20, 0]], false, 0, 0, 1, 1, 2);
+    const s = jchain('S', [[20, 0], [26, 0]], false, 1, 1, 2, 2, 3);
+    const cRight = jchain('CR', [[26, 0], [40, 0]], false, 0, 0, 1, 3, 4);
+    const result = filterBoundaryChainsWithJunctionProtection(
+      [cLeft, s, cRight],
+      junctionOptions({ 1: 1, 2: 3, 3: 3, 4: 1 })
+    );
+    expect(result).toHaveLength(3);
+    expect(result[0]).toBe(cLeft);
+    expect(result[1]).toBe(s);
+    expect(result[2]).toBe(cRight);
+    // Не объединено: разные clusterIdx и разные объекты цепочек.
+    expect(result[0].clusterIdx).toBe(0);
+    expect(result[1].clusterIdx).toBe(1);
+    expect(result[2].clusterIdx).toBe(0);
+  });
+
+  it('6b. Кросс-кластерный прямой фрагмент без опоры на другом конце — шум, отбрасывается', () => {
+    const c = jchain('C', [[0, 0], [20, 0]], false, 0, 0, 1, 1, 2);
+    const dangling = jchain('D', [[20, 0], [26, 0]], false, 1, 1, 2, 2, 3);
+    const result = filterBoundaryChainsWithJunctionProtection(
+      [c, dangling],
+      junctionOptions({ 1: 1, 2: 3, 3: 3 })
+    );
+    expect(result).toHaveLength(1);
+    expect(result[0]).toBe(c);
+
+    // Если другой конец упирается в границу растра (deg 1) — сохраняется.
+    const borderAnchored = filterBoundaryChainsWithJunctionProtection(
+      [c, dangling],
+      junctionOptions({ 1: 1, 2: 3, 3: 1 })
+    );
+    expect(borderAnchored).toHaveLength(2);
+    expect(borderAnchored[1]).toBe(dangling);
+  });
+
+  it('7. Замкнутые петли и защита площади/периметра не регрессируют', () => {
+    const bigClosed = jchain('BC', [[0, 0], [20, 0], [20, 20], [0, 20]], true, 0, 0, 1, 5, 5);
+    const areaProtected = jchain('SA', [[40, 40], [42, 40], [42, 42], [40, 42]], true, 0, 0, 2, 9, 9);
+    const tinyClosed = jchain('TC', [[30, 30], [31, 30], [31, 31], [30, 31]], true, 0, 0, 2, 6, 6);
+    const isolatedShort = jchain('O', [[50, 0], [56, 0]], false, 0, 0, 1, 7, 8);
+    const result = filterBoundaryChainsWithJunctionProtection(
+      [bigClosed, tinyClosed, isolatedShort, areaProtected],
+      junctionOptions()
+    );
+    expect(result).toHaveLength(2);
+    expect(result[0]).toBe(bigClosed);
+    expect(result[1]).toBe(areaProtected);
+  });
+
+  it('8. Объединение отклоняется при риске самопересечения/повтора вершин (fallback — сохранить отдельно)', () => {
+    // Обе цепи делят оба конца (замкнутый через них контур) — не объединяем.
+    const c = jchain('C', [[0, 0], [0, 10], [3, 10], [3, 0]], false, 0, 0, 1, 1, 2);
+    const s = jchain('S', [[3, 0], [3, -1], [0, -1], [0, 0]], false, 0, 0, 2, 2, 1);
+    let result = filterBoundaryChainsWithJunctionProtection(
+      [c, s],
+      junctionOptions({ 1: 3, 2: 3 })
+    );
+    expect(result).toHaveLength(2);
+    expect(result[0]).toBe(c);
+    expect(result[1]).toBe(s);
+
+    // Объединённая полилиния повторяет вершину (19,0) — fallback, без дубликатов.
+    const c2 = jchain('C2', [[0, 0], [19, 0], [20, 0]], false, 0, 0, 1, 1, 2);
+    const s2 = jchain('S2', [[20, 0], [21, 0], [21, 1], [19, 1], [19, 0]], false, 0, 0, 2, 2, 3);
+    result = filterBoundaryChainsWithJunctionProtection(
+      [c2, s2],
+      junctionOptions({ 1: 1, 2: 3, 3: 1 })
+    );
+    expect(result).toHaveLength(2);
+    expect(result[0]).toBe(c2);
+    expect(result[1]).toBe(s2);
+    for (const chain of result) {
+      const keys = chain.points.map((p) => `${p.x},${p.y}`);
+      expect(new Set(keys).size).toBe(keys.length);
+    }
+  });
+
+  it('9. Детерминированность, порядок и неизменность исходных цепочек', () => {
+    const noise = jchain('N', [[100, 0], [105, 0]], false, 0, 0, 1, 30, 31);
+    const c = jchain('C', [[0, 0], [20, 0]], false, 0, 0, 1, 1, 2);
+    const s = jchain('S', [[20, 0], [26, 0]], false, 0, 0, 2, 2, 3);
+    const input = [noise, c, s];
+    const snapshot = JSON.parse(JSON.stringify(input)) as unknown;
+    const opts = junctionOptions({ 1: 1, 2: 3, 3: 1 });
+
+    const first = filterBoundaryChainsWithJunctionProtection(input, opts);
+    const second = filterBoundaryChainsWithJunctionProtection(input, opts);
+    expect(second).toEqual(first);
+    expect(first).toHaveLength(1);
+    expect(first[0].points).toEqual(
+      [[0, 0], [20, 0], [26, 0]].map(([x, y]) => ({ x, y }))
+    );
+    expect(JSON.parse(JSON.stringify(input)) as unknown).toEqual(snapshot);
+
+    // Пустой набор.
+    expect(filterBoundaryChainsWithJunctionProtection([], opts)).toEqual([]);
   });
 });

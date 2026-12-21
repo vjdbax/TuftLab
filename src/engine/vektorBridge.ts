@@ -50,7 +50,7 @@ import {
   type SmallIslandGuard,
 } from './vektor/trace';
 import {
-  filterShortBoundaryChains,
+  filterBoundaryChainsWithJunctionProtection,
   CONTOUR_MIN_OPEN_LENGTH_WORKING_PX,
   CONTOUR_MIN_CLOSED_PERIMETER_WORKING_PX,
   CONTOUR_MIN_CLOSED_AREA_WORKING_PX2,
@@ -942,6 +942,10 @@ export function buildSingleLineBezierContours(
     points: Point2D[];
     closed: boolean;
     clusterIdx: number;
+    pairLo: number;
+    pairHi: number;
+    startVertex: number;
+    endVertex: number;
   }
   const resolveCluster = (l0: number, l1: number): number => (l0 < 0 ? l1 : l1 < 0 ? l0 : Math.min(l0, l1));
   const chains: BoundaryChain[] = [];
@@ -955,13 +959,23 @@ export function buildSingleLineBezierContours(
       const walk = walkChain(v, e);
       let points = walk.points;
       let closed = false;
+      let endVertex = walk.endVertex;
       // Цепь, вернувшаяся в тот же узел («петля на ножке»), — замкнутая.
       if (walk.endVertex === v && points.length > 2) {
         points = points.slice(0, -1);
         closed = true;
+        endVertex = v;
       }
       if (closed ? points.length < 3 : points.length < 2) continue;
-      chains.push({ points, closed, clusterIdx: resolveCluster(edgeL0[e], edgeL1[e]) });
+      chains.push({
+        points,
+        closed,
+        clusterIdx: resolveCluster(edgeL0[e], edgeL1[e]),
+        pairLo: pairLo(e),
+        pairHi: pairHi(e),
+        startVertex: v,
+        endVertex,
+      });
     }
   }
 
@@ -971,19 +985,29 @@ export function buildSingleLineBezierContours(
     const walk = walkChain(startVertex, e);
     if (walk.endVertex !== startVertex || walk.points.length < 4) continue;
     const points = walk.points.slice(0, -1); // замыкающая вершина дублирует первую
-    chains.push({ points, closed: true, clusterIdx: resolveCluster(edgeL0[e], edgeL1[e]) });
+    chains.push({
+      points,
+      closed: true,
+      clusterIdx: resolveCluster(edgeL0[e], edgeL1[e]),
+      pairLo: pairLo(e),
+      pairHi: pairHi(e),
+      startVertex,
+      endVertex: startVertex,
+    });
   }
   diagnostics?.popStage(); // contourExtraction
 
   /* Диагностика: сырые цепочки границ до Безье (ссылка, без копии). */
   diagnostics?.recordRawChains(chains);
 
-  /* 4b) Фильтрация коротких границ до Bezier fitting (TASK 011).
+  /* 4b) Фильтрация коротких границ до Bezier fitting (TASK 011) +
+     консервативная защита значимых коротких open-фрагментов, разорванных
+     узлами графа (TASK 011.1): прямое продолжение / угол на deg-4.
      Координаты цепочек — prep-пиксели (gridW×gridH = trace × scaleFactor),
      пороги фильтра заданы в рабочих (source) px — как и метрики диагностики
      (contourLengthPx/shortContourCount). Множитель source / grid учитывает
      и scaleFactor, и downsample. На миниатюрах (< 64 px по стороне рабочего
-     растра) фильтр не применяется — иначе он удалил бы все контуры целиком. */
+     растра) фильтр/защита не применяются — иначе удалились бы все контуры. */
   const workingW = sourceWidth > 0 ? sourceWidth : gridW;
   const workingH = sourceHeight > 0 ? sourceHeight : gridH;
   const workingPxPerCoordX = gridW > 0 ? workingW / gridW : 1;
@@ -991,12 +1015,13 @@ export function buildSingleLineBezierContours(
   const filteredChains =
     Math.min(workingW, workingH) < CONTOUR_FILTER_MIN_WORKING_DIM
       ? chains
-      : filterShortBoundaryChains(chains, {
+      : filterBoundaryChainsWithJunctionProtection(chains, {
           minOpenLengthWorkingPx: CONTOUR_MIN_OPEN_LENGTH_WORKING_PX,
           minClosedPerimeterWorkingPx: CONTOUR_MIN_CLOSED_PERIMETER_WORKING_PX,
           minClosedAreaWorkingPx2: CONTOUR_MIN_CLOSED_AREA_WORKING_PX2,
           workingPxPerCoordX,
           workingPxPerCoordY,
+          vertexDegree: (vertex: number) => degree[vertex] ?? 0,
         });
 
   /* 5) Подгонка Безье с фиксацией узловых концов. Сглаживание (Chaikin) выполняют

@@ -16,7 +16,7 @@ import type { QuantizedResult } from './vektor/quantize';
 import type { BoundingBox } from './imageMask';
 import { subpathsToSvgPathD, documentToSvgString } from './vektor/geometry';
 import { dissolveSmallLabelComponents } from './vektor/trace';
-import type { VectorDocument, VectorLayer } from './vektor/types';
+import type { VectorDocument, VectorLayer, VectorSubpath } from './vektor/types';
 import type { PaletteColor } from '../types';
 
 function makeImageData(width: number, height: number): ImageData {
@@ -1017,6 +1017,298 @@ describe('TASK 011: фильтрация коротких границ contourDo
     const xs = subpaths.map((sub) => sub.points[0].x).sort((a, b) => a - b);
     expect(xs[0]).toBeCloseTo(58, 1);
     expect(xs[1]).toBeCloseTo(60, 1);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/*  TASK 011.1: защита значимых коротких фрагментов в узлах графа      */
+/* ------------------------------------------------------------------ */
+
+describe('TASK 011.1: защита значимых коротких фрагментов в узлах графа', () => {
+  function makeQuantizedFromLabels(
+    width: number,
+    height: number,
+    labels: Int16Array,
+    palette: string[]
+  ): QuantizedResult {
+    const counts = new Array<number>(palette.length).fill(0);
+    for (let i = 0; i < labels.length; i++) {
+      const label = labels[i];
+      if (label >= 0 && label < counts.length) counts[label]++;
+    }
+    return {
+      width,
+      height,
+      palette,
+      labels,
+      backgroundClusterIndex: null,
+      outerBackgroundMask: null,
+      pixelCounts: counts,
+    };
+  }
+
+  function buildContours(
+    width: number,
+    height: number,
+    labels: Int16Array,
+    palette: string[]
+  ): VectorDocument {
+    const quantized = makeQuantizedFromLabels(width, height, labels, palette);
+    return buildSingleLineBezierContours(quantized, new Uint8Array(width * height).fill(1), {
+      settings: { ...defaultSettings, preserveSmallDetails: true },
+      scaleFactor: 1,
+      sourceWidth: width,
+      sourceHeight: height,
+      traceWidth: width,
+      traceHeight: height,
+    });
+  }
+
+  function collectSubpaths(doc: VectorDocument) {
+    return doc.layers.flatMap((layer) => layer.paths.flatMap((path) => path.subpaths));
+  }
+
+  function layerIdOf(doc: VectorDocument, subpath: VectorSubpath): string | undefined {
+    for (const layer of doc.layers) {
+      for (const path of layer.paths) {
+        if (path.subpaths.includes(subpath)) return layer.id;
+      }
+    }
+    return undefined;
+  }
+
+  const near = (p: { x: number; y: number }, x: number, y: number, eps = 0.8): boolean =>
+    Math.hypot(p.x - x, p.y - y) < eps;
+
+  it('1. Большой контур, разбитый узлами степени 3 (тот же кластер): короткая цепочка объединяется, разрыва нет', () => {
+    // Верх A(0), низ B(1), колонна C(2, x 30..33, y 20..80):
+    // горизонтальная граница A|B разбита узлами (30,20) и (34,20) на две длинные
+    // цепи и короткий участок A|C (4 px) — он того же кластера (0) и продолжает
+    // прямую, поэтому объединяется в одну цепь 0..70.
+    const W = 70;
+    const H = 80;
+    const labels = new Int16Array(W * H).fill(1);
+    for (let y = 0; y < 20; y++) for (let x = 0; x < W; x++) labels[y * W + x] = 0;
+    for (let y = 20; y < H; y++) for (let x = 30; x < 34; x++) labels[y * W + x] = 2;
+
+    const doc = buildContours(W, H, labels, ['#101010', '#FFFFFF', '#E01010']);
+    const subpaths = collectSubpaths(doc);
+    expect(subpaths).toHaveLength(3);
+
+    const horizontal = subpaths.filter((s) => s.points.every((p) => Math.abs(p.y - 20) < 0.6));
+    expect(horizontal).toHaveLength(1);
+    expect(horizontal[0].closed).toBe(false);
+    const xs = horizontal[0].points.map((p) => p.x);
+    expect(Math.min(...xs)).toBeCloseTo(0, 1);
+    expect(Math.max(...xs)).toBeCloseTo(70, 1);
+    expect(horizontal[0].points).toHaveLength(2); // сжатая прямая
+
+    const verticals = subpaths.filter(
+      (s) => !s.closed && s.points.every((p) => Math.abs(p.x - 30) < 0.6 || Math.abs(p.x - 34) < 0.6)
+    );
+    expect(verticals).toHaveLength(2);
+  });
+
+  it('2. Большой контур, разбитый узлом степени 4: угол сохраняется без разрыва', () => {
+    // A(1) — большой прямоугольник; в узле (40,40) сходятся 4 цвета (A,B,C,D);
+    // короткий участок A|D (x 37..40) продолжает прямую A|E (нижняя сторона A)
+    // и сливается с ней, доходя до угла (40,40), где начинается сторона A|B.
+    const W = 70;
+    const H = 70;
+    const labels = new Int16Array(W * H).fill(0);
+    for (let y = 10; y < 40; y++) for (let x = 10; x < 40; x++) labels[y * W + x] = 1;
+    for (let y = 0; y < 40; y++) for (let x = 40; x < 60; x++) labels[y * W + x] = 2;
+    for (let y = 40; y < 60; y++) for (let x = 40; x < 60; x++) labels[y * W + x] = 3;
+    for (let y = 40; y < 50; y++) for (let x = 37; x < 40; x++) labels[y * W + x] = 4;
+    for (let y = 40; y < 50; y++) for (let x = 10; x < 37; x++) labels[y * W + x] = 5;
+
+    const doc = buildContours(W, H, labels, [
+      '#FFFFFF',
+      '#101010',
+      '#B0B0B0',
+      '#404040',
+      '#E01010',
+      '#108010',
+    ]);
+    const subpaths = collectSubpaths(doc);
+    expect(subpaths).toHaveLength(9);
+
+    const horizontal = subpaths.filter(
+      (s) =>
+        !s.closed &&
+        s.points.every((p) => Math.abs(p.y - 40) < 0.6) &&
+        Math.min(...s.points.map((p) => p.x)) <= 10.5 &&
+        Math.max(...s.points.map((p) => p.x)) >= 39.5
+    );
+    expect(horizontal).toHaveLength(1);
+    expect(horizontal[0].points.some((p) => near(p, 10, 40))).toBe(true);
+    expect(horizontal[0].points.some((p) => near(p, 40, 40))).toBe(true);
+
+    const verticalAB = subpaths.filter(
+      (s) =>
+        !s.closed &&
+        s.points.every((p) => Math.abs(p.x - 40) < 0.6) &&
+        Math.min(...s.points.map((p) => p.y)) <= 10.5 &&
+        Math.max(...s.points.map((p) => p.y)) >= 39.5
+    );
+    expect(verticalAB).toHaveLength(1);
+    expect(verticalAB[0].points.some((p) => near(p, 40, 40))).toBe(true);
+  });
+
+  it('3. Маленький контрастный объект рядом с большим контуром сохраняется', () => {
+    const W = 80;
+    const H = 80;
+    const labels = new Int16Array(W * H).fill(0);
+    for (let y = 15; y < 45; y++) for (let x = 15; x < 45; x++) labels[y * W + x] = 1;
+    for (let y = 55; y <= 57; y++) for (let x = 55; x <= 57; x++) labels[y * W + x] = 2;
+
+    const doc = buildContours(W, H, labels, ['#F0F0F0', '#101010', '#E02020']);
+    const closed = collectSubpaths(doc).filter((s) => s.closed);
+    expect(closed).toHaveLength(2);
+
+    const big = closed.find((s) => Math.min(...s.points.map((p) => p.x)) < 20);
+    const small = closed.find((s) => s !== big);
+    expect(big).toBeDefined();
+    expect(small).toBeDefined();
+    const smallXs = small!.points.map((p) => p.x);
+    const smallYs = small!.points.map((p) => p.y);
+    expect(Math.min(...smallXs)).toBeGreaterThan(53);
+    expect(Math.max(...smallXs)).toBeLessThan(60);
+    expect(Math.min(...smallYs)).toBeGreaterThan(53);
+    expect(Math.max(...smallYs)).toBeLessThan(60);
+  });
+
+  it('4. Короткое шумовое ответвление у длинной границы не сохраняется', () => {
+    // Длинная прямая граница A|B (y=30) с маленьким выступом D (3×3) сверху:
+    // перпендикулярная цепь A|D (9 px) — шум, не продолжение; прямая часть D|B
+    // (3 px) коллинеарна границе и сохраняется отдельно (другой clusterIdx).
+    const W = 70;
+    const H = 80;
+    const labels = new Int16Array(W * H).fill(0);
+    for (let y = 0; y < 30; y++) for (let x = 0; x < W; x++) labels[y * W + x] = 1;
+    for (let y = 30; y < H; y++) for (let x = 0; x < W; x++) labels[y * W + x] = 2;
+    for (let y = 27; y < 30; y++) for (let x = 40; x < 43; x++) labels[y * W + x] = 3;
+
+    const doc = buildContours(W, H, labels, ['#FFFFFF', '#101010', '#1080F0', '#E02020']);
+    const subpaths = collectSubpaths(doc);
+    expect(subpaths).toHaveLength(3);
+    for (const s of subpaths) {
+      for (const p of s.points) expect(p.y).toBeGreaterThan(29.0);
+    }
+
+    const pieces = subpaths
+      .filter((s) => s.points.every((p) => Math.abs(p.y - 30) < 0.6))
+      .map((s) => ({
+        a: Math.min(...s.points.map((p) => p.x)),
+        b: Math.max(...s.points.map((p) => p.x)),
+      }))
+      .sort((u, v) => u.a - v.a);
+    expect(pieces).toHaveLength(3);
+    expect(pieces[0].a).toBeCloseTo(0, 1);
+    expect(pieces[2].b).toBeCloseTo(70, 1);
+    for (let i = 1; i < pieces.length; i++) {
+      expect(pieces[i].a).toBeCloseTo(pieces[i - 1].b, 1);
+    }
+  });
+
+  it('5. Цепочки разных кластеров не объединяются: короткий фрагмент сохраняется отдельной цепью', () => {
+    // bg(0) / большой объект(1) / третий регион(2): короткая вертикальная
+    // граница big|third (x=50, y 20..25) продолжает контур объекта, но clusterIdx
+    // у неё другой (1 против 0) — сохраняется отдельно, без объединения.
+    const W = 70;
+    const H = 80;
+    const labels = new Int16Array(W * H).fill(0);
+    for (let y = 20; y < 40; y++) for (let x = 20; x < 50; x++) labels[y * W + x] = 1;
+    for (let y = 20; y < 25; y++) for (let x = 50; x < 60; x++) labels[y * W + x] = 2;
+
+    const doc = buildContours(W, H, labels, ['#FFFFFF', '#101010', '#E01010']);
+    const subpaths = collectSubpaths(doc);
+    expect(subpaths).toHaveLength(3);
+
+    const shortVertical = subpaths.filter(
+      (s) => !s.closed && s.points.every((p) => Math.abs(p.x - 50) < 0.6)
+    );
+    expect(shortVertical).toHaveLength(1);
+    expect(shortVertical[0].points.some((p) => near(p, 50, 20))).toBe(true);
+    expect(shortVertical[0].points.some((p) => near(p, 50, 25))).toBe(true);
+    expect(layerIdOf(doc, shortVertical[0])).toBe('layer-1');
+
+    const bigOutline = subpaths.filter(
+      (s) =>
+        !s.closed &&
+        Math.min(...s.points.map((p) => p.x)) <= 21 &&
+        Math.max(...s.points.map((p) => p.x)) >= 49 &&
+        Math.min(...s.points.map((p) => p.y)) <= 21 &&
+        Math.max(...s.points.map((p) => p.y)) >= 39
+    );
+    expect(bigOutline).toHaveLength(1);
+    expect(layerIdOf(doc, bigOutline[0])).toBe('layer-0');
+    expect(bigOutline[0].points.some((p) => near(p, 50, 20))).toBe(true);
+    expect(bigOutline[0].points.some((p) => near(p, 50, 25))).toBe(true);
+  });
+
+  it('6. Тот же кластер, но цепь делит с длинной оба узла: сохраняется отдельно без разрыва', () => {
+    // big(0) / bg(1) / третий(2): короткая big|third и длинная контурная цепь
+    // имеют оба общих конца (50,20) и (50,25); объединение в замкнутое кольцо
+    // не выполняется, фрагмент сохраняется отдельной цепью в том же слое.
+    const W = 70;
+    const H = 80;
+    const labels = new Int16Array(W * H).fill(1);
+    for (let y = 20; y < 40; y++) for (let x = 20; x < 50; x++) labels[y * W + x] = 0;
+    for (let y = 20; y < 25; y++) for (let x = 50; x < 60; x++) labels[y * W + x] = 2;
+
+    const doc = buildContours(W, H, labels, ['#101010', '#FFFFFF', '#E01010']);
+    const subpaths = collectSubpaths(doc);
+    expect(subpaths).toHaveLength(3);
+
+    const shortVertical = subpaths.filter(
+      (s) => !s.closed && s.points.every((p) => Math.abs(p.x - 50) < 0.6)
+    );
+    expect(shortVertical).toHaveLength(1);
+    expect(layerIdOf(doc, shortVertical[0])).toBe('layer-0');
+
+    const bigOutline = subpaths.filter(
+      (s) =>
+        !s.closed &&
+        s !== shortVertical[0] &&
+        Math.min(...s.points.map((p) => p.x)) <= 21 &&
+        Math.max(...s.points.map((p) => p.y)) >= 39
+    );
+    expect(bigOutline).toHaveLength(1);
+    for (const target of [
+      [50, 20],
+      [50, 25],
+    ]) {
+      expect(shortVertical[0].points.some((p) => near(p, target[0], target[1]))).toBe(true);
+      expect(bigOutline[0].points.some((p) => near(p, target[0], target[1]))).toBe(true);
+    }
+  });
+
+  it('8. После объединения нет дубликатов точек/путей (геометрия непрерывна)', () => {
+    const W = 70;
+    const H = 80;
+    const labels = new Int16Array(W * H).fill(1);
+    for (let y = 0; y < 20; y++) for (let x = 0; x < W; x++) labels[y * W + x] = 0;
+    for (let y = 20; y < H; y++) for (let x = 30; x < 34; x++) labels[y * W + x] = 2;
+
+    const doc = buildContours(W, H, labels, ['#101010', '#FFFFFF', '#E01010']);
+    const subpaths = collectSubpaths(doc);
+    const pathCount = doc.layers.reduce((sum, layer) => sum + layer.paths.length, 0);
+    expect(pathCount).toBe(subpaths.length);
+    expect(subpaths).toHaveLength(3);
+
+    for (const sub of subpaths) {
+      const keys = sub.points.map((p) => `${p.x},${p.y}`);
+      expect(new Set(keys).size).toBe(keys.length);
+    }
+
+    const line = subpaths.find((s) => s.points.every((p) => Math.abs(p.y - 20) < 0.6));
+    expect(line).toBeDefined();
+    expect(line!.points).toHaveLength(2);
+    expect(line!.points[0].x).toBe(0);
+    expect(line!.points[0].y).toBe(20);
+    expect(line!.points[1].x).toBe(70);
+    expect(line!.points[1].y).toBe(20);
   });
 });
 
