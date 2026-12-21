@@ -539,3 +539,126 @@ describe('filterBoundaryChainsWithJunctionProtection (TASK 011.1)', () => {
     expect(filterBoundaryChainsWithJunctionProtection([], opts)).toEqual([]);
   });
 });
+
+/* ------------------------------------------------------------------ */
+/*  TASK 011.2: sentinel -1 (фон) не считается общим цветом             */
+/* ------------------------------------------------------------------ */
+
+describe('filterBoundaryChainsWithJunctionProtection: sentinel -1 (TASK 011.2)', () => {
+  it('1. Пары [-1, A] и [-1, B] (A != B) не имеют общего цвета', () => {
+    const cLeft = jchain('CL', [[0, 0], [20, 0]], false, 2, -1, 2, 1, 2);
+    const s = jchain('S', [[20, 0], [26, 0]], false, 3, -1, 3, 2, 3);
+    const cRight = jchain('CR', [[26, 0], [40, 0]], false, 2, -1, 2, 3, 4);
+    // Прямое продолжение, но общий только sentinel -1 → S не защищается и удаляется.
+    const result = filterBoundaryChainsWithJunctionProtection(
+      [cLeft, s, cRight],
+      junctionOptions({ 1: 1, 2: 3, 3: 3, 4: 1 })
+    );
+    expect(result).toHaveLength(2);
+    expect(result[0]).toBe(cLeft);
+    expect(result[1]).toBe(cRight);
+  });
+
+  it('2. Пары [-1, A] и [A, B] имеют общий реальный цвет A', () => {
+    // (-1, 2) и (2, 5): общий A=2, clusterIdx=2 → same-cluster merge.
+    const c1 = jchain('C1', [[0, 0], [20, 0]], false, 2, -1, 2, 1, 2);
+    const s1 = jchain('S1', [[20, 0], [26, 0]], false, 2, 2, 5, 2, 3);
+    const merged = filterBoundaryChainsWithJunctionProtection(
+      [c1, s1],
+      junctionOptions({ 1: 1, 2: 3, 3: 1 })
+    );
+    expect(merged).toHaveLength(1);
+    expect(merged[0].points).toEqual(
+      [[0, 0], [20, 0], [26, 0]].map(([x, y]) => ({ x, y }))
+    );
+
+    // Обратный порядок: (2, 5) и (-1, 2).
+    const c2 = jchain('C2', [[0, 0], [20, 0]], false, 2, 2, 5, 1, 2);
+    const s2 = jchain('S2', [[20, 0], [26, 0]], false, 2, -1, 2, 2, 3);
+    const merged2 = filterBoundaryChainsWithJunctionProtection(
+      [c2, s2],
+      junctionOptions({ 1: 1, 2: 3, 3: 1 })
+    );
+    expect(merged2).toHaveLength(1);
+    expect(merged2[0].points).toEqual(
+      [[0, 0], [20, 0], [26, 0]].map(([x, y]) => ({ x, y }))
+    );
+  });
+
+  it('3. Пары [A, B] и [B, C] имеют общий цвет B (фрагмент сохраняется отдельно)', () => {
+    const cLeft = jchain('CL', [[0, 0], [20, 0]], false, 2, 2, 7, 1, 2);
+    const s = jchain('S', [[20, 0], [26, 0]], false, 7, 7, 9, 2, 3);
+    const cRight = jchain('CR', [[26, 0], [40, 0]], false, 2, 2, 7, 3, 4);
+    const result = filterBoundaryChainsWithJunctionProtection(
+      [cLeft, s, cRight],
+      junctionOptions({ 1: 1, 2: 3, 3: 3, 4: 1 })
+    );
+    expect(result).toHaveLength(3);
+    expect(result[0]).toBe(cLeft);
+    expect(result[1]).toBe(s);
+    expect(result[2]).toBe(cRight);
+  });
+
+  it('4. Одинаковые пары с реальным цветом сохраняют прежнее поведение', () => {
+    // Одинаковые валидные пары (2, 7): same clusterIdx → merge.
+    const c1 = jchain('C1', [[0, 0], [20, 0]], false, 2, 2, 7, 1, 2);
+    const s1 = jchain('S1', [[20, 0], [26, 0]], false, 2, 2, 7, 2, 3);
+    const res1 = filterBoundaryChainsWithJunctionProtection(
+      [c1, s1],
+      junctionOptions({ 1: 1, 2: 3, 3: 1 })
+    );
+    expect(res1).toHaveLength(1);
+    expect(res1[0].points).toEqual(
+      [[0, 0], [20, 0], [26, 0]].map(([x, y]) => ({ x, y }))
+    );
+
+    // Одинаковые пары с фоном (-1, 2): общий реальный цвет 2 → merge.
+    const c2 = jchain('C2', [[0, 0], [20, 0]], false, 2, -1, 2, 1, 2);
+    const s2 = jchain('S2', [[20, 0], [26, 0]], false, 2, -1, 2, 2, 3);
+    const res2 = filterBoundaryChainsWithJunctionProtection(
+      [c2, s2],
+      junctionOptions({ 1: 1, 2: 3, 3: 1 })
+    );
+    expect(res2).toHaveLength(1);
+    expect(res2[0].points).toEqual(
+      [[0, 0], [20, 0], [26, 0]].map(([x, y]) => ({ x, y }))
+    );
+  });
+
+  it('5. Угол на узле deg-4, где единственное совпадение — -1, не защищается', () => {
+    const c = jchain('C', [[0, 0], [0, 20]], false, 2, -1, 2, 1, 2);
+    const s = jchain('S', [[0, 20], [-6, 20]], false, 3, -1, 3, 2, 3);
+    // Перпендикуляр, степень 4, но пары (-1,2) и (-1,3) не имеют общего цвета.
+    const result = filterBoundaryChainsWithJunctionProtection(
+      [c, s],
+      junctionOptions({ 1: 1, 2: 4, 3: 1 })
+    );
+    expect(result).toHaveLength(1);
+    expect(result[0]).toBe(c);
+  });
+
+  it('6. Прямое продолжение разных цветовых областей через общий -1 не объединяется и не защищается', () => {
+    // Даже при совпадающем clusterIdx пара (-1,2) и (-1,3) не даёт общего цвета.
+    const c = jchain('C', [[0, 0], [20, 0]], false, 2, -1, 2, 1, 2);
+    const sSameCluster = jchain('S', [[20, 0], [26, 0]], false, 2, -1, 3, 2, 3);
+    const resSame = filterBoundaryChainsWithJunctionProtection(
+      [c, sSameCluster],
+      junctionOptions({ 1: 1, 2: 3, 3: 1 })
+    );
+    expect(resSame).toHaveLength(1);
+    expect(resSame[0]).toBe(c);
+    expect(resSame[0].points).toHaveLength(2);
+
+    // Реальный случай: разные clusterIdx, опора с двух концов — всё равно не защищается.
+    const cLeft = jchain('CL', [[0, 0], [20, 0]], false, 2, -1, 2, 1, 2);
+    const sCross = jchain('SX', [[20, 0], [26, 0]], false, 3, -1, 3, 2, 3);
+    const cRight = jchain('CR', [[26, 0], [40, 0]], false, 2, -1, 2, 3, 4);
+    const resCross = filterBoundaryChainsWithJunctionProtection(
+      [cLeft, sCross, cRight],
+      junctionOptions({ 1: 1, 2: 3, 3: 3, 4: 1 })
+    );
+    expect(resCross).toHaveLength(2);
+    expect(resCross[0]).toBe(cLeft);
+    expect(resCross[1]).toBe(cRight);
+  });
+});

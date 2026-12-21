@@ -320,11 +320,14 @@ export function filterBoundaryChainsWithJunctionProtection(
     });
   }
 
-  const sharesColor = (a: JunctionBoundaryChain, b: JunctionBoundaryChain): boolean =>
-    a.pairLo === b.pairLo ||
-    a.pairLo === b.pairHi ||
-    a.pairHi === b.pairLo ||
-    a.pairHi === b.pairHi;
+  /* Общий цветовой кластер — только реальные неотрицательные идентификаторы.
+     `-1` — sentinel фоновой области, а не цвет: пары (-1, A) и (-1, B) при
+     A ≠ B общего цвета НЕ имеют; (-1, A) и (A, B) имеют общий цвет A. */
+  const sharesColor = (a: JunctionBoundaryChain, b: JunctionBoundaryChain): boolean => {
+    if (a.pairLo >= 0 && (a.pairLo === b.pairLo || a.pairLo === b.pairHi)) return true;
+    if (a.pairHi >= 0 && (a.pairHi === b.pairLo || a.pairHi === b.pairHi)) return true;
+    return false;
+  };
 
   interface ProtectionDecision {
     /** Сохранённые open-цепи того же clusterIdx для объединения. */

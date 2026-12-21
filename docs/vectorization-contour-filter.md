@@ -1,9 +1,10 @@
-# TASK 011 / 011.1 — Фильтрация коротких границ contourDoc и защита значимых фрагментов в узлах
+# TASK 011 / 011.1 / 011.2 — Фильтрация коротких границ contourDoc и защита значимых фрагментов в узлах
 
 Дата: 21.12.2026.
 База TASK 011: `feature/vectorization-thin-bridge-optimization`, commit `050fdce3f602fa1bff3651cd9450ad5ccccf87d9`.
 TASK 011.1: ветка `feature/vectorization-contour-short-filter`, база TASK 011 —
 commit `ef40653672d80092cde5eac89f81dbee25e586cc`.
+TASK 011.2: та же ветка, база TASK 011.1 — commit `3bb843610e8af2a4631befacb8d99a53531bc8fd`.
 
 Задача: убрать короткие шумовые границы `contourVectorDoc` до Bezier fitting и
 упорядочить/унифицировать очистку labels двух документов, не меняя `vectorDoc`,
@@ -604,3 +605,86 @@ gradient 4 → 4, complex 1 260 → 1 401; anchors 133→133, 243→254, 44→44
 Проверки TASK 011.1: `npm test`, `npm run typecheck`, `npm run build`,
 `npm run benchmark`, real-image benchmark `--images --capture`,
 `git diff --check`; временные probe-скрипты удалены.
+
+---
+
+## 9. TASK 011.2 — фоновый sentinel `-1` не считается общим цветом
+
+### 9.1 Дефект
+
+`sharesColor()` в `filterBoundaryChainsWithJunctionProtection` сравнивала
+`pairLo/pairHi` напрямую, поэтому `-1` (sentinel фоновой/прозрачной области,
+не являющийся цветом) считался общим цветовым кластером:
+пары `[-1, A]` и `[-1, B]` при `A != B` ошибочно признавались имеющими общий
+цвет. Это могло давать ложную защиту шумовых коротких цепочек на deg-3/deg-4
+узлах (ложное продолжение/угол) или неправомерное объединение.
+
+### 9.2 Исправление
+
+`sharesColor()` теперь учитывает только реальные неотрицательные
+идентификаторы цветовых кластеров:
+
+```ts
+const sharesColor = (a, b) => {
+  if (a.pairLo >= 0 && (a.pairLo === b.pairLo || a.pairLo === b.pairHi)) return true;
+  if (a.pairHi >= 0 && (a.pairHi === b.pairLo || a.pairHi === b.pairHi)) return true;
+  return false;
+};
+```
+
+Пороги, геометрические условия (straight/corner), правила объединения и
+fallback TASK 011.1 не менялись. `-1` никогда не общий цвет; одинаковый
+реальный A — общий; `[A,B]` и `[B,C]` имеют общий B; `[-1,A]` и `[-1,B]`
+(A != B) общего цвета не имеют; `[-1,A]` и `[A,B]` имеют общий A; одинаковые
+валидные пары работают как раньше.
+
+### 9.3 Тесты
+
+`src/engine/vektor/contourChainFilter.test.ts` — +6 unit-тестов TASK 011.2:
+1. `[-1,A]` и `[-1,B]` (A != B) — нет общего цвета, фрагмент удаляется;
+2. `[-1,A]` и `[A,B]` (в обоих порядках) — общий A, same-cluster merge;
+3. `[A,B]` и `[B,C]` — общий B, фрагмент сохраняется отдельно;
+4. одинаковые пары с реальным цветом `(A,B)` и `(-1,A)` — прежнее поведение;
+5. угол на deg-4, где единственное совпадение — `-1`, не защищается;
+6. прямое продолжение разных цветовых областей через общий `-1` не
+   объединяется (даже при совпадающем `clusterIdx`) и не получает ложную
+   защиту (включая реальный случай с опорой с двух концов).
+
+`src/engine/vektorBridge.test.ts` — +1 интеграционный тест на реальном графе с
+фоновым sentinel: фон `-1` + три цветовые области A/B/C; у B короткие боковые
+границы `(-1|B)` (x=40 и x=70, y 40..46), коллинеарные длинному контуру A
+`(-1|A)`. До исправления они ложно защищались через общий `-1` (6 subpaths);
+после — удалены, остаются ровно 4 длинные границы (проверяются отсутствие
+коротких вертикальных цепей и наличие общих границ A|B и B|C).
+
+Итог `npm test`: 475 тестов (было 468 → +7).
+
+### 9.4 Benchmark TASK 011.1 → TASK 011.2
+
+Реальные PNG (`--images --capture`, те же файлы/настройки):
+**все метрики совпали с TASK 011.1** — contourDoc subpaths (smile 133, faces
+1 257, rug 2 306, graffiti 330), open/closed, anchors, `shortContourCount`,
+`bezierFit` и `traceMs` (в пределах шума); synthetic (`npm run benchmark`) —
+также без изменений (0 неожиданных отличий). Причина: в 4 реальных PNG (и
+синтетике) метки `-1` либо отсутствуют (непрозрачные изображения), либо
+граница прозрачного фона касается только одного цвета (чёрная обводка
+`smile`) — ложных пар `[-1,A]`/`[-1,B]` с разными A/B на узлах не возникало.
+Дефект и его исправление подтверждены unit- и интеграционным тестом с
+sentinel-фоном. При появлении таких пар в других изображениях исправление
+убирает ложную защиту/объединение; искусственно удерживать показатели не
+требовалось — они не изменились.
+
+Неизменность `vectorDoc`: 0 неожиданных отличий в отчётах; **96/96
+захваченных PNG совпали по SHA-256** с TASK 011.1 (`bezier.png`,
+`layerComposition.png`, `thinDetails.png`, `rawContours.png` и др.).
+
+### 9.5 Изменения TASK 011.2
+
+- `src/engine/vektor/contourChainFilter.ts` — исправлена `sharesColor()`;
+- `src/engine/vektor/contourChainFilter.test.ts` — +6 unit-тестов;
+- `src/engine/vektorBridge.test.ts` — +1 интеграционный тест;
+- `docs/vectorization-contour-filter.md` — §9.
+
+Проверки TASK 011.2: `npm test`, `npm run typecheck`, `npm run build`,
+`npm run benchmark`, real-image benchmark `--images --capture`,
+`git diff --check`.

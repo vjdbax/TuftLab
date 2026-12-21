@@ -1313,6 +1313,56 @@ describe('TASK 011.1: защита значимых коротких фрагм�
 });
 
 /* ------------------------------------------------------------------ */
+/*  TASK 011.2: фоновый sentinel -1 в junction-защите                   */
+/* ------------------------------------------------------------------ */
+
+describe('TASK 011.2: фоновый sentinel -1 не считается общим цветом', () => {
+  function makeQuantized(w: number, h: number, labels: Int16Array, palette: string[]): QuantizedResult {
+    const counts = new Array<number>(palette.length).fill(0);
+    for (let i = 0; i < labels.length; i++) {
+      const l = labels[i];
+      if (l >= 0 && l < counts.length) counts[l]++;
+    }
+    return { width: w, height: h, palette, labels, backgroundClusterIndex: null, outerBackgroundMask: null, pixelCounts: counts };
+  }
+
+  it('реальный граф: пары (-1,A) и (-1,B) не дают ложной защиты коротких шумовых цепочек', () => {
+    const W = 80;
+    const H = 80;
+    // Фон — sentinel -1; три цветовые области A(1), B(2), C(3), разделённые
+    // горизонтальными границами; у B короткие боковые границы с фоном
+    // (x=40 и x=70, y 40..46), коллинеарные длинному контуру A (-1|A) сверху.
+    const labels = new Int16Array(W * H).fill(-1);
+    for (let y = 10; y < 40; y++) for (let x = 40; x < 70; x++) labels[y * W + x] = 1;
+    for (let y = 40; y < 46; y++) for (let x = 40; x < 70; x++) labels[y * W + x] = 2;
+    for (let y = 46; y < 60; y++) for (let x = 40; x < 70; x++) labels[y * W + x] = 3;
+
+    const q = makeQuantized(W, H, labels, ['#FFFFFF', '#101010', '#E02020', '#2050E0']);
+    const doc = buildSingleLineBezierContours(q, new Uint8Array(W * H).fill(1), {
+      settings: { ...defaultSettings, preserveSmallDetails: true },
+      scaleFactor: 1,
+      sourceWidth: W,
+      sourceHeight: H,
+      traceWidth: W,
+      traceHeight: H,
+    });
+    const subpaths = doc.layers.flatMap((l) => l.paths.flatMap((p) => p.subpaths));
+    // Остаются только 4 длинные границы; короткие (-1|B) удалены, а не
+    // защищены через ложный общий цвет -1.
+    expect(subpaths).toHaveLength(4);
+    for (const s of subpaths) {
+      const xs = s.points.map((p) => p.x);
+      const ys = s.points.map((p) => p.y);
+      const width = Math.max(...xs) - Math.min(...xs);
+      const height = Math.max(...ys) - Math.min(...ys);
+      expect(width < 2 && height < 10).toBe(false);
+    }
+    expect(subpaths.filter((s) => s.points.every((p) => Math.abs(p.y - 40) < 0.6))).toHaveLength(1);
+    expect(subpaths.filter((s) => s.points.every((p) => Math.abs(p.y - 46) < 0.6))).toHaveLength(1);
+  });
+});
+
+/* ------------------------------------------------------------------ */
 /*  suppressAntialiasFringe при суперсемплинге 2×                      */
 /* ------------------------------------------------------------------ */
 
