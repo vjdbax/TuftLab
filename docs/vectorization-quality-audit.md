@@ -1,0 +1,1590 @@
+# TASK 009 — Аудит качества векторизации и план улучшений
+
+Дата: 21.12.2026.
+База: `feature/vectorization-diagnostics-containment-fix`, commit `8d1912714884684b693fb3136ae4cca72cb2db06`.
+Ветка: `feature/vectorization-quality-audit`.
+Тип задачи: **диагностическая** — production vectorization pipeline не изменялся
+(`trace.ts`, `vektorBridge.ts`, `presets.ts`, `quantize.ts`, `preprocess.ts`,
+`geometry.ts`, `thinDetails.ts`, UI и пресеты не тронуты). Изменения — только этот документ.
+
+Методика: чтение исходников, прогон существующего benchmark на 7 синтетических
+категориях и на 4 реальных PNG-образцах из локальной среды (`--images`, `--capture`,
+результаты сохранены вне репозитория), временные probe-скрипты для пофазного
+замера (удалены после сбора данных), просмотр захваченных диагностических PNG
+(`quantized`, `thinDetails`, `bezier`, `layerComposition`).
+
+---
+
+## 1. Executive summary
+
+Обработанные данные: **7 синтетических кейсов** (version 3, 33,5 с суммарно) и
+**4 реальных PNG** (5,5 мин суммарно; из них 3,7 мин — один `thinDetailExtraction`).
+Реальный датасет в репозитории отсутствует; найденные локальные PNG покрывают
+только часть требуемых категорий (см. §7).
+
+Главные выводы:
+
+1. **Синтетический benchmark не воспроизводит проблемы реальных изображений.**
+   На синтетике максимум 11,9 с и 16 цветов на чистых синтетических сценах без
+   антиалиасинга/текстуры; на реальных картинках — до **155,5 с** (`faces-illustration`),
+   **102,1 с** (`rug-photo`), **7901–16347 компонент**, **2232–7528 subpath**
+   в `vectorDoc`, **5887–21046** subpath в `contourVectorDoc`. Причина —
+   антиалиасинг/текстура/шум, которых нет в синтетике.
+2. **Главный источник шума качества — «хвост» палитры из антиалиасинговых
+   и интерполяционных цветов, созданных preprocessing (Lanczos 2×) и поддержанных
+   `highDetailMask`.** `logo-flat`: 5 уникальных цветов на входе → **306** после
+   preprocessing → `autoColorCount` выбирает 13 (клампинг 24 → 16) → 4 цвета палитры
+   имеют ~0,0 % площади. `smile`: 4 основных цвета = 94,4 % площади, палитра 16,
+   **11 из 16 цветов < 1 % площади** (3,5 % суммарно), и на них приходится
+   **3055 из 3486 компонент (87,6 %)**. `faces`: 5 из 16 цветов < 1 % дают
+   **4284 из 7901 компоненты (54,2 %)**; `graffiti` — 8/16 цветов дают
+   **4461 из 4927 компонент (90,5 %)**.
+3. **Защита мелких островков (`highDetailMask` + ΔE > 24) слишком широкая.**
+   `highDetailMask` после preprocessing покрывает 20–80 % prep-растра
+   (`complex` 79,7 %, `faces` 55,1 %, `smile` 31,8 %), поэтому тысячи островков
+   размером 3–30 prep-px переживают `dissolveSmallLabelComponents`
+   (tiny < 4 px в рабочем растре: `smile` 2960, `faces` 4510, `rug` 9310,
+   `complex` 720).
+4. **`thinDetailExtraction` — ложные тонкие штрихи и главный тормоз на реальных
+   изображениях.** На реальных кейсах он занимает **78–93 %** времени
+   (`faces` 142,3 с из 152,3 с, `smile` 15,8 с из 19,1 с, `rug` 72,3 с из 92,4 с).
+   Пофазный замер: 99 % времени внутри thin-прохода — **`bridgeNearbyPolylines`**
+   (алгоритм O(k³): после каждого слияния заново сканируются все пары концов);
+   на `faces` кластер `#DE9A47`: 1837 цепочек → 824 после слияния → 160,6 с,
+   а скелетизация + трассировка + Безье вместе — 0,28 с. Визуально thin-проход
+   даёт **414** «штрихов» на `rug-photo` (волокна ковра), **574** на `faces`
+   (веснушки/фрагменты линий), **203** на `smile` — это не линии, а текстура/шум.
+5. **`contourVectorDoc` не фильтрует короткие границы.** `rug-photo`: 21 046
+   subpath, **15 154 короче 4 px (72 %)**, средняя длина 4,9 px; `faces`: 5887
+   subpath, 3496 коротких; `smile`: 1094 subpath, 847 коротких; `complex`: 2464
+   subpath, 718 коротких. Каждая цепочка подгоняется Безье, из-за чего
+   `bezierFit` — 8–49 % времени на синтетике (максимум `complex`) и до 10–11 с
+   на `rug-photo` (доля contourDoc в `bezierFit`: 46–72 % по probe-замеру).
+6. **Производительность на синтетике определяется другими статьями:**
+   `highDetailAnalysis` — 13–37 % времени (по-пиксельные объекты `Lab` в
+   `detectHighDetailGridMask`, два прохода: вход + prep), `bezierFit` — до 49 %
+   (`complex` 5,2 с из 10,6 с), `preprocess` — 8–25 %.
+7. **Корректность топологии в production:** `buildAnchorContourHierarchy` и
+   `buildContourHierarchy` по-прежнему определяют вложенность по первой точке
+   (`pointInPolygon(valid[i].samplePoly[0], …)`), хотя в диагностике это
+   исправлено в TASK 008.2. Для пересекающихся/касающихся контуров группировка
+   отверстий в production может быть неверной (риск, не подтверждённый
+   визуально).
+8. **Дубликаты subpath в `vectorDoc` — не баг, а следствие cutout-топологии:**
+   probe показал, что 100 % точных дубликатов — межслоевые границы разных цветов
+   (дырка слоя A совпадает с внешним контуром островка B); медианная площадь
+   3,33 px² (`rug`, макс. 511,6 px²). Это важно для интерпретации метрики
+   `exactDuplicateSubpaths`.
+
+**Что мешает качеству больше всего** (подробно в §10): загрязнение палитры
+антиалиасинговыми цветами + слишком широкая защита островков → лавина мелких
+компонент/контуров; на реальных изображениях — ложные тонкие штрихи и
+квадратично-кубический bridging в thin-проходе; на синтетике — `bezierFit` и
+`highDetailAnalysis`.
+
+**Что исправить первым:** (P0) `bridgeNearbyPolylines` (чистая производительность),
+устранение антиалиасингового «хвоста» палитры (C-1 + C-2) и сужение/уточнение
+защиты островков (D-2). Затем (P1) фильтрация шумовых цепочек `contourDoc`,
+дискриминация тонких штрихов (D-1), ускорение `detectHighDetailGridMask`,
+строгий containment в production, единая очистка меток.
+
+**Что пока нельзя достоверно оценить:** визуальную точность контуров (overshoot,
+сглаживание углов, потеря мелких элементов), «правильность» палитры для
+конкретных сюжетов, соответствие слоёв ожиданиям tufting-мастера, влияние
+изменений на субъективное качество — всё это требует реального датасета с
+визуальной проверкой (§7) и метрик точности подгонки, которых сейчас нет (§6).
+
+**Наиболее рискованные изменения:** любые пороги в квантовании/защите мелких
+деталей и `thinDetail` (риск потерять настоящие мелкие акценты — глаза, надписи,
+усы); изменение `FINE_DETAIL_MIN_TRACE_DIM` и правил dissolve (влияет на всё
+сразу); перенос строгого containment в production (меняет группировку путей).
+
+---
+
+## 2. Архитектура pipeline
+
+### 2.1 Схема
+
+```
+ImageData + rugMask
+  │ 1. inputPrep: копия RGBA, alpha=0 вне rugMask
+  ▼
+  │ 2. highDetailAnalysis #1: detectHighDetailGridMask(вход) → hasFineDetail
+  │ 3. downsample: area-average до maxTraceDim (640; 800 если hasFineDetail)
+  │ 4. preprocess: bilateral 5×5 → Lanczos-3 2× + clamp + xBR-подмешивание
+  ▼
+  │ 5. highDetailAnalysis #2: detectHighDetailGridMask(prep) → highDetailMask
+  │ 6. estimateOptimalColorCount (auto) → clamp [2..16]
+  │ 7. quantizeImageData → labels, palette[], pixelCounts
+  ▼
+  ├─ 8. traceQuantizedToDocument (vectorDoc):
+  │      maskedLabels → [thin pass] → dissolveSmallLabelComponents
+  │      → extractPlanarRegionBezierLoops | extractStackedRegionBezierLoops
+  │      → collectProtectedIslandPoints → buildAnchorContourHierarchy
+  │      → VectorLayer[] (по слою на цвет) + thin-штрихи (open subpaths)
+  │
+  ├─ 9. buildSingleLineBezierContours (contourVectorDoc):
+  │      maskedLabels → dissolveSmallLabelComponents(48 px) → suppressAntialiasFringe
+  │      → граф общих границ (right/bottom crack edges) → цепи/петли
+  │      → fitClosed/OpenLoopToBezierAnchors для каждой цепи → VectorPath на границу
+  │
+  ├─ 10. toWorkingRasterDocument: оба документа в координаты рабочего растра
+  ├─ 11. palette[] + colorMap[] (working) + vectorDocToContours(contourVectorDoc)
+  ▼
+VectorDocument (vectorDoc), VectorDocument (contourVectorDoc), palette, colorMap, contours
+```
+
+`traceWorker.ts` дополнительно применяет `mergeSimilarColors(palette, colorMap,
+mergeThreshold)` (в benchmark не вызывается — см. §6) и передаёт результат в UI;
+сложность и расход пряжи считаются по `colorMap` + `palette` (`traceWorker.ts:252-273`,
+`yarnAndCost.ts`), а не по геометрии `vectorDoc`.
+
+### 2.2 Этапы: вход/выход, назначение, параметры, дефекты, метрики
+
+| # | Этап (файл) | Вход → выход | Назначение и ключевые параметры | Возможные дефекты | Метрики диагностики | Не измеряется |
+|---|---|---|---|---|---|---|
+| 1 | `inputPrep` (`vektorBridge.ts:203-214`) | ImageData + rugMask → RGBA-копия | Обнуление альфы вне ковра; фон задаёт только rugMask | — | `timings.inputPrep` | — |
+| 2 | `highDetailAnalysis` #1 (`detailGridAnalysis.ts`) | RGBA → маска + `hasFineDetail` | Сетка 16×16; ячейка — деталь, если доля пикселей с соседним ΔE76 > 12 (вправо/вниз) ≥ 6 % | Ложные «детали» на текстуре/антиалиасинге (rug 73 % пикселей, complex 94,9 %); `hasFineDetail` от одной ячейки поднимает trace до 800 | `highDetailCellsInput`, `timings.highDetailAnalysis` | доля ячеек, порог по площади; влияние на `maxTraceDim` не отделено |
+| 3 | `downsample` (`vektorBridge.ts:121-163`) | RGBA → уменьшенный RGBA | Area-average; alpha бинарная (≥50 % непрозрачных); `maxTraceDim = max(min(base,640), 800 если hasFineDetail)` | Смазывание 1-px линий при сильном уменьшении | `raster.traceW/H`, `timings.downsample` | потеря тонких линий (нет метрики) |
+| 4 | `preprocess` (`preprocess.ts`) | RGBA → prep RGBA (×2 или ×4) | Bilateral 5×5 (σs=1.55, σr=10+0.55·22≈22.1, смесь 0.35 RGB + 0.42 хрома); Lanczos-3 2× + clamp в 2×2 бокс + xBR-подмешивание диагоналей | Новые цвета на краях (Lanczos): `logo-flat` 5 → 306 уникальных; размытие близких цветов; `upscale2xEdgeAware` содержит мёртвый первый расчёт весов (строки 155-179 — перезаписываются) | `prepW/H`, `supersampleFactor`, `timings.preprocess`, `colors.inputUniqueColors` | число уникальных цветов **после** preprocess, доля «смешанных» пикселей |
+| 5 | `highDetailAnalysis` #2 | prep RGBA → `highDetailMask` | Тот же детектор на prep; маска защищает островки и даёт вес акцентным бинам | Края Lanczos попадают в деталь; маска покрывает 20–80 % растра → защита почти всех островков | `highDetailCellsPrep` | покрытие в % (можно вычислить из отчёта), доля маски от краёв vs реальных деталей |
+| 6 | `colorCountEstimation` (`quantize.ts:223-298`) | prep RGBA + mask → `colorCount` | Гистограмма 5-бит (RGB или яркость); значимые бины ≥ `max(3, opaque·0.0008)`; farthest-point по `score = minDist² · frac^0.32`; стоп при `minDist² < (28−sens·20)²`; акцентный бин (≥3 px в маске и ≥50 % в маске) получает floor 0.02; `maxAutoColors = 24`, затем clamp до 16 | Смешанные цвета краёв становятся «акцентами»; `autoColorCount` упирается в потолок 24 → 16 на 6 из 11 кейсов | `raster.actualColorCount`, `timings.colorCountEstimation` | вклад акцентного floor; выбор `k` относительно «истинного» числа цветов |
+| 7 | `quantization` (`quantize.ts:589-753`) | prep RGBA + k → `QuantizedResult` | `buildColorCentroids`: farthest-point + 10 итераций Lloyd, слияние центроидов с dist < `(10−sens·7)` (≈6.15 при 55); назначение пикселей — ближайший центроид в `perceptualColorDistSq`; `despeckle`: `defringeAntiAliasedEdges` (1-px смеси между двумя цветами) + 3×3 фильтр (sameCount ≤ 2, maxFreq ≥ 5); `ignoreBackground: false` | Палитра с 0 %-цветами; текстура дробится на компоненты; 3×3 не убирает пятна 2–4 px; нет пространственной связности | `colors`: `inputUniqueColors`, `quantizedPaletteSize`, `usedClusterCount`, `paletteSize`, `clusters[*].prepShare/workShare/componentCount/tinyComponentCount`, `componentTotal`, `tinyComponentTotal`, `droppedClusters`, `paletteColorsWithoutLayers` | «истинные» цвета изображения и качество сопоставления; доля смешанных цветов; число компонент на prep-растре до/после despeckle |
+| 8 | `thinDetailExtraction` (`thinDetails.ts`) | maskedLabels → cleanedLabels + strokes[] | BFS всех компонент; «тонкий вытянутый контрастный» компонент (площадь 6–152 prep px, span ≥ 10,9, оценка ширины ≤ 3,86, span²/area ≥ 4,2, max contrast ≥ 60,8); все компоненты одного цвета объединяются в один bbox → Zhang-Suen → трассировка 8-связных скелетов → `bridgeNearbyPolylines` (gap ≤ 9,28 prep px, порог выравнивания 0,65) → `fitOpenChainToBezierAnchors`; растворение пикселей в соседей | Ложные штрихи на текстуре (rug 414, faces 574, smile 203); мостики через разрывы; 99 % времени — O(k³) bridging | `details.thinStrokes`, `thinStrokePoints/Segments`, `pixelsChangedByThinPass`, `componentsBeforeThin/AfterThin`, `timings.thinDetailExtraction` | пофазное время (skeleton/bridge/fit) — только probe; доля ложных штрихов; число кандидатов до бриджинга |
+| 9 | `smallComponentProcessing` / dissolve (`trace.ts:1993-2012`, `1620-1728`) | labels → dissolved labels | `minIslandPixels = max(3, floor(detailThreshold·0.65·areaScale))` = 31 prep px (auto/cutout; poly — 16,8); островок < порога растворяется в главного соседа, **кроме защищённого**: ≥ 3 px и (большинство пикселей в `highDetailMask` ИЛИ ΔE76 к соседу > 24) | Защита срабатывает почти всегда на шумных изображениях; 51–95 % компонент — tiny; разные пороги в vectorDoc (31) и contourDoc (48) | `pixelsChangedByDissolve`, `componentTotal`, `tinyComponentTotal`, `clusters[*].componentCount` (working растр) | число и площадь растворённых/защищённых островков; покрытие маски |
+| 10 | `contourExtraction` + Безье `vectorDoc` (`trace.ts:678-1225`) | cleanedLabels → `Map<label, AnchorPoint[][]>` | Crack-граф (каждое ребро между A и B один раз); half-arcs для обоих цветов; Chaikin + simplify; закрытые петли и открытые дуги фитит по одному разу и шарится между метками; T-junction сглаживание; `fitClosedLoop/OpenChainToBezierAnchors` (`fitTolerance` 1,89 prep px auto/ss2/simplifyTol 1,0, Chaikin 2, relax 4 прохода, coalesce 2 прохода) | Десятки тысяч коротких/вырожденных петель на шуме; potential overshoot/сглаживание — не измеряется | `vectorDoc`: subpathCount, anchorTotal, bezierSegmentTotal, shortContourCount, lengthHistogram, anomalies (degenerate), exact/approx duplicate, contourLengthPx; `timings.contourExtraction`, `bezierFit`, `documentAssembly` | отклонение Безье от сырой цепочки; overshoot; доля времени vectorDoc vs contourDoc (только probe) |
+| 11 | `buildAnchorContourHierarchy` + сборка `vectorDoc` (`trace.ts:1387-1441`, `2046-2142`) | loops → `VectorLayer[]` | `sampleAnchorsPolygon` + `pointInPolygon(первая_точка)` для вложенности; фильтр `absArea < detailThreshold·areaScale = 48 prep px²` (кроме защищённых островков); group = внешний контур + отверстия → один `VectorPath`; слои сортируются по убыванию `pixelCounts`; тонкие штрихи — отдельные open-path с fill none | Вложенность по одной точке (ложные отверстия на пересечениях); O(L²) на 7,5 тыс. петель (rug ~1,6 с); **порядок слоёв ≠ порядку палитры** во всех 11 кейсах | `layers.*`, `consistency.*`, `timings.documentAssembly` | O(L²) отдельно от сборки; пересечения границ; число групп/путей на слой в отчёте (есть `pathCount` только у слоёв) |
+| 12 | `buildSingleLineBezierContours` (`vektorBridge.ts:739-1030`) | quantized + rugMask → contourDoc | Своя очистка: dissolve 48 prep px + `suppressAntialiasFringe` (кластеры < 4 % площади, ≥ 80 % пикселей на границе и промежуточный цвет между двумя большими); граф общих границ → цепи в узлах степени ≠ 2 (в deg 4 продолжаем ту же пару цветов); фит **каждой** цепи, **без фильтра площади/длины**; слой на кластер | 5,9–21 тыс. subpath на реальных кейсах; 59–77 % — короткие; нет тонких штрихов; отдельная очистка ≠ очистке vectorDoc | `contourDoc.*`, `details.rawBoundaryChains/Points`, `consistency.contourPolylineCount`, `timings.*` | число цепей до/после фильтра; согласованность с `vectorDoc` геометрически |
+| 13 | Палитра / colorMap / contours (`vektorBridge.ts:388-481`) | quantized → palette[], colorMap, contours | Nearest-маппинг рабочего пикселя к prep-пикселю (`colToPrepX`, `rowToPrepOffset`); палитра из кластеров с `count > 0` в рабочем растре (перенумерация `clusterToPalette`); `vectorDocToContours(contourVectorDoc)` в мм | Отработанные и «мёртвые» цвета палитры; расхождение компонент colorMap (working) и vectorDoc (prep) из-за nearest-маппинга | `consistency.*`, `colors.clusters[*].workingPixels/workingShare`, `raster.*` | доля рабочих пикселей, чей label отличается от prep-компоненты |
+
+### 2.3 A. Preprocessing
+
+- **Bilateral filter** (`preprocess.ts:14-124`): 5×5 окно, вес = spatial × range, где
+  range — взвешенная сумма евклидова RGB и хроматической разности
+  (`0.35·dRGB² + 0.42·(dRG² + dYB²)`). На `strength = 55` σr ≈ 22.1. Работает по
+  всему растру до апскейла; прозрачные пиксели пропускаются. Эффект: подавляет
+  мелкий шум/сглаживает градиенты, но:
+  - на текстуре (ковёр в `rug-photo`) не устраняет перепады > σr, поэтому
+    текстура остаётся после квантования;
+  - может сглаживать тонкие линии и мелкие элементы, близкие по цвету к фону
+    (гипотеза, не измерено);
+  - на плоском антиалиасинге (`smile`, `logo-flat` синтетика) слегка размывает
+    кромку, но не убирает градиентные пиксели.
+- **Supersampling** (`preprocess.ts:143-329`): `upscale2xEdgeAware` — Lanczos-3
+  (6 тапов, отдельно горизонталь/вертикаль) с clamp результата в минимум/максимум
+  локального 2×2 блока (анти-звон), затем xBR-подобное подмешивание 4 субпикселей
+  к среднему двух «плеч» на диагональных углах. Факты:
+  - **создаёт новые цвета** на каждом контрастном крае: `logo-flat` — 5 → 306
+    уникальных цветов, `line-art` — 2 → 287, `cartoon-face` — 276 → 2554,
+    `smile` — 18 955 → 48 593; на `rug` (фото) — 203 960 → 181 678 (смешение
+    уже пёстрых цветов, но число растёт незначительно);
+  - именно эти промежуточные цвета затем становятся «акцентными» бинами и
+    центроидами палитры (подтверждено probe: `autoRaw` против `autoPrep`:
+    `logo-flat` 5 → 9 без маски / 13 с маской; `line-art` 2 → 5 / 6;
+    `smile` 8 → 9 без маски / 24→16 с маской);
+  - мёртвый код: строки 155-179 дважды считают веса (первый результат
+    перезаписывается) — только лишние итерации, на поведение не влияет;
+  - `supersampleFactor = 4` ограничен площадью ≤ 4,2 Mpx; при `ss ≥ 4`
+    `maxTraceDim` снижается до ≤ 380 (`vektorBridge.ts:228-231`).
+- **Downsampling** (`vektorBridge.ts:121-163`): area-average с бинарной альфой;
+  для 1-px линий при уменьшении более чем в 2 раза возможно исчезновение
+  (не измеряется; на реальных кейсах уменьшение 896×1195 → 600×800 = 0,67×).
+- **Потеря границ между близкими цветами**: bilateral + Lanczos сглаживают
+  субпиксельные переходы; порог `perceptualColorDistSq` (ниже) может сливать
+  близкие оттенки; отдельной метрики «сохранности границ» нет.
+- **Размытие важных деталей**: Chaikin/Lanczos/bilateral вместе уменьшают
+  контраст 1–2 px элементов; на `smile` (34,6 % прозрачного фона) граница
+  контура остаётся читаемой (визуально по `quantized.png`), но «хвост» палитры
+  растёт.
+
+### 2.4 B. Color quantization
+
+- **Выбор числа цветов** (`estimateOptimalColorCount`, `quantize.ts:223-298`):
+  гистограмма 5-битных бинов (32³ = 32 768 в RGB; 128 бинов по яркости в
+  grayscale); значимые бины: `count ≥ max(3, opaque·0.0008)` или акцентный бин
+  (`detailCount ≥ 3` и `detailCount·2 ≥ count`); farthest-point от самого
+  частого бина; `score = minDistSq · frac^0.32`, для акцентных `frac` поднята до
+  `≥ 0.02`; остановка при `minDistSq < (28 − sens·20)²` (при sens 55: 17.0;
+  `chromaGain = 0.78 + 0.55·0.68 = 1.154`); максимум `maxAutoColors = 24`,
+  в `vektorBridge.ts:286` зажимается до `2..16`.
+- **Perceptual color distance** (`perceptualColorDistSq`, `quantize.ts:51-75`):
+  `0.55·dL² + chromaGain·(1.05·dRG² + 0.85·dYB²)`, где
+  `L = 0.299R+0.587G+0.114B`, `RG = R−G`, `YB = (R+G)/2 − B`. Это **не** CIELAB
+  и не ΔE: в `colorAnalysis.ts`/`yarnAndCost.ts` для островков и сопоставления
+  пряжи используется ΔE76 (`rgbToLab`), т.е. в проекте две разные «перцептивные»
+  метрики. Численных доказательств вреда не получено (гипотеза C-3).
+- **Формирование палитры** (`buildColorCentroids`, `quantize.ts:300-416`):
+  farthest-point по взвешенным бинам (вес `count^0.45`, акцентный – не ниже
+  `(total·0.02)^0.45`), 10 итераций Lloyd (центроид = среднее по бинам с
+  весом `count`), нормализация в grayscale, слияние центроидов с
+  `perceptualColorDistSq < (10 − sens·7)²` (≈ 6.15 при 55). Центроиды не
+  «привязаны» к существующим цветам изображения — это средние по бинам, поэтому
+  смешанные цвета краёв образуют отдельные центроиды с малой поддержкой.
+- **Назначение пикселей**: ближайший центроид по `perceptualColorDistSq`
+  (с весом чувствительности для customPalette; в авто-режиме веса = 1).
+  `despeckle`: `defringeAntiAliasedEdges` (перекрашивает пиксель, лежащий на
+  отрезке между двумя противоположными цветами, если t ∈ [0.08, 0.92] и
+  расстояние до отрезка ≤ 26) и 3×3 фильтр (перекрашивает пиксель, если у него
+  ≤ 2 соседа своего цвета и maxFreq ≥ 5 в окне 3×3).
+- **Какие цвета объединяются / остаются раздельными (факты):**
+  - палитра на 6 из 11 кейсов упирается в 16 (`actualColorCount = 16` для
+    `detailed`, `complex`, всех 4 реальных; 13 для `cartoon`, `portrait`,
+    `logo`) — т.е. авто-режим не «выбирает» число, а насыщает потолок;
+  - в реальных PNG `smile` и `logo-flat` (синтетика) в палитре остаются цвета с
+    долей ~0,0–0,2 %: `logo-flat` 5/9 < 1 % (4 цвета ≈ 0,0 %); `smile` 11/16 < 1 %
+    (8 < 0,5 %); `line-art` 3/5 < 1 %; `cartoon` 8/13 < 1 %; `detailed` 9/16 < 1 %;
+    `faces` 5/16 < 1 %; `graffiti` 8/16 < 1 %; `rug` 3/16 < 1 %
+    (см. §3.2, §3.3); при этом `complex` и `gradient` почти без хвоста (1 и 0);
+  - `logo-flat`: 13 центроидов, 4 отброшены (`droppedClusters`, причина
+    `zeroMaskPixels` — кластеры без пикселей в рабочем растре), 4 цвета
+    палитры не дали слоёв (`paletteColorsWithoutLayers`); `line-art`: 6 → 5,
+    dropped 1, noLayer 1; `cartoon`: noLayer 4 (палитра 13, слоёв 9).
+- **Влияние на границы и лишние компоненты:** 87,6 % компонент `smile`, 90,5 %
+  `graffiti`, 54,2 % `faces` приходятся на цвета с долей < 1 %; эти цвета
+  существуют только на кромках/смесях, распадаются на 1–3 px фрагменты; в
+  `vectorDoc` они дают дополнительные слои/контуры, в `contourDoc` — тысячи
+  цепочек.
+- **Почему появляются лишние компоненты (подтверждено):** (а) антиалиасинговые
+  и Lanczos-цвета; (б) защита островков `highDetailMask` (D-2);
+  (в) текстура фото (волокна ковра); (г) 3×3 despeckle не масштабируется на
+  2–4 px пятна; (д) `defringe` устраняет только 1-px смеси ровно между двумя
+  цветами с расстоянием > 40 и t ∈ [0.08, 0.92].
+
+### 2.5 C. Contour extraction
+
+- **Как строятся контуры областей (`vectorDoc`)** — `extractPlanarRegionBezierLoops`
+  (`trace.ts:678-1225`): по crack-границам между различными ярлыками строится
+  граф (`segment` на каждое ребро A|B), каждый сегмент один раз; граф режется на
+  half-arcs в узлах (степень ≠ 2) и замкнутые циклы; каждая дуга сглаживается
+  Chaikin (2–3 итерации) и упрощается (RDP/closed simplify), затем фитится
+  Безье (`fitOpenTimed`/`fitClosedTimed`); half-arc добавляется обоим цветам
+  (правому — прямой, левому — обратный `reverseAnchorChain`); в T-junction
+  (степень 3) сглаживаются проходные узлы (порог выравнивания касательных);
+  затем half-arcs каждого цвета сшиваются в замкнутые полигоны (правило
+  «правого поворота»). `stacking`-режим использует `extractStackedRegionBezierLoops`
+  (`trace.ts:1737-1850`) — маски «ранга ≥ r» с полным заливом нижних слоёв.
+- **Общие границы:** в `vectorDoc` граница A|B фитится один раз и шарится между
+  A и B (reverse anchors); в `contourVectorDoc` (`buildSingleLineBezierContours`,
+  `vektorBridge.ts:817-1006`) каждая граница — отдельная цепь графа. Поэтому
+  `vectorDoc` в cutout-режиме **дублирует** общую границу как «дырку» одного слоя
+  и внешний контур соседнего (подтверждено probe: 100 % exact-дубликатов —
+  межслоевые, разных цветов).
+- **Причины мелких/лишних контуров:** шумовые ярлыки (палитра-хвост, текстура,
+  защищённые островки); в `contourDoc` нет фильтра площади/длины цепи; в
+  `vectorDoc` порог площади `detailThreshold·areaScale = 48 prep px²`
+  (= ~3 рабочих px² при ss=2) очень мал, а защищённые островки обходят и его.
+  Результат: `rug` vector 7528 subpath (467 < 4 px), contour 21 046 (15 154 < 4 px);
+  `faces` 2232/5887; `smile` 1022/1094.
+- **Разрывы и неправильные соединения:** half-arcs в узлах сшиваются жадно по
+  правилу правого поворота; при шумных «шахматных» узлах цепочки могут
+  соединяться неоптимально (гипотеза; визуально не подтверждено на реальных
+  данных, кроме тысяч коротких цепочек). `contourDoc` при deg-4 продолжает
+  только ту же пару цветов — пересечения разных границ в одной вершине
+  разделяются (код `vektorBridge.ts:901-918`).
+- **Сложные формы и отверстия:** вложенность в production определяется по первой
+  точке sample-полигона (`buildAnchorContourHierarchy`, `trace.ts:1417-1426`;
+  `buildContourHierarchy`, `trace.ts:1255-1263`) — без проверки пересечений
+  (риск, см. Co-2); в диагностике (TASK 008.1/008.2) исправлено, поэтому
+  `layers.holeSubpathCount` в отчёте — строгая метрика, а production-группировка
+  может отличаться на пересекающихся контурах.
+- **Влияние smoothing/simplification:** Chaikin 2 итерации (auto) срезает углы
+  и сжимает мелкие петли; `simplifyClosedPolygon` (RDP) с допуском
+  `simplifyTolerance` (1,0 × scale при poly; в auto — внутри fit);
+  `relaxSpanInterior` сдвигает точки не дальше `0.55·fitTolerance`; эффект на
+  визуальное качество не измеряется.
+
+### 2.6 D. Bezier fitting (`geometry.ts`)
+
+- **Алгоритм:** `fitClosedLoopToBezierAnchors` / `fitOpenChainToBezierAnchors`
+  (Schneider-style): сжатие коллинеарных точек → Chaikin (2 auto / 3 smooth /
+  2 tight) → поиск углов `detectCornerIndices` (двойное окно `windowDist=4.6·scale`
+  и `1.65×`, порог `cornerAngle=55°`, подавление немаксимумов) → разбиение на
+  спаны → `relaxSpanInterior` (4 прохода) → рекурсивный `fitCubicSubchainRecursive`
+  (хордовые параметры, `generateBezierSegment`, до 4 итераций репараметризации,
+  `tryCircularArcCubic` до 135°, глубина ≤ 10, flat-collapse при chord deviation
+  ≤ `min(0.32·scale, 0.35·fitTol)`) → `coalesceSmoothBezierSegments` (2 прохода
+  попарного слияния при joinDot ≥ 0.85 и ошибке ≤ 1.18·fitTol).
+- **Допуски** (`resolveCurveParams`, `geometry.ts:843-886`): `tolScale = scale^0.85`
+  (= 1,80 при ss=2); `auto`: `fitTolerance = max(0.4, simplifyTol·1.05)·tolScale`
+  = **1,89 prep px** (≈ 0,95 рабочего px при ss=2 и trace=working); `smooth`:
+  `max(0.55, tol·1.45)·tolScale` = 2,61; `tight`: `max(0.28, tol·0.72)·tolScale`
+  = 1,30; `poly`: RDP `simplifyTol·scale`.
+- **Возможные overshoot и потеря формы:** нет метрики отклонения подогнанной
+  кривой от сырой цепочки; Chaikin + relax + flat-collapse могут сглаживать
+  острые углы и мелкие выступы; coalesce может «выпрямлять» плавные участки.
+  Это **гипотеза** до появления метрики точности (Co-3) и визуального датасета.
+- **Влияние числа anchors:** `vectorDoc` avg nodes/subpath 7,5–8,5 (реальные
+  лица/смайл/ковёр), 11,8 (graffiti), 4,2 (line-art), **98,2** (gradient-soft —
+  длинные плавные границы, это норма для категории); `contourDoc` 2,2–3,9.
+  Большое число anchors на градиентах — не дефект; на шумных контурах — это
+  десятки тысяч коротких цепочек.
+- **Причины высокой стоимости `bezierFit`:** фит выполняется для каждого
+  half-arc в `vectorDoc` и **для каждой цепи** в `contourDoc` (без фильтра);
+  на цепь приходится Chaikin + угловой анализ O(n·window) + relax + рекурсивный
+  фит + coalesce. Probe-разделение: `complex` — vectorDoc 0,98 с / contourDoc
+  2,56 с; `rug` — 5,98 с / 5,15 с; `smile` — 0,43 с / 0,38 с. Т.е. на синтетике
+  доминирует `contourDoc`, на `rug` — примерно поровну. Стоимость коррелирует с
+  числом и длиной сырых цепочек (`rawBoundaryChainPoints` contourDoc: 132 145
+  `complex` → 5,2 с; 246 953 `rug` → 9,9 с; 24 317 `smile` → 0,87 с; но
+  `line-art` 54 616 → 0,74 с — прямые линии дешевле из-за flat-collapse).
+
+### 2.7 E. Thin details (`thinDetails.ts`)
+
+- **Извлечение:** BFS всех 4-связных компонент `maskedLabels`; критерий
+  «тонкий вытянутый контрастный»: `area ∈ [6, maxElongatedArea]` (152 prep px),
+  `span ≥ max(4.5, (6.5−sens·2.2)·scale)` = 10,9 prep px, `estWidth = 2·area/boundaryEdges
+  ≤ (1.5+sens·0.72)·scale` = 3,86 prep px, `span²/area ≥ 4.2`,
+  `maxContrastSq ≥ (86−sens·42)²` (≈ 60,8) — контраст считается через
+  `perceptualColorDistSq` к самому контрастному 4-соседу (или к прозрачности).
+- **Skeletonization:** все тонкие компоненты **одного цвета** объединяются в
+  один bbox (`perCluster`, `thinDetails.ts:405-427`) → локальная маска →
+  `zhangSuenThin` (до 16 итераций, 2 подшага) → `traceSkeletonPolylines`
+  (8-связный обход от узлов/концов, fallback для замкнутых петель) →
+  `bridgeNearbyPolylines(maxGap = (3.2+sens·2.4)·scale = 9,28 prep px)`.
+- **Bridging:** жадное слияние концов двух цепочек, если расстояние ≤ maxGap и
+  касательные в концах выровнены с направлением соединения (dot ≥ 0.65).
+  Реализация `while (mergedAny) { for i … for j … }` после каждого слияния
+  заново проверяет все пары — O(k³); на `faces` (1837 цепочек) это 160,6 с
+  (probe).
+- **Какие детали теряются после downsampling:** 1-px линии при уменьшении
+  > 2× могут исчезнуть до thin-прохода (не измеряется); thin-проход ищет
+  только компоненты ≥ 6 prep px и contrast ≥ 60,8 — малоконтрастные тонкие
+  линии (светло-серые на белом) не извлекаются; `line-art` (2 цвета, 15
+  штрихов) показывает, что большинство линий там остаются заливками (не thin).
+- **Какие линии превращаются в островки:** любой тонкий компонент **без**
+  успешного бриджинга/фита остаётся в `cleanedLabels`? Нет — если `emittedAny`,
+  пиксели всех компонент кластера растворяются в соседей (3 прохода, затем
+  фон -1); если в кластере не сгенерировано ни одного штриха — пиксели остаются
+  как обычные заливки (островки). На реальных кейсах `pxThin` 2980–25 895 — т.е.
+  тысячи пикселей удаляются из заливок и заменяются штрихами; при этом
+  `pxDissolve` (22 946 на `rug`) растворяет остальное.
+- **Ложные срабатывания (факт):** `thinDetails.png` для `rug-photo` — множество
+  коротких красных штрихов, разбросанных по ковру и полу (волокна/блики);
+  `faces` — 574 штриха по веснушкам/коже/фрагментам контуров; `smile` — 203
+  (фрагменты контурных линий). На синтетике `line-art` — 15 ровных штрихов,
+  соответствующих настоящим тонким линиям; `complex` — 45 коротких косых
+  фрагментов (реально тонкие диагонали).
+- **Что невозможно представить в текущей структуре `VectorDocument`:** тонкий
+  штрих — это `VectorPath` с `fill:'none'`, `stroke: цвет`, `strokeWidth` 0,6–?
+  (open subpath, `trace.ts:2104-2128`) и **не попадает в `colorMap`**
+  (пиксели растворены в соседние цвета). Для tufting-ворса линия толщиной
+  1–2 px не является областью, которую можно забить пучком; расход пряжи и
+  анализ сложности (`colorMap`/`palette`) штрихи не видят. Т.е. штрихи —
+  декоративный векторный слой, не участвующий в tufting-расчёте (подтверждено
+  кодом `traceWorker.ts:252-273`, `yarnAndCost.ts`).
+
+### 2.8 F. Layer generation
+
+- **Формирование слоёв** (`trace.ts:1880-1902`, `2050-2142`): `baseClusters` =
+  цвета палитры с `pixelCounts > 0` (фон — только через rugMask/alpha, т.к.
+  `ignoreBackground:false`); в `cutout` слои сортируются по убыванию
+  `pixelCounts`, в `stacking` — по яркости (тёмный подложка → светлый сверху) с
+  тай-брейком по площади; для каждого кластера `rawLoops` → `buildAnchorContourHierarchy`
+  (порог площади 48 prep px² + `keepSmallLoop` для защищённых островков) →
+  группы (внешний контур + отверстия) → `VectorPath` на группу; имя слоя
+  `Слой N (#HEX)`, имя пути `Контур k`; `opacity:1`, `visible:true`.
+- **Цвета:** слой получает `palette[clusterIdx]`; цвета палитры без слоёв
+  (cartoon 4/13, logo 4/9, line-art 1/5) остаются в палитре/colorMap, но не
+  редактируются как слои; `vectorDocLayerOrderMatchesPalette = false` во всех
+  11 кейсах (следствие сортировки по площади).
+- **Мелкие компоненты:** `dissolve` 31 prep px + защита (≥3 px, маска или
+  ΔE > 24); защищённые островки дополнительно не отсекаются по площади
+  (`collectProtectedIslandPoints` → `keepSmallLoop`), поэтому даже 3–5-пиксельные
+  островки становятся отдельными `VectorPath`/subpath (при 720–9310 tiny
+  компонент в рабочем растре — тысячи путей: `rug` 6026 путей, `smile` 1000,
+  `faces` 2094).
+- **Правила удаления/объединения:** растворение в **самого частого 4-соседа**
+  (по числу общих границ пикселей); в `contourDoc` порог 48 prep px (в 1,55×
+  больше) + удаление антиалиасинговых кластеров-прослоек
+  (`suppressAntialiasFringe`); при слиянии customPalette/UI
+  `mergeSimilarColors` объединяет цвета по ΔE уже после трассировки (в
+  benchmark не измеряется).
+- **Пригодность для tufting workflow:** плюсы — один слой = один цвет пряжи,
+  палитра совпадает с colorMap по составу, отверстия представлены subpath'ами,
+  есть открытые thin-штрихи и единый контурный документ. Минусы — десятки
+  «пустых» по площади цветов-слоёв, тысячи путей-микрокомпонент (редактирование
+  и экспорт PDF 1:1 тяжелеют), тонкие штрихи не участвуют в расчёте пряжи,
+  порядок слоёв не совпадает с порядком палитры, «семантических» имён нет
+  (только цвет).
+
+---
+
+## 3. Результаты benchmark
+
+### 3.1 Условия
+
+- `npm run benchmark` (version 3, 7 синтетических категорий): Windows x64,
+  Node v22.18.0, 33 539 мс, 7/7 ok.
+- `npm run benchmark -- --images <temp>/real-009 --out <temp>/bench-real-009 --capture`:
+  те же 7 синтетических + 4 локальных PNG; 329 556 мс (5,5 мин), 11/11 ok.
+  Результаты и изображения — во временной папке вне репозитория
+  (`%TEMP%/opencode/bench-real-009`), в Git не попадают.
+- Настройки фиксированы: `DEFAULT_TRACE_SETTINGS` (`autoColorCount=true`,
+  `colorCount=5` (запрошенное), `globalColorSensitivity=55`,
+  `supersampleFactor=2`, `bilateralFilter=true/55`, `thinDetailStrokes=true/60`,
+  `topologyMode='cutout'`, `curveMode='auto'`, `smoothing=60`,
+  `detailThreshold=12`, `simplifyTolerance=1.0`, `cornerAngle=55`,
+  `ignoreBackground=true` → в пайплайне принудительно `false`, `despeckle=true`,
+  `maxTraceDimension=640`, `preserveSmallDetails=true` (по умолчанию)).
+- Память — единственный замер RSS после кейса, без GC: реальные кейсы
+  500–572 МБ, синтетика 306–520 МБ.
+
+### 3.2 Синтетика (7 категорий, version 3)
+
+| Кейс | Вход → trace → prep | trace мс | Цвета act/pal | Комп. (tiny) | thin | vSub / anchors | cSub | dup exact/approx | deg | holes / слои |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| cartoon-face | 640×480 → 640×480 → 1280×960 | 1 373 | 13 / 13 | 96 (77) | 0 | 29 / 261 | 38 | 5 / 3 | 4 | 5 / 9 |
+| portrait-soft | 512×640 → 512×640 → 1024×1280 | 2 586 | 13 / 13 | 166 (126) | 8 | 52 / 505 | 90 | 5 / 2 | 8 | 5 / 13 |
+| logo-flat | 512×512 → 512×512 → 1024×1024 | 3 592 | 13 / 9 | 24 (17) | 0 | 12 / 98 | 7 | 2 / 2 | 0 | 3 / 5 |
+| detailed-illustration | 768×576 → 768×576 → 1536×1152 | 7 861 | 16 / 16 | 1 595 (1 222) | 13 | 941 / 4 804 | 738 | 225 / 72 | 155 | 290 / 16 |
+| line-art | 640×640 → 640×640 → 1280×1280 | 5 164 | 6 / 5 | 2 661 (2 528) | 15 | 1 220 / 5 148 | 366 | 231 / 41 | 127 | 371 / 4 |
+| gradient-soft | 512×512 → 512×512 → 1024×1024 | 2 145 | 5 / 5 | 28 (23) | 0 | 5 / 491 | 4 | 0 / 0 | 0 | 0 / 5 |
+| complex-composition | 800×600 → 800×600 → 1600×1200 | 10 815 | 16 / 16 | 1 415 (720) | 45 | 831 / 6 687 | 2 464 | 34 / 30 | 44 | 41 / 16 |
+
+Тайминги стадий (мс, синтетика; `cce` — colorCountEstimation):
+
+| Кейс | highDetail | prep | cce | quant | thin | small | contour | bezierFit | asm | total |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| cartoon-face | 492 | 187 | 16 | 128 | 78 | 128 | 67 | 155 | 8 | 1 335 |
+| portrait-soft | 444 | 210 | 16 | 133 | 337 | 369 | 176 | 507 | 33 | 2 484 |
+| logo-flat | 865 | 617 | 56 | 352 | 273 | 425 | 247 | 275 | 27 | 3 460 |
+| detailed-illustration | 2 413 | 818 | 75 | 565 | 417 | 476 | 576 | 1 998 | 64 | 7 630 |
+| line-art | 1 309 | 752 | 52 | 354 | 382 | 528 | 541 | 743 | 95 | 5 065 |
+| gradient-soft | 277 | 512 | 32 | 238 | 146 | 228 | 233 | 162 | 13 | 2 085 |
+| complex-composition | 2 394 | 873 | 69 | 591 | 429 | 374 | 423 | 5 198 | 57 | 10 626 |
+
+Структурные факты по синтетике: `vectorDocLayerOrderMatchesPalette = false` во
+всех 7; `paletteFullyUsedInColorMap = true` во всех; `droppedClusters`: logo 4,
+line-art 1; `paletteColorsWithoutLayers`: cartoon 4, logo 4, line-art 1; `short`
+контуры (`vectorDoc`/`contourDoc`): detailed 98/166, line-art 217/126, complex
+63/718; `approximateDuplicateSubpaths` `contourDoc`: complex 310, detailed 86,
+line-art 60; highDetail покрытие prep: complex 1 530 000/1 920 000 = 79,7 %,
+detailed 19,5 %, line-art 24,6 %, logo 3,1 %, cartoon 2,7 %, gradient 0.
+`thinDetailStrokes` почти всегда несколько (0–45), `pxThin` 0–2 071.
+
+### 3.3 Реальные PNG (локальная среда, вне репозитория)
+
+Найденные пригодные PNG (все 8-бит, non-interlaced, декодируются текущим
+`scripts/lib/png.ts`):
+
+| id в benchmark | Файл (локально) | Размер | Содержимое | Категория |
+|---|---|---|---|---|
+| `local-smile` | `C:\tafting\source\smile.png` | 512×512 RGBA, 34,6 % прозрачного фона | Плоский мультяшный смайл (4 основных цвета + антиалиасинг) | flat cartoon / logo |
+| `local-faces-illustration` | `C:\tafting\source\Generated Image December 09, 2026 - 11_04AM.png` | 896×1195 RGBA | Мультяшная иллюстрация: 5 лиц на цветном геометрическом фоне | cartoon/illustration с лицами, complex composition |
+| `local-rug-photo` | `C:\tafting\source\KIE.AI_Seedream5.png` | 1024×1024 RGB | Фото/рендер тафтинг-ковра-смайла на деревянном полу (текстура ворса, градиенты, близкие бежевые/коричневые) | photo / realistic / complex |
+| `local-graffiti-illustration` | `C:\tafting\vektorlab\public\assets\aistudio\Generated_Image_December_07__2026_-_5_25PM_db9f00f0.png` | 1195×896 RGBA | Граффити-иллюстрация с плавными градиентами (из `SAMPLE_ASSETS`) | detailed illustration / gradients |
+
+Не использованы: остальные PNG в `C:\tafting\vektorlab\public\assets\aistudio\`
+— это **скриншоты UI приложения** (панель «Палитра вектора», split-превью,
+полосы прокрутки), не исходники; JPEG-файлы (`panter.jpg` — монохромная
+пантера из `SAMPLE_ASSETS`, `smile bg.jpg`, `photo_…jpg` — лист с эскизом и
+водяным знаком, и др.) существуют локально, но текущий PNG-кодек benchmark
+**не декодирует JPEG** (ограничение формата, см. `docs/vectorization-diagnostics.md`),
+поэтому они не прогонялись.
+
+Метрики (из прогона `--images`, 329,6 с суммарно):
+
+| Кейс | Вход → trace → prep | trace мс | Цвета act/pal | Комп. (tiny) | thin | vSub / anchors | cSub (short) | dup exact/approx | deg | holes / слои |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| local-smile | 512×512 → 512×512 → 1024×1024 | 19 620 | 16 / 16 | 3 486 (2 960) | 203 | 1 022 / 7 714 | 1 094 (847) | 7 / 45 | 81 | 20 / 16 |
+| local-faces-illustration | 896×1195 → 600×800 → 1200×1600 | 155 530 | 16 / 16 | 7 901 (4 510) | 574 | 2 232 / 18 956 | 5 887 (3 496) | 51 / 89 | 369 | 124 / 16 |
+| local-graffiti-illustration | 1195×896 → 800×600 → 1600×1200 | 9 895 | 16 / 16 | 4 927 (3 311) | 58 | 692 / 8 200 | 733 (321) | 19 / 16 | 191 | 61 / 16 |
+| local-rug-photo | 1024×1024 → 800×800 → 1600×1600 | 102 078 | 16 / 16 | 16 347 (9 310) | 414 | 7 528 / 56 903 | 21 046 (15 154) | 1 137 / 97 | 470 | 1 239 / 16 |
+
+`island=1, maxDepth=2` только у `local-rug-photo` — единственный случай
+трёхуровневой вложенности в выборке; у остальных `maxDepth=1, island=0`.
+`contourDoc` exact-дубликаты: 64 (`smile`), 41 (`faces`), 5 (`graffiti`),
+103 (`rug`) — мелкие 2-anchor open-цепи, детали см. §5.2 (гипотеза).
+
+Тайминги стадий (мс, реальные):
+
+| Кейс | highDetail | prep | quant | thin | small | contour | bezierFit | asm | total | trace (wall) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| local-smile | 738 | 458 | 310 | **15 790** | 344 | 376 | 866 | 63 | 19 056 | 19 620 |
+| local-faces-illustration | 3 059 | 1 005 | 606 | **142 281** | 500 | 802 | 3 312 | 263 | 152 289 | 155 530 |
+| local-graffiti-illustration | 2 495 | 957 | 625 | 663 | 443 | 617 | 2 306 | 93 | 8 756 | 9 895 |
+| local-rug-photo | 3 731 | 1 236 | 747 | **72 305** | 919 | 1 179 | 9 867 | 1 947 | 92 362 | 102 078 |
+
+Дополнительные факты (`details`/`colors`): `pxThin` = 11 527 / 25 895 / 2 980 /
+22 276; `pxDissolve` = 8 672 / 10 551 / 14 130 / 22 946; `highDetailCellsPrep` =
+333 974 (31,8 % от 1 048 576) / 1 057 500 (55,1 % от 1 920 000) / 510 000
+(26,6 % от 1 920 000) / 760 000 (29,7 % от 2 560 000); `rawBoundaryChainPoints`
+(contourDoc) = 24 317 / 108 212 / 59 554 / 246 953.
+
+Распределение палитры («хвост» — цвета с долей < 1 % площади):
+
+| Кейс | pal | цветов < 1 % (их доля площади) | < 0,5 % | компонент от цветов < 1 % |
+|---|---:|---:|---:|---:|
+| local-smile | 16 | 11 (3,50 %) | 8 | 3055 / 3486 = **87,6 %** |
+| local-faces-illustration | 16 | 5 (2,92 %) | 1 | 4284 / 7901 = **54,2 %** |
+| local-graffiti-illustration | 16 | 8 (2,42 %) | 6 | 4461 / 4927 = **90,5 %** |
+| local-rug-photo | 16 | 3 (0,63 %) | 3 | 1492 / 16347 = 9,1 % |
+| cartoon-face (синт.) | 13 | 8 (1,26 %) | 7 | 73 / 96 = 76,0 % |
+| portrait-soft (синт.) | 13 | 6 (1,25 %) | 5 | 84 / 166 = 50,6 % |
+| logo-flat (синт.) | 9 | 5 (0,75 %) | 4 | 16 / 24 = 66,7 % |
+| detailed-illustration (синт.) | 16 | 9 (2,97 %) | 6 | 1446 / 1595 = 90,7 % |
+| line-art (синт.) | 5 | 3 (0,59 %) | 3 | 1869 / 2661 = 70,2 % |
+| complex-composition (синт.) | 16 | 1 (0,02 %) | 1 | 67 / 1415 = 4,7 % |
+
+Как читать таблицу: «хвостовые» цвета — не всегда ошибка (шаги градиентов
+кожи/волос в `cartoon-face`/`portrait-soft` частично легитимны), но именно они
+дают 50–91 % всех компонент на плоских/иллюстративных и мультяшных кейсах.
+`gradient-soft` (0 хвостовых) и `complex-composition` (1) — контрольные примеры
+чистой палитры; `rug-photo` — пример, где хвост мал, а компоненты даёт текстура.
+
+### 3.4 Таблица проблем по категориям
+
+| Категория | Основные проблемы | Подтверждающие метрики | Вероятная причина | Приоритет |
+|---|---|---|---|---|
+| cartoon-face (синт.) | Палитра 13 из 276 входных цветов (в сюжете есть градиенты кожи/волос); 8 цветов < 1 % (1,26 %) дают 73/96 компонент (76 %); 4 цвета палитры без слоёв; 5 exact-дубликатов | pal 13, inCol 276, tail 8 (1,26 %) → 73/96 компонент, exactDup 5, noLayer 4, highDetail 492 мс (37 %) | Мелкие шаги градиента + Lanczos-смеси контуров + `highDetailMask`; `vectorDoc` cutout общие границы | P1 |
+| portrait-soft (синт.) | Мягкие градиенты кожи → 6 цветов < 1 % дают 84/166 компонент (50,6 %); 8 thin-штрихов (веснушки/контуры); `bezierFit` 507 мс | pal 13, tail 6 (1,25 %) → 84/166, thin 8, highDetail 444 мс | Текстура/градиент + accent floor; thin-проход ловит мелкие компоненты | P1 |
+| logo-flat (синт.) | 5 входных цветов → 13 центроидов, палитра 9 (4 цвета ≈ 0 %, 4 dropped, 4 noLayer), 5 слоёв; highDetail+prep 1,48 с (43 %) при 0 thin | inCol 5, act 13, pal 9, dropped 4, noLayer 4, under1 % 5, hi 865 + prep 617 мс | Lanczos создаёт 306 цветов; accent floor; `maxAutoColors` cap; дуальные пороги dissolve | P0 |
+| detailed-illustration (синт.) | 9/16 цветов < 1 % дают 90,7 % компонент; 1222/1595 tiny; 225 exact-дубликатов и 155 degenerate subpath; 290 отверстий; 1998 мс fit | pal 16, tail 9 (2,97 %) → 1446/1595, tiny 1222, exactDup 225, deg 155, cSub 738, highDetail 2,4 с | Шумные ярлыки от смесей + защита островков; contourDoc без фильтра; дубли — общие границы cutout | P1 |
+| line-art (синт.) | 2528/2661 компонент tiny (95 %); 231 дубль, 127 вырожденных, 371 «отверстие»; палитра 5 при 2 входных цветах | tiny 95 %, act 6, pal 5, tail 3 (0,59 %), holes 371, cSub 366 (short 126), thin 15 | 2-цветная линия после Lanczos → 287 цветов; защита островков; тонкие линии частично в thin | P1 |
+| gradient-soft (синт.) | Чистый кейс: 5 цветов, 5 контуров, 0 дублей/аномалий; 491 anchors (98/контур) — норма для длинных плавных границ; highDetail+prep 789 мс (38 %) | pal 5, comp 28 (23), sub 5 / anchors 491, fit 162 | Нет дефектов качества; стоимость — `highDetailAnalysis` (2 прохода) и preprocessing | P2 (только perf) |
+| complex-composition (синт.) | 831 vSub / 2464 cSub (718 short), 720 tiny; 45 thin; `bezierFit` 5,2 с (49 %); contourDoc exact-дубль 1, approx 310; highDetail 80 % prep | cSub 2464, shortC 718, fit 5198 мс, tiny 720, hiPrep 1,53M/1,92M | Много мелких деталей + 16 цветов; contourDoc без фильтра; O(k³) не задействован (45 штрихов) | P1 |
+| local-smile | 4 цвета 94,4 % → палитра 16 (11 цветов < 1 %, 87,6 % компонент); 16 слоёв для 4-цветного смайла; 1000 путей, 1022 subpath, 203 ложных thin-штриха; thin 15,8 с (83 %) | tail 11/16, comp 3486 (tiny 2960), vSub 1022, cSub 1094 (847 short), thin 203, pxThin 11 527, thin 15 790 мс | Антиалиасинг исходника + Lanczos + accent floor; защита островков; bridge O(k³); contourDoc без фильтра | P0 |
+| local-faces-illustration | 5 цветов < 1 % дают 54,2 % компонент; 7901 компонент; 2232 vSub / 5887 cSub; 574 ложных thin; **155,5 с** (thin 142,3 с — 93 %); 369 degenerate; 16 слоёв | tiny 4510, tail 5/16 → 4284/7901, thin 574 (1174 pts, pxThin 25 895), thinMs 142 281, cSub 5887 (short 3496), vSub 2232, anchors 18 956, fit 3312 мс | Текстура/веснушки + anti-alias; bridge O(k³) на 1837 цепочках кластера `#DE9A47`; contourDoc без фильтра; высокий `FINE_DETAIL_MIN_TRACE_DIM=800` (trace 600×800) | P0 |
+| local-graffiti-illustration | 8/16 цветов < 1 %; 4927 компонент (3311 tiny); 692 vSub / 733 cSub; 58 thin; 2306 мс fit (26 %); highDetail 2,5 с (28 %) | tail 8/16 (2,42 %), comp 4927, tiny 3311, thin 58, fit 2306, hi 2495, vSub 692 (anchors 8200) | Градиенты + Lanczos-смеси; защита островков; мелкие детали реально есть (но 3311 tiny — шум) | P1 |
+| local-rug-photo | 16 347 компонент (9310 tiny); 7528 vSub / 21 046 cSub (15 154 short); 414 ложных thin-штрихов; 1137 exact-дубликатов; 1239 отверстий; **102 с** (thin 72,3 с — 78 %); fit 9,9 с; asm 1,9 с | comp 16347, tiny 9310, vSub 7528, anchors 56 903, cSub 21 046 (short 15 154), thin 414 (pxThin 22 276), thinMs 72 305, fit 9867, hi 3731 | Текстура ворса → шум квантования; защита островков; bridge O(k³) (кластер `#E3BC5B`: 1462 цепочки → 80 с); contourDoc без фильтра; highDetail 73 % входа → trace 800 | P0 (P1 для самого фото-качества) |
+
+**Примечание о контексте категорий:** большое число контуров/anchors само по
+себе не дефект: `gradient-soft` (5 subpath, 491 anchors) и `logo-flat`
+(12 subpath) — норма; `line-art` закономерно имеет много контуров, но 95 % tiny-
+компонент и 371 «отверстие» — признак фрагментации; `detailed`/`complex`
+закономерно сложны, но 225/34 точных дубликатов (общие границы cutout),
+155/44 вырожденных subpath и 720–1222 tiny — шумовые артефакты, а не сюжет.
+
+### 3.5 Визуальная проверка захватов (ограниченная)
+
+Просмотрены `quantized.png`, `thinDetails.png`, `bezier.png`,
+`layerComposition.png` для `local-smile`, `local-faces-illustration`,
+`local-rug-photo`, синтетики `complex-composition`/`line-art`:
+
+- `local-smile/quantized`: визуально чистое квантование (4 основных цвета +
+  антиалиасинговая кромка); при этом в палитре 16 цветов — «хвост» не виден
+  глазом, но создаёт тысячи компонент и 16 слоёв.
+- `local-faces-illustration/quantized` и `layerComposition`: основные области и
+  лица выглядят узнаваемо, цвета близки к исходнику; freckles/мелкие штрихи
+  дают шум; `thinDetails.png` — россыпь коротких красных фрагментов по всему
+  полю, не похожих на линии.
+- `local-rug-photo/quantized`: крупные области (смайл, пол, диван) читаемы,
+  но текстура ковра превращается в крап; `thinDetails.png` — сотни мелких
+  штрихов по ковру и полу (ложные); `layerComposition` визуально ближе к
+  `quantized`.
+- `complex-composition/thinDetails`: 45 коротких диагональных фрагментов на
+  тонких линиях — похоже на реальные тонкие штрихи, но большинство линий
+  остаются заливками; `line-art/thinDetails`: 15 ровных отрезков — корректные
+  тонкие линии.
+
+Это **не** полноценная визуальная оценка качества (нет эталонных пар
+«оригинал ↔ вектор» и оценщика); выводы о форме контуров/overshoot остаются
+гипотезами (§5.2).
+
+### 3.6 Сравнение синтетики и реальных данных
+
+| Показатель | Синтетика (7) | Реальные (4) | Вывод |
+|---|---|---|---|
+| trace, мс | 1 373–10 815 | 9 895–155 530 | На синтетике нет тонкой текстуры → thin-проход дешёвый; на реальных доминирует bridge |
+| доля thin-прохода | 4–14 % (78–429 мс) | 7,6–93,4 % (663–142 281 мс) | Главный риск производительности — реальные изображения |
+| доля `highDetailAnalysis` | 13–37 % | 2–28 % | Второй по значимости на синтетике; 2-й проход на prep — половина |
+| доля `bezierFit` | 8–49 % | 2–26 % | На синтетике `contourDoc` даёт 46–72 % фита |
+| компонент / tiny | 24–2661 / 51–95 % | 3486–16347 / 57–85 % | На реальных на порядок больше; tiny — основная масса |
+| палитра 16 (клампинг) | 2/7 кейсов | 4/4 | Авто-режим упирается в потолок 16 |
+| цветов < 1 % площади | 0–9 из 5–16 | 3–11 из 16 | «Хвост» палитры — общий для плоских/иллюстраций и реальных, не только для фото |
+
+---
+
+## 4. Анализ пяти проблемных направлений
+
+### 4.1 Contours — качество и форма контуров
+
+Что подтверждено:
+
+- **Массовая фрагментация:** `contourDoc` на реальных кейсах 733–21 046 subpath,
+  59–77 % короче 4 px; `vectorDoc` — 692–7528 subpath, 56–467 коротких; в
+  `contourDoc` нет минимального размера цепи (только `anchors.length < 3` для
+  замкнутых), в `vectorDoc` — порог площади 48 prep px² (~3 рабочих px²).
+- **Дубликаты и вырожденные:** exact-дубликаты в `vectorDoc` — 100 % межслоевые
+  общие границы cutout (probe), медианная площадь 3,33 px² (rug), т.е. в
+  основном шумовые островки; вырожденные subpath'ы (замкнутые < 3 точек) 4–470
+  на кейс — приходят из `buildAnchorContourHierarchy`/малых петель.
+- **Отверстия:** до 1239 (`rug`), 371 (`line-art`), 290 (`detailed`), 124
+  (`faces`); `internalIslandCount = 0` везде, кроме `rug` (1, глубина 2).
+  METRIC `holeSubpathCount` диагностики — строгий (TASK 008.2), но production-
+  группировка дыр использует упрощённый containment (риск Co-2).
+- **Мелкие контуры как следствие цвета:** 54–91 % компонент `faces`/`graffiti`/
+  `smile` принадлежат цветам < 1 %; без C-1/D-2 фильтрация контуров лечит симптом, а
+  не причину (но нужна как защита от оставшегося шума).
+- **Форма/overshoot:** не измеряется; Chaikin (2–3 итерации), relax (дрейф ≤
+  0.55·1,89 px), flat-collapse 0.32 px, coalesce (dot ≥ 0.85) теоретически
+  сглаживают мелкие выступы/углы и могут давать отклонения на кривых. Данных
+  для вывода нет → гипотеза Co-3.
+
+### 4.2 Colors — качество цветового разделения и палитры
+
+Подтверждено:
+
+- **Палитра загрязнена смесями:** см. §3.2–3.3; probe `prep`-уникальных цветов
+  (5 → 306 у `logo-flat`, 2 → 287 у `line-art`) и `autoColorCount` с маской/без:
+  `logo-flat` 9/13, `line-art` 5/6, `smile` 9/24(→16). Причина — комбинация
+  Lanczos-смесей, `minSignificantPixels = 0,08 %` и accent floor 0.02.
+- **Авто-режим насыщает потолок:** `actualColorCount = 16` для 6 из 11 кейсов
+  (включая все реальные), `13` ещё для 3; `maxAutoColors = 24` в
+  `estimateOptimalColorCount` затем зажимается до 16. Это не «выбор числа
+  цветов», а выбор максимума при достаточном разнообразии.
+- **Цвета без слоёв/без пикселей:** `droppedClusters` (logo 4, line-art 1),
+  `paletteColorsWithoutLayers` (cartoon 4, logo 4, line-art 1). В реальных
+  кейсах dropped=0/noLayer=0 — потому что хвост всё же имеет пиксели и
+  порождает слои.
+- **Неперцептивная метрика:** `perceptualColorDistSq` — взвешенное RGB-пространство,
+  не CIELAB ΔE (в проекте есть `rgbToLab`/`deltaE` в `colorAnalysis.ts`).
+  Численного вреда не показано; возможна путаница на близких оттенках
+  (кожа/коричневые на `faces`/`rug` — 16 оттенков бежевого/коричневого).
+- **Влияние на границы:** размытие/смешение кромок + независимое назначение
+  пикселей → рваные границы, «островки» на стыках; 3×3 despeckle и 1-px
+  defringe недостаточны при текстуре 2–4 px.
+
+### 4.3 Details — сохранение тонких и мелких деталей
+
+- **Реальные мелкие детали сохраняются избыточно:** `highDetailMask` +
+  защита островков (≥ 3 px, маска или ΔE > 24) сохраняют почти все шумовые
+  пятна (tiny 720–9310). Плюс: настоящие детали (веснушки, буквы, зрачки) не
+  теряются — это надо сохранить при исправлении (баланс).
+- **Тонкие линии/штрихи:** thin-проход находит 8–15 настоящих линий на
+  синтетике (`line-art` 15, `portrait` 8, `detailed` 13, `complex` 45), но на
+  реальных изображениях даёт 203–574 «штрихов», большинство — текстура/шум
+  (видно на `thinDetails.png`). Причины: отсутствие проверки текстуры/формы,
+  мостики до 9,28 prep px, группировка всех компонент цвета в один bbox
+  (при этом skeletonize выполняется по огромному bbox, хотя стоимость
+  скелетизации мала: 0,07–0,36 с).
+- **Растворение тонких пикселей:** `pxThin` 11,5–25,9 тыс. px на реальных
+  кейсах; `pxDissolve` 8,7–22,9 тыс. px; при этом `componentsBeforeThin` →
+  `afterThin` падает незначительно (8952 → 8411 smile; 20499 → 19415 rug):
+  тонкий проход не уменьшает число компонент, он их перекрашивает/переносит в
+  штрихи. Мелкие островки (< 31 prep px) остаются из-за защиты.
+- **Структурное ограничение:** тонкие штрихи — open-path без заливки, вне
+  `colorMap`; в tufting-расчёте (пряжа, сложность) не участвуют; для
+  тонкой линии 1–2 px нет tuftable-представления (минимальная ширина пучка).
+  Это продуктовое ограничение, а не баг реализации (D-3).
+
+### 4.4 Layers — корректность и удобство структуры слоёв
+
+Что хорошо (факты): один слой = один цвет палитры; цвета слоёв всегда в
+палитре (`vectorDocLayerColorsInPalette = true`); нет пустых/невалидных слоёв
+(`emptyLayerCount = 0`, `invalidGeometryLayerCount = 0` во всех кейсах); есть
+единый контурный документ и открытые тонкие штрихи.
+
+Что мешает:
+
+- **Слои-«призраки»:** палитра содержит цвета с ~0 % площади (11 из 16 в
+  `smile`, 5 из 9 в `logo-flat`), каждый становится слоем с микро-путями;
+  `paletteColorsWithoutLayers` (cartoon 4, logo 4, line-art 1) — обратная
+  ситуация: цвет в палитре/colorMap, но слоя нет; пользователь не может его
+  отредактировать.
+- **Избыток путей:** `rug` 6026 путей / 7528 subpath, `faces` 2094, `smile`
+  1000 (16 слоёв), `complex` 774; один путь на каждую связную группу —
+  редактирование/экспорт тяжелеют, при 16 слоях и тысячах путей слои не
+  читаются человеком.
+- **Порядок слоёв ≠ порядку палитры** во всех 11 кейсах (сортировка по
+  площади/яркости vs индексы палитры) — не геометрический дефект, но
+  расхождение UI-палитры и списка слоёв; метрика консистентности это
+  фиксирует (`vectorDocLayerOrderMatchesPalette = false`).
+- **Дубликаты границ cutout:** каждая общая граница рисуется дважды (в двух
+  слоях); `exactDuplicateSubpaths` 2–1137. Для cutout-геометрии это норма,
+  но для экспорта/редактирования это дубли; `contourVectorDoc` даёт
+  однократное представление.
+- **Нет семантической группировки:** имена «Слой N (#HEX)», «Контур k»;
+  один слой на цвет, а не на объект. Для tufting «слой = цвет пряжи» — верно;
+  но для редактирования объектов/сюжета структуры нет (это фича-запрос, не
+  дефект).
+- **Неточная топология дыр в production:** см. Co-2.
+
+### 4.5 Speed — скорость обработки
+
+Факты (benchmark + probes):
+
+- Худший кейс — `local-faces-illustration` 155,5 с; `local-rug-photo` 102,1 с;
+  `local-smile` 19,6 с; синтетика 1,4–10,9 с. На реальных кейсах 78–93 %
+  времени — `thinDetailExtraction` из-за `bridgeNearbyPolylines` (O(k³)):
+  probe `smile` bridge 13,14 с из 13,37 с thin; `rug` 94,52 с из 94,97 с;
+  `faces` 171,2 с из 172,1 с (скелет 0,36 с, трассировка 0,09 с, фит 0,39 с).
+- `bezierFit` — вторая статья: 5,2 с (`complex`, 49 %), 2,0 с (`detailed`,
+  26 %), 9,9 с (`rug`, 10,7 % от trace; 52 % без thin), 3,3 с (`faces`, 2 % от
+  trace). Split probe: contourDoc 46–72 % `bezierFit`.
+- `highDetailAnalysis` — 0,28–3,73 с; на `logo-flat` 865 мс при общем
+  3592 мс (24 %) из-за 2 проходов + аллокации объектов Lab на каждый пиксель.
+- `documentAssembly` — до 1,9 с (`rug`, O(L²) `buildAnchorContourHierarchy` на
+  7528 петлях); на остальных ≤ 263 мс.
+- `preprocess` — 0,19–1,24 с (0,5–0,76 с на 512×512 синтетике — заметная доля
+  14–25 % из-за fixed cost `ss=2` и Lanczos+clamp+xBR).
+- Масштабирование: стоимость растёт с площадью prep (×4 к числу пикселей trace)
+  и, для шумных/реальных изображений, с числом компонент/цепочек; правило
+  `hasFineDetail → trace ≥ 800` увеличивает площадь trace в 1,56× (prep в 2,44×)
+  для всех реальных кейсов и `complex`.
+- Узкие места по приоритету: **bridge O(k³)** ≫ `bezierFit` (число и длина
+  цепочек) > `detectHighDetailGridMask` (2 прохода, объекты) > `documentAssembly`
+  O(L²) на шумных кейсах > `preprocess` (Lanczos 6-tap ×2 + xBR) > квантование
+  (0,13–0,75 с).
+
+### 4.6 Система оценки качества по пяти направлениям
+
+Численных «quality score» без методики не вводим; ниже — какие критерии чем
+можно измерять.
+
+| Направление / критерий | Уже измеряется (диагностика TASK 008) | Можно измерять автоматически (предложения) | Требует визуальной оценки человеком |
+|---|---|---|---|
+| **Contours** | | | |
+| Сохранение силуэта | `bbox`, длина контура, число subpath/anchors | отклонение Безье от сырой цепочки (Hausdorff/среднее/макс.), IoU заливки `vectorDoc` против `colorMap`/эталонной маски | контур «похож» на объект, читаемость формы |
+| Отсутствие лишних контуров | `shortContourCount`, `subpathCount`, `exact/approx duplicate`, `degenerateSubpaths` | площадь/периметр распределения контуров, доля контуров < min tuft length/area, число subpath на 1000 px | визуальный шум контуров на превью |
+| Точность границ | длины, bbox | расстояние от границы `vectorDoc` до границы `colorMap` (average/max), смещение при `ss=1,2,4` | совпадение границы с исходником, дрожание |
+| Отсутствие разрывов | `closedSubpathCount`, `openSubpathCount` (только статистика) | число замкнутых компонент, «дырки» в заливке (IoU ≈ 1), число open-path не из thin | разрывы линий/контуров на конкретных сюжетах |
+| Отсутствие overshoot | **не измеряется** | max/mean отклонение кривой от сырой цепочки, выход за bbox/выпуклую оболочку, доля сегментов с отклонением > допуска | «неправильные» изгибы на углах/мелких деталях |
+| **Colors** | | | |
+| Сохранение визуально важных различий | `paletteSize`, `clusters[*].prepShare`, `inputUniqueColors` | доля площади в цветах > X %, ΔE между центроидом и медианой исходных пикселей кластера, число склеенных сюжетных цветов на эталонном наборе | «тот же это цвет или нет» |
+| Отсутствие дробления палитры | число цветов < 1 %, < 0,5 %; `droppedClusters`/`noLayer` | tail share, число цветов с площадью < min tuft area, «линейность» центроидов между двумя другими цветами (blend detection) | лишние оттенки на палитре |
+| Отсутствие объединения принципиально разных цветов | **не измеряется** напрямую | ΔE между объединёнными кластерами, число исходных цветов в кластере, проверка на контрольных парах (красный/оранжевый, тёмно-синий/чёрный) | различие, важное для сюжета |
+| Пригодность палитры для tufting | `paletteSize`, площади цветов (из `prepShare`/`workingShare`) | минимальная площадь цвета в см² при заданной ширине пучка, число цветов относительно доступной пряжи | приемлемость с точки зрения мастера |
+| **Details** | | | |
+| Сохранение важных мелких элементов | `tinyComponentTotal`, `componentSizeStats`, `thinStrokes` | число компонент 3–50 prep px вне текстуры vs внутри, IoU мелких деталей на контрольном наборе | читаемость глаз/веснушек/букв |
+| Отсутствие случайных точек/островков | `tinyComponentTotal` (в рабочем растре) | доля tiny-компонент, приходящихся на цвета-хвост, доля защищённых маской островков | визуальный шум («крап») на заливках |
+| Сохранение тонких линий | `thinStrokes`, `thinStrokePoints`, `thinStrokeSegments`, `pxThin` | длина/кривизна штрихов, привязка к исходному контрастному хребту (recall/precision на разметке), доля растворённых пикселей | штрихи соответствуют линиям/усам, а не текстуре |
+| Отсутствие визуального шума | `pxDissolve`, `pxThin`, `componentsBefore/AfterThin` | число штрихов на 1000 px, средняя длина штриха, доля одиночных штрихов | шум/«усы» на гладких областях |
+| **Layers** | | | |
+| Корректное разделение объектов | `layerCount`, `pathCount`, `subpathCount`, `holeSubpathCount` | число слоёв vs число цветов с площадью ≥ порога, площадь на слой, число путей на слой | логичность группировки в панели слоёв |
+| Логичная структура слоёв | `emptyLayerCount`, `invalidGeometryLayerCount`, `invalidColorLayerCount`, `paletteColorsWithoutLayers` | палитра=слои (1:1), площадь/компоненты на слой, сортировка слоёв | понятность имён/порядка для пользователя |
+| Отсутствие дубликатов и лишних компонент | `exact/approx duplicate` (в т.ч. отдельно по документам), `nestedSubpathCount` | доля дубликатов, приходящаяся на tiny-островки; геометрическое сравнение `vectorDoc` и `contourDoc` | совпадение контуров в документе |
+| Удобство редактирования | **не измеряется** | число якорей/путей на слой, число слоёв, время открытия/рендера | удобство в UI (субъективно) |
+| **Speed** | | | |
+| Полное время обработки | `traceMs` benchmark, `timings.total` | медиана/перцентили на наборе, бюджет времени | — |
+| Время стадий | 12 exclusive-стадий | пофазное время thin (skeleton/trace/bridge/fit), split vectorDoc/contourDoc | — |
+| Масштабирование от разрешения | `raster.*` | серия прогонов 320/640/800/1280/1600, время от площади/числа компонент | — |
+| Потенциальные узкие места | доли стадий | профиль O(k) на `bridgeNearbyPolylines`, число цепочек/петель/компонент | — |
+
+---
+
+## 5. Подтверждённые дефекты и гипотезы
+
+### 5.1 Подтверждённые дефекты (факты, воспроизводятся)
+
+| # | Дефект | Доказательство | Где |
+|---|---|---|---|
+| 1 | `bridgeNearbyPolylines` имеет O(k³) поведение и даёт 78–93 % времени на реальных изображениях | probe: smile bridge 13,14 с/13,37 с thin (921 цепочка → 434; 12,65 с на кластере `#F3CA57`); rug 94,52 с/94,97 с (1462→712, 80 с); faces 171,2 с/172,1 с (1837→824, 160,6 с); benchmark: thin 142 281/152 289 мс (93,4 %), 72 305/92 362 (78,3 %), 15 790/19 056 (82,9 %) | `thinDetails.ts:204-268` |
+| 2 | Палитра содержит антиалиасинговый «хвост»: цвета < 1 % площади и тысячи компонент | `smile`: 11/16 < 1 % (3,5 % площади) → 3055/3486 компонент (87,6 %); `logo-flat`: 5/9 < 1 %, 4 ≈ 0,0 %; `faces`: 5/16 < 1 % → 4284/7901 (54,2 %); `graffiti`: 8/16 → 4461/4927 (90,5 %); `cartoon` 8/13; `detailed` 9/16; probe: `logo-flat` 5→306 уникальных цветов после Lanczos; `autoRaw` 5 vs `autoPrep` 9 (без маски) / 13 (pipeline) | `preprocess.ts:143-329`, `quantize.ts:164-416`, `vektorBridge.ts:266-288` |
+| 3 | `highDetailMask` покрывает 20–80 % prep-растра и вместе с ΔE-защитой сохраняет почти все островки; порог dissolve 31 prep px обходится защитой | hp prep: complex 79,7 %, faces 55,1 %, smile 31,8 %, rug 29,7 %, line-art 24,6 %; tiny в рабочем растре: smile 2960/3486, faces 4510/7901, rug 9310/16347, complex 720/1415; `isProtectedIsland` достаточно ≥3 px и большинства в маске или ΔE > 24 | `trace.ts:1467-1500`, `trace.ts:1993-2012`, `trace.ts:1526-1611`, `detailGridAnalysis.ts:19-87` |
+| 4 | `contourVectorDoc` не фильтрует короткие границы | rug 21 046 subpath, 15 154 < 4 px (72 %); faces 5887/3496 (59 %); smile 1094/847 (77 %); complex 2464/718; средняя длина 4,9–9,9 px; `contourDoc` фит = 46–72 % `bezierFit` | `vektorBridge.ts:963-1006` |
+| 5 | `autoColorCount` насыщает потолок 16 на большинстве кейсов | `actualColorCount=16` для detailed, complex и всех 4 реальных; 13 для cartoon, portrait, logo; `maxAutoColors=24` затем clamp 16 | `quantize.ts:257-259`, `vektorBridge.ts:286` |
+| 6 | `hasFineDetail` от любой детальной ячейки поднимает trace до 800 (1,56× площадь trace, 2,44× prep) | input high-detail: complex 94,9 %, rug 73,0 %, faces 64,1 %, smile 43,1 %, graffiti 38,3 %; trace: rug/faces/graffiti 800 по длинной стороне, complex 800×600 без downscale | `vektorBridge.ts:83, 227-231` |
+| 7 | `highDetailAnalysis` делает 2 полных прохода с массивом объектов `Lab` на пиксель | 3,1–3,7 с на faces/rug; 2,4 с на detailed/complex; 0,49 с на cartoon (37 % trace); 0,87 с на logo-flat (24 %) | `detailGridAnalysis.ts:30-55` |
+| 8 | Порядок слоёв не совпадает с порядком палитры | `vectorDocLayerOrderMatchesPalette=false` во всех 11 кейсах; `cutout` сортирует по площади (`trace.ts:1895-1902`), палитра — по индексу кластера (`vektorBridge.ts:447-465`) | `trace.ts:1895-1902` |
+| 9 | Точные дубликаты subpath — межслоевые общие границы cutout | probe rug: 1059 групп, 100 % cross-layer, 100 % разные цвета, медиана 3,33 px², макс 511,6; smile: 7 групп, 100 % cross-layer; top-пары `#E3BC5B↔#ECCD7F` (351), `#D97049↔#E89673` (249) | cutout-топология, `trace.ts:2050-2142` |
+| 10 | `buildAnchorContourHierarchy`/`buildContourHierarchy` в production определяют вложенность по первой точке | `pointInPolygon(valid[i].samplePoly[0], valid[j].samplePoly)`; в диагностике исправлено (TASK 008.2), расхождение семантики production/диагностики | `trace.ts:1255-1263, 1417-1426` |
+| 11 | Разные пороги очистки меток и разная очистка для `vectorDoc` и `contourDoc` | dissolve 31 prep px (vectorDoc) vs 48 prep px (contourDoc); `suppressAntialiasFringe` только в contourDoc; thin-штрихи только в vectorDoc; палитра/цвета строятся из quantized, а не из очищенных меток | `trace.ts:1993-2012` vs `vektorBridge.ts:797-813` |
+| 12 | Тонкие штрихи не участвуют в `colorMap`, в расчёте пряжи и сложности | штрихи — open-path с `fill:none`, пиксели растворены в соседние цвета; `colorMap` из `quantized.labels`; сложность и пряжа — по `colorMap`/`palette` | `trace.ts:2104-2128`, `vektorBridge.ts:388-472`, `traceWorker.ts:252-273` |
+| 13 | `thinDetail` даёт ложные штрихи на текстуре/шуме | thin-штрихи: rug 414, faces 574, smile 203 при 0–45 на синтетике; `thinDetails.png` — россыпь фрагментов; `pxThin` 11 527–25 895 | `thinDetails.ts:310-401, 455-456` |
+
+### 5.2 Гипотезы (требуют проверки, в первую очередь на реальном датасете)
+
+| # | Гипотеза | Что нужно для проверки |
+|---|---|---|
+| H1 | Фитинги Безье (Chaikin 2–3, relax, coalesce, flat-collapse) сглаживают углы/мелкие выступы и дают overshoot на кривых; «правильный» допуск может отличаться от 1,89 prep px | метрика отклонения кривой от сырой цепочки (Co-3) + визуальный diff на 7 категориях |
+| H2 | `perceptualColorDistSq` (не CIELAB) даёт неверные слияния/разделения близких оттенков (кожа, беж/коричневый, тёмно-синий/чёрный) | сравнение с CIELAB ΔE76/CIEDE2000 на эталонных парах и палитрах |
+| H3 | `suppressAntialiasFringe` (порог 4 %, 80 % края) удаляет настоящие узкие цветные полосы (например, тонкие цветные линии/контуры) в `contourDoc`, но не в `vectorDoc` | fixture с узкими цветными полосами; сравнение vectorDoc/contourDoc |
+| H4 | `bridgeNearbyPolylines` с gap 9,28 prep px соединяет несвязанные фрагменты в ложные длинные штрихи | разметка штрихов на реальных фото; A/B gap |
+| H5 | Фрагментация `colorMap` на рабочем растре частично вызвана nearest-маппингом (рабочий → prep), а не только prep-ярлыками; `tinyComponentTotal` по colorMap может не совпадать с числом мелких компонент в `vectorDoc` | сравнение компонент prep-ярлыков и рабочего colorMap; карта соответствия |
+| H6 | `contourDoc` exact-дубликаты (64 smile, 41 faces, 103 rug) — разные сырые цепи с общими концами/одинаковой геометрией после сжатия коллинеарных и фита (2-anchor open-цепи в одной точке у разных кластеров) | probe сырых цепей до фита; проверка дублирования рёбер графа |
+| H7 | Правило `FINE_DETAIL_MIN_TRACE_DIM=800` улучшает мелкие детали, но на фото/иллюстрациях даёт мало пользы при +56 % пикселей trace | A/B 640 vs 800 на датасете (метрики + визуал) |
+| H8 | Замена highDetailMask на маску, вычисленную на trace-растре и отмасштабированную (без второго детектора на prep), уменьшит accent-эффект и время | A/B покрытие маски, палитра, компоненты, время |
+| H9 | `buildAnchorContourHierarchy` с упрощённым containment на практике даёт неверные группы отверстий на пересекающихся контурах (в документах benchmark глубина ≤ 2, island=1) | синтетические фикстуры пересечений/касаний + рендер; перенос строгого containment |
+| H10 | `vectorDoc` и `contourDoc` геометрически расходятся на островках 31–48 prep px и на fringe-кластерах; пользователь видит несоответствие «заливка vs контур» | наложение рендеров/геометрии, метрика overlap границ |
+| H11 | Увеличение `detailThreshold`/`thinDetailSensitivity` пользователем может ухудшать распределение: больше цветов/штрихов при меньшем пороге; текущие пресеты не калиброваны под реальные фото | серия прогонов по пресетам на датасете |
+| H12 | `mergeSimilarColors` (worker) скрывает часть проблем палитры в UI, но benchmark (без worker) их показывает; для пользователя палитра может выглядеть чище, чем в отчёте | прогон через `executeTraceWorkerRequest` с типичным `mergeThreshold`; сравнение |
+
+---
+
+## 6. Ограничения текущих диагностических метрик
+
+1. **Нет метрики точности подгонки Безье** (отклонение кривой от сырой
+   цепочки, overshoot) — нельзя отделить «много anchors, потому что сложный
+   контур» от «плохо подогнано».
+2. **Нет раздельного времени vectorDoc / contourDoc** для `contourExtraction`,
+   `bezierFit`, `smallComponentProcessing` — split получен только probe-скриптом;
+   в `bezierFit` суммируются оба документа.
+3. **`details.rawBoundaryChains/Points` отражают только `contourDoc`** (вызов
+   `recordRawChains` есть только в `buildSingleLineBezierContours`); сырые цепи
+   `vectorDoc` не измеряются, хотя их число/длина нужны для объяснения фита.
+4. **Нет пофазного времени `thinDetailExtraction`** (классификация / skeleton /
+   trace / bridge / fit / dissolve) — O(k³) bridging обнаружен только probe.
+5. **`componentsBeforeThin/AfterThin` и `pixelsChangedByDissolve` считаются
+   только для `vectorDoc`** до `buildSingleLineBezierContours`; очистка
+   contourDoc (dissolve 48 px + `suppressAntialiasFringe`) не отражается.
+6. **`componentTotal`/`tinyComponentTotal` считаются по `colorMap` рабочего
+   растра**, а `componentsBeforeThin` — по prep-ярлыкам; масштабы не совпадают
+   (4× по площади при ss=2), прямое сравнение «до/после» ограничено.
+7. **Нет метрики покрытия `highDetailMask`** (только абсолютные
+   `highDetailCellsInput/Prep`; %) — приходится делить на площадь вручную.
+8. **Нет метрик «хвоста» палитры** (число/доля цветов ниже порога) и **доли
+   компонент, приходящихся на хвост** — вычислено вручную из `clusters`.
+9. **Нет метрики влияния `preprocess`** (число уникальных цветов после prep,
+   доля пикселей, сменивших цвет на краях) — `inputUniqueColors` измеряется
+   только до prep.
+10. **`exactDuplicateSubpaths` не разделяет same-layer и cross-layer
+    дубликаты** — в cutout-документе это в основном ожидаемые общие границы
+    (100 % в probe на rug/smile), метрика без такого разделения читается как
+    «дефект дублирования».
+11. **Нет согласованности геометрии `vectorDoc` ↔ `contourDoc` ↔ `colorMap`**:
+    `consistency` проверяет только принадлежность цветов палитре, индексы
+    colorMap и число полилиний; IoU/пересечение границ не считаются.
+12. **`droppedClusters.reason = 'background'` недостижим** в текущем пайплайне
+    (`ignoreBackground: false` в `runVektorTrace`), поле всегда
+    `zeroMaskPixels` при непустом списке.
+13. **Benchmark не покрывает worker-путь** (`mergeSimilarColors`,
+    `analyzeComplexity`) и не измеряет память с GC (один замер RSS без
+    принудительной сборки; реальные 500–572 МБ — ориентир, не точная метрика).
+14. **Нет визуальных метрик** (IoU заливки с оригиналом, средняя ошибка цвета,
+    сохранность тонких линий) — только числовые счётчики.
+15. **Реальный датасет отсутствует в репозитории**: `SAMPLE_ASSETS` — только
+    JPG (не декодируются PNG-кодеком runner'а); локальные 4 PNG — не полный
+    набор категорий и не являются эталоном. См. §7.
+
+---
+
+## 7. Требования к реальному dataset
+
+Сейчас в репозитории реальных изображений нет (`public/` отсутствует,
+`SAMPLE_ASSETS` указывают на отсутствующие `/assets/aistudio/*`; локальные
+`C:\tafting\vektorlab` и `C:\tafting\source` — рабочая среда, не репозиторий).
+В локальной среде найдены 4 пригодных PNG (см. §3.3) и несколько UI-скриншотов
+и JPG; этого недостаточно.
+
+Минимальный целевой набор (по одному–два на категорию, всего ≥ 14 изображений):
+
+| # | Категория | Статус в локальной среде | Что должно быть |
+|---|---|---|---|
+| 1 | Cartoon / illustration с лицами | частично (`faces-illustration` — стилизованный мультфильм) | мультяшные лица с обводкой, плоские заливки + антиалиасинг |
+| 2 | Реалистичный портрет | **нет** | фото/рендер лица (кожа, волосы, мягкие переходы), 2–3 ракурса/света |
+| 3 | Flat logo / vector-style artwork | частично (`smile` без фона) | логотип/эмблема с мелкими буквами/деталями, PNG RGBA с прозрачностью |
+| 4 | Line art с тонкими линиями | **нет** (есть `panter.jpg` — JPEG) | черно-белый/контурный рисунок, линии 1–3 px, в т.ч. PNG (без JPEG) |
+| 5 | Illustration с большим количеством мелких деталей | частично (`graffiti-illustration`, `faces-illustration`) | насыщенная деталями сцена (много мелких объектов, буквы, фактура) |
+| 6 | Изображение с градиентами | частично (`rug-photo` — фото с градиентами; `graffiti` — плавные градиенты) | чистый градиент/шейдинг (небо, кожа, металл), мягкие переходы |
+| 7 | Сложная композиция с несколькими объектами и близкими цветами | частично (`rug-photo`, `faces-illustration` — близкие бежевые/коричневые) | несколько объектов, пересекающиеся/вложенные контуры, близкие оттенки |
+
+Дополнительно: изображения с текстом/эмблемами (проверка accent-защиты),
+изображения с мелкими контрастными деталями на 3–10 px (глаза, веснушки,
+звёзды), один-два «чистых» PNG-рисунка без антиалиасинга для контроля.
+
+Для каждого изображения в датасете должно храниться (в отдельном от Git
+хранилище/артефакт-папке, не в репозитории):
+
+1. исходное изображение (PNG 8-бит non-interlaced — под текущий декодер;
+   для JPEG/16-бит — либо конвертация в PNG скриптом, либо расширение кодека
+   отдельной задачей; исходник не изменять);
+2. настройки пресета (полный `TraceSettings` + имя пресета + `widthCm/heightCm`
+   и `rugMask`, если он не тривиальный);
+3. итоговый `VectorDocument` (`vectorDoc` и `contourVectorDoc`, например в
+   JSON-сериализации существующей структуры; без ручной правки);
+4. диагностический JSON (`report.json` version 3+, со всеми полями);
+5. визуализация итоговых контуров (`bezier.png`, `layerComposition.png` и/или
+   рендер `contourVectorDoc`);
+6. визуализация палитры (свотчи цветов с площадями/долями и подписями hex);
+7. визуализация слоёв (по слою: цвет, площадь, число путей; опционально
+   `labelMap.png`).
+
+Требования к процессу:
+
+- структура папок: `<dataset>/<category>/<id>/{source.png, settings.json,
+  report.json, vectorDoc.json, contourDoc.json, previews/*.png, palette.png,
+  layers.png}`; `id` — латиница, без пробелов; `manifest.json` с категорией,
+  лицензией/источником (для внутренних/пользовательских — пометка), размером;
+- не коммитить изображения/артефакты в Git (отдельный `.gitignore`/внешний
+  путь; при необходимости — LFS/архив, но не в основной репозиторий);
+- воспроизводимость: фиксированные `DEFAULT_TRACE_SETTINGS` + прогон через
+  `npm run benchmark -- --images <folder>` (для PNG) либо через новую
+  команду/скрипт для датасета с пресетами (если понадобятся настройки кроме
+  DEFAULT — отдельная задача расширения runner'а);
+- визуальная приёмка: для каждой категории — минимум один просмотр
+  `quantized`/`layerComposition`/`thinDetails`/`bezier` человеком; фиксация
+  замечаний по 5 направлениям (§4.6) в отдельном чек-листе, без числовых
+  «оценок качества» до выработки методики.
+
+---
+
+## 8. План улучшений
+
+### 8.1 Взаимосвязи проблем
+
+- **Палитра-хвост (C-1/C-2) → всё остальное:** хвостовые цвета дают
+  54–91 % компонент `faces`/`graffiti`/`smile` → отсюда тысячи `subpath`, короткие
+  контуры, `exactDuplicateSubpaths`, `tinyComponentTotal`, слои с ~0 %
+  площади и дорогой `bezierFit`.
+- **Защита островков (D-2) ↔ палитра:** защищённые 3–30-px островки не
+  растворяются, поэтому «поддерживают» существование хвостовых цветов;
+  одновременно D-2 отвечает за сохранение настоящих мелких деталей.
+  Ужесточать D-2 без C-1 нельзя (хвост останется без поддержки?), а C-1 без
+  учёта D-2 может удалить настоящие акценты.
+- **Thin details (D-1) ↔ скорость (P-1):** P-1 устраняет O(k³) в bridging,
+  не меняя поведение; D-1 уменьшает число ложных штрихов и bridging-цепочек,
+  ускоряя thin-проход дальше и убирая визуальный шум. Менять семантику до
+  P-1 рискованно (нельзя измерить выигрыш).
+- **ContourDoc (Co-1) ↔ `bezierFit` (P-3):** на синтетике contourDoc — 46–72 %
+  фита; фильтрация коротких цепей уменьшает фит на 40–70 % без изменения
+  `vectorDoc`. В свою очередь C-1/D-2 сокращают число цепей в разы.
+- **`highDetailAnalysis` (P-2) ↔ mask-семантика (C-2/D-2/P-6):** одна и та же
+  функция; оптимизация P-2 должна быть бит-идентичной, семантические изменения
+  C-2/D-2/P-6 — отдельными изменениями с A/B.
+- **Строгий containment (Co-2) ↔ защита островков (D-2):** `keepSmallLoop`
+  сохраняет мелкие петли; от точной группировки зависит, куда они попадут
+  (внешний контур/дырка). Делать Co-2 до/вместе с D-2.
+- **`FINE_DETAIL_MIN_TRACE_DIM` (P-5) ↔ всё:** повышение trace до 800
+  умножает prep-пиксели (×2,44 к 640), ускоряет/замедляет все стадии и влияет
+  на число компонент/штрихов; менять только после визуального A/B.
+- **`mergeSimilarColors` (worker) ↔ палитра:** UI может визуально склеивать
+  часть хвоста (H12), но геометрия/слои уже построены по полной палитре;
+  чинить нужно в квантовании, а не в пост-слиянии.
+
+### 8.2 Performance
+
+#### P-1. `bridgeNearbyPolylines` — устранить O(k³) связывание цепочек
+1. **Проблема:** thin-проход тратит 78–93 % времени реальных кейсов на
+   квадратично-кубический bridging.
+2. **Данные:** probe smile 13,14/13,37 с (921→434), rug 94,52/94,97 (1462→712,
+   80 с на кластере), faces 171,2/172,1 (1837→824, 160,6 с); benchmark thin
+   142 281 мс faces (93,4 %), 72 305 rug (78,3 %), 15 790 smile (82,9 %);
+   skeleton+trace+fit вместе 0,9–1,8 с.
+3. **Где:** `src/engine/vektor/thinDetails.ts:204-268` (`bridgeNearbyPolylines`),
+   вызов `:456`.
+4. **Изменение:** заменить `while + двойной цикл` на пространственный индекс
+   концов (сетка/сортировка по X с окном `maxGap`), проверять только пары в
+   пределах `maxGap`; слияние — union-find/список с обновлением концов; для
+   детерминизма сохранить порядок выбора пар (или явно зафиксировать
+   эквивалентный результат на регрессионных наборах). Геометрические критерии
+   (align ≥ 0,65, maxGap) не менять.
+5. **Ожидаемый эффект:** thin-проход faces 142 с → ~1 с (сейчас 0,9 с на
+   skeleton+trace+fit), rug 72 с → <1 с, smile 15,8 с → <0,5 с; общий trace
+   faces 155 с → ~15 с, rug 102 с → ~30 с, smile 19,6 с → ~4 с.
+6. **Побочные эффекты:** при нескольких кандидатах в пределах gap возможен
+   другой порядок слияний → отличие геометрии штрихов; риск снимается
+   регрессионными тестами/сравнением на synthetic+real; производительность не
+   зависит от captureImages.
+7. **Тесты:** unit-тесты bridging (два коллинеарных конца в пределах gap → merge;
+   далеко/не выровнено → нет; перестановка порядка цепочек; несколько
+   кандидатов; пустой/1-chain вход); parity thinStrokes count на synthetic
+   (v3 отчёт) и на 4 реальных PNG; benchmark.
+8. **Метрика:** `timings.thinDetailExtraction`, `traceMs`, `thinStrokes`,
+   `thinStrokePoints` (должны совпасть/быть в пределах эталона).
+9. **Сложность:** S–M.
+10. **Приоритет:** **P0**.
+
+#### P-2. `detectHighDetailGridMask` — убрать пер-пиксельные Lab-объекты
+1. **Проблема:** 2 полных прохода с массивом объектов `Lab` на пиксель.
+2. **Данные:** highDetail 0,49 с cartoon (37 %), 2,41 с detailed (31 %),
+   2,39 с complex (23 %), 3,06 с faces, 3,73 с rug; 2 прохода (вход + prep),
+   массив `labs: (Lab|null)[]` длиной `width*height`.
+3. **Где:** `src/engine/detailGridAnalysis.ts:30-55`.
+4. **Изменение:** хранить L/a/b в типизированных массивах (`Float32Array` или
+   целочисленные) / считать ΔE для пары соседей без объекта; один проход по
+   строкам с кэшем предыдущей строки; пропускать прозрачные пиксели; не
+   создавать `labs`-массив объектов.
+5. **Ожидаемый эффект:** ускорение в 3–5× (2,4 с → 0,5–0,8 с на крупных;
+   0,49 с → ~0,1 с на cartoon); маска бит-в-бит та же.
+6. **Побочные эффекты:** при неточной арифметике — отличие маски; требуется
+   тест на идентичность; память ниже (меньше GC-давления).
+7. **Тесты:** существующие `detailGridAnalysis.test.ts`; новый тест сравнения
+   старой/новой реализации на наборе синтетических и реальных растров
+   (временный в тесте — эталонная копия формулы); прозрачность, пустой растр.
+8. **Метрика:** `timings.highDetailAnalysis`; `highDetailCellsInput/Prep`
+   идентичны.
+9. **Сложность:** S–M.
+10. **Приоритет:** **P1**.
+
+#### P-3. `bezierFit` — сократить число/стоимость фитов
+1. **Проблема:** фит выполняется для каждой цепи/дуги, включая тысячи
+   микро-цепей; общая стоимость 0,16–5,2 с на синтетике и до 9,9 с на rug.
+2. **Данные:** `complex` 5 198 мс (49 %), `detailed` 1 998 (26 %), `rug`
+   9 867 (10,7 % trace / 52 % без thin), `faces` 3 312; probe split: contourDoc
+   2 564 vs vectorDoc 983 (`complex`), 5 148 vs 5 979 (`rug`), 382 vs 427
+   (`smile`); `rawBoundaryChainPoints` contourDoc 132 145 / 246 953 / 108 212;
+   `contourDoc` subpath 2 464 / 21 046 / 5 887.
+3. **Где:** `src/engine/vektor/geometry.ts:843-1156` (`resolveCurveParams`,
+   `fitClosedLoopToBezierAnchors`, `fitOpenChainToBezierAnchors`,
+   `fitCubicSubchainRecursive`, `detectCornerIndices`, `relaxSpanInterior`,
+   `coalesceSmoothBezierSegments`); `trace.ts:678-1225`;
+   `vektorBridge.ts:966-1006`.
+4. **Изменение (поэтапно):** (а) быстрый путь для микро-цепочек: до вызова
+   тяжёлого фита — сжатие коллинеарных, прямые 2-endpoint сегменты для
+   замкнутых < 4–5 точек / площади ниже порога (после Co-1), без Chaikin/relax;
+   (б) оптимизировать `detectCornerIndices`/`relaxSpanInterior` (одно
+   определение `Math.hypot` в окнах, ранний выход на прямых участках);
+   (в) дополнительные быстрые пути в `fitCubicSubchainRecursive` для
+   прямолинейных цепочек; (г) в перспективе — сокращать число цепей (Co-1, C-1,
+   D-2), а не оптимизировать фит каждой.
+5. **Ожидаемый эффект:** после Co-1/C-1/D-2 число цепей падает в разы —
+   `bezierFit` пропорционально (2–5×); быстрые пути дают ещё 20–40 % на
+   микро-цепях без изменения геометрии значимых кривых.
+6. **Побочные эффекты:** возможное отличие формы микро-контуров (если
+   заменять их прямой) — недопустимо без фильтрации таких контуров (Co-1);
+   риск ухудшения плавности — покрывается тестами на точность (Co-3).
+7. **Тесты:** snapshot anchors для набора цепочек (прямая, дуга, S-образная,
+   прямоугольник, звезда, 3-точечная цепь); проверка толерантности
+   (отклонение ≤ fitTolerance); бенчмарк до/после.
+8. **Метрика:** `timings.bezierFit`, `anchorTotal`, `bezierSegmentTotal`,
+   отклонение от сырой цепи (Co-3); benchmark 7 кейсов + реальные.
+9. **Сложность:** M.
+10. **Приоритет:** **P1** (после Co-1/C-1/D-2; в части быстрых путей — параллельно).
+
+#### P-4. `buildAnchorContourHierarchy` / `buildContourHierarchy` — ускорить O(L²) и уточнить containment
+(см. также Co-2 — логическая часть.)
+1. **Проблема:** O(L²) перебор `pointInPolygon` по sample-полигонам; 1,6–1,9 с
+   на rug (7528 петель), на остальных незаметно.
+2. **Данные:** `documentAssembly` rug 1 947 мс (из них probe vectorDoc 1 645 мс),
+   `faces` 263, `complex` 57; L = 7 528 (`rug`), 2 232 (`faces`), 1 022 (`smile`).
+3. **Где:** `trace.ts:1234-1279` (`buildContourHierarchy`), `trace.ts:1367-1441`
+   (`sampleAnchorsPolygon`, `buildAnchorContourHierarchy`).
+4. **Изменение:** сортировка по площади; bbox-предфильтр (ребёнок вложен только
+   если bbox внутри bbox кандидата); поиск родителя от меньших площадей к
+   большим с ранним выходом; при необходимости — пространственный индекс;
+   логика выбора родителя — см. Co-2 (строгий containment).
+5. **Ожидаемый эффект:** 1,9 с → <0,1–0,2 с на rug; ускорение остальных
+   < 30 мс; суммарно ~1,5–1,8 с на худшем кейсе.
+6. **Побочные эффекты:** отсутствуют при эквивалентной семантике; при смене
+   containment — см. Co-2.
+7. **Тесты:** equivalence-тест: для случайных наборов полигонов результат
+   группировки (родитель/глубина) совпадает со старой реализацией там, где
+   полигоны не пересекаются; отдельные тесты Co-2.
+8. **Метрика:** `timings.documentAssembly`; число групп/отверстий.
+9. **Сложность:** M.
+10. **Приоритет:** **P2** (производительность), объединять с Co-2 (P1).
+
+#### P-5. Правило `FINE_DETAIL_MIN_TRACE_DIM = 800`
+1. **Проблема:** любая детальная ячейка поднимает trace до 800 (1,56× площадь
+   trace, 2,44× prep) даже при запрошенных 640; касается всех реальных кейсов и
+   `complex`.
+2. **Данные:** input high-detail: complex 94,9 %, rug 73,0 %, faces 64,1 %,
+   smile 43,1 %, graffiti 38,3 %; trace: rug/faces/graffiti 800, complex
+   800×600; prep до 1600×1600 (2,56 Mpx); стоимость highDetail/prep/quant растёт
+   пропорционально площади.
+3. **Где:** `vektorBridge.ts:83, 220-231`.
+4. **Изменение:** не менять сейчас; исследовать (диагностическая задача):
+   (а) порог срабатывания по доле детальных ячеек (сейчас «любая»);
+   (б) использовать 640 для фото/текстурных изображений; (в) оценить выигрыш
+   качества при 800 на датасете. Решение — после A/B.
+5. **Ожидаемый эффект:** при отказе от 800 для фото — ~1,5× ускорение
+   preprocess/quantize/prep-части и меньше шума? (гипотеза).
+6. **Побочные эффекты:** потеря мелких деталей (буквы/глаза) на крупных
+   изображениях; риск изменить координатные инварианты? нет — координаты
+   нормируются `toWorkingRasterDocument` (есть `vektorCoordinates.test.ts`).
+7. **Тесты:** A/B-бенчмарк, `vektorCoordinates.test.ts`, визуальная приёмка.
+8. **Метрика:** traceMs, число деталей/палитра, визуал.
+9. **Сложность:** S (код) + датасет.
+10. **Приоритет:** **P2** (гипотеза).
+
+#### P-6. Один проход high-detail: маска с trace-растра, а не с prep
+1. **Проблема:** второй детектор на prep (в 2,25× больше пикселей) — ~40–60 %
+   времени `highDetailAnalysis` и источник accent-эффекта (Lanczos-края).
+2. **Данные:** второй проход ~1,4–2,4 с на крупных; `hiPrep` 1,53 M (complex),
+   1,06 M (faces), 760 k (rug); probe: без маски `autoColorCount` ниже (smile 9
+   против 24; logo 9 против 13).
+3. **Где:** `vektorBridge.ts:220-272`.
+4. **Изменение:** после P-2/AB: либо масштабировать входную маску на prep
+   (nearest), либо считать один раз на trace-растре (до prep); маска остаётся
+   в координатах prep для последующих потребителей.
+5. **Ожидаемый эффект:** −0,7–1,5 с на крупных, меньше accent-бинов (следствие
+   для C-2/D-2 — исследовать отдельно).
+6. **Побочные эффекты:** изменение покрытия маски → палитра/островки/штрихи;
+   нужно A/B на датасете.
+7. **Тесты:** метрики покрытия/палитры/компонент до/после; визуал.
+8. **Метрика:** highDetailAnalysis, highDetailCellsPrep, palette/components.
+9. **Сложность:** S–M.
+10. **Приоритет:** **P2** (связано с C-2/D-2).
+
+### 8.3 Colors
+
+#### C-1. Устранить «хвост» палитры из антиалиасинговых/интерполяционных цветов
+1. **Проблема:** палитра включает смешанные цвета краёв с долей < 1 %; они
+   порождают основную массу компонент/контуров/слоёв.
+2. **Данные:** см. §3.2–3.3 и §5.1 п.2: `smile` 11/16 < 1 % (87,6 % компонент),
+   `faces` 5/16 (54,2 %), `logo-flat` 5/9 (4 цвета ≈ 0 %), `line-art` 3/5,
+   `cartoon` 8/13, `detailed` 9/16, `graffiti` 8/16; `logo-flat` 5 → 306
+   уникальных цветов после Lanczos; `autoRaw` vs `autoPrep` 5/9/13.
+3. **Где:** `quantize.ts:164-216` (гистограмма по prep), `:223-298`
+   (`minSignificantPixels`, остановка, accent floor), `:300-416`
+   (`buildColorCentroids`, порог слияния `(10−sens·7)²`), `preprocess.ts`
+   (источник смесей), `vektorBridge.ts:266-288`.
+4. **Изменение:** (а) строить центроиды по trace-растру до Lanczos (bilateral-
+   only) либо строить гистограмму по исходному/трассовому растру, оставив
+   назначение пикселей на prep; (б) отбрасывать/сливать кандидатный центроид,
+   лежащий на отрезке между двумя более весомыми центроидами (порог как в
+   `defringe`: dist ≤ 26, t ∈ [0.08, 0.92]) и имеющий малую поддержку;
+   (в) пост-квантовая чистка палитры: кластер с долей < X % (напр. 0,5–1 %)
+   и без компонента ≥ `minIslandPixels` сливается в ближайшего соседа
+   (ΔE/перцептивная метрика); (г) не менять `customPalette` (веса/цвета
+   пользователя не трогать).
+5. **Ожидаемый эффект:** `logo-flat` pal 9 → 5, `smile` 16 → 4–6, `faces`
+   16 → 10–12, `graffiti` 16 → 8–12, `cartoon` 13 → 6–9; компоненты/tiny
+   падают в 3–10×, subpath/короткие контуры — пропорционально, слои без
+   «призраков», trace ускоряется.
+6. **Побочные эффекты:** удаление настоящих мелких акцентов (зрачки, буквы,
+   веснушки, звёздочки); обязательна защита акцентов (сочетать с C-2:
+   компактность + высокая детальность + контраст) и визуальная проверка;
+   изменение палитры меняет цвета UI/слоёв/пряжи — нужно согласование.
+7. **Тесты:** synthetic `logo-flat` (5 входных цветов → палитра ≤ 6, нет
+   цветов с нулевой площадью); фикстура с мелкими акцентами (3–8 px буквы/
+   эмблемы) — сохранены; фикстура с антиалиасинговой кромкой (смеси между
+   двумя цветами) — не становятся цветами; `customPalette` regression;
+   `paletteFullyUsedInColorMap`, индексы colorMap; benchmark.
+8. **Метрика:** tail share (< 1 %, < 0,5 %), paletteSize, componentTotal,
+   tinyComponentTotal, subpaths, traceMs, визуал.
+9. **Сложность:** M.
+10. **Приоритет:** **P0**.
+
+#### C-2. Отделить настоящие акценты от краевых смесей (`isAccentBin` + `highDetailMask`)
+1. **Проблема:** акцентный floor 0.02 срабатывает для любого бина, у которого
+   ≥ 3 px в `highDetailMask`; маска покрывает края/текстуру → все смеси
+   получают шанс стать цветом.
+2. **Данные:** `smile` auto без маски 9 → с маской 24 (clamp 16); `logo-flat`
+   9 → 13; `line-art` 5 → 6; `hiPrep` 31,8 % (`smile`), 79,7 % (`complex`).
+3. **Где:** `quantize.ts:118-130, 128-130, 240-243, 277-279, 309, 341-343`;
+   `vektorBridge.ts:266-272`; `detailGridAnalysis.ts`.
+4. **Изменение:** для `isAccentBin` требовать компактный кластер: пиксели бина
+   в маске образуют компонент с fill-ratio bbox ≥ 0,25 и площадью ≥ 8 px,
+   не вытянутый вдоль края крупного кластера (граничит с ≥ 2 большими
+   кластерами более чем с одной стороны), и контраст ≥ ΔE к соседу; ограничить
+   число акцентных центроидов (например, ≤ 3–4); альтернативно не давать
+   accent-floor при `highDetailMask` в зоне краёв (маска без краевой
+   составляющей — см. P-6/D-2).
+5. **Ожидаемый эффект:** палитра без краевых цветов на плоской графике и
+   иллюстрациях (2–4 лишних цвета), сохранение реальных акцентов.
+6. **Побочные эффекты:** пропуск настоящих мелких акцентов в шумных зонах
+   (веснушки/текст); необходимо тестировать на фикстурах и датасете.
+7. **Тесты:** фикстуры: (а) мелкая надпись/эмблема 3–8 px на однотонном фоне
+   — сохранена как цвет; (б) антиалиасинговая кромка между двумя цветами —
+   не цвет; (в) текстура/крап — не акценты сверх лимита; существующие
+   `quantize`/`vektorBridge` тесты.
+8. **Метрика:** paletteSize, tail share, dropped/noLayer, визуал.
+9. **Сложность:** M.
+10. **Приоритет:** **P1** (часть C-1; делать вместе).
+
+#### C-3. Проверить перцептивную метрику (CIELAB ΔE)
+1. **Проблема:** `perceptualColorDistSq` — не CIELAB; в проекте две метрики.
+2. **Данные:** код `quantize.ts:51-75` vs `colorAnalysis.ts` (ΔE76 для
+   островков/пряжи); численных ошибок не зафиксировано.
+3. **Где:** `quantize.ts:51-75, 223-416`.
+4. **Изменение:** офлайн-сравнение на датасете: назначение пикселей к
+   центроидам, слияние центроидов, `isProtectedIsland`, `matchColorsToYarn` —
+   применить ΔE76/CIEDE2000 и сравнить палитры/площади; менять только при
+   подтверждённом выигрыше (иначе оставить с документированием).
+5. **Ожидаемый эффект:** возможно более корректное разделение кож/бежевых.
+6. **Побочные эффекты:** смена всех порогов, зависящих от метрики
+   (`stopDist`, `mergeThresh`, defringe, contrast, island) — большой объём
+   калибровки; высокий риск.
+7. **Тесты:** эталонные пары цветов; тесты стабильности палитры.
+8. **Метрика:** ΔE центроид↔кластер, число «склеенных» эталонных цветов.
+9. **Сложность:** M–L.
+10. **Приоритет:** **P2** (гипотеза, только после датасета).
+
+#### C-4. Согласовать палитру с фактическими слоями
+1. **Проблема:** цвета палитры без слоёв (`paletteColorsWithoutLayers`: cartoon
+   4, logo 4, line-art 1) и отброшенные кластеры (4/1); `droppedClusters`
+   причина `background` недостижима.
+2. **Данные:** §3.2; `consistency.paletteSize` 13 vs `vectorDocLayerCount` 9
+   (`cartoon`), 9 vs 5 (`logo`), 5 vs 4 (`line-art`).
+3. **Где:** `vektorBridge.ts:443-465`, `trace.ts:2050-2142`.
+4. **Изменение:** после C-1/C-2: либо исключать кластеры без слоёв из палитры
+   (пересобирать `clusterToPalette`/`colorMap` после трассировки), либо
+   создавать слой-заглушку/помечать цвет; упростить `droppedClusters` (не
+   эмитить недостижимую причину `background` или задокументировать).
+5. **Ожидаемый эффект:** `paletteSize == layerCount` (для цветов со слоями),
+   нет «мёртвых» цветов в UI.
+6. **Побочные эффекты:** переиндексация палитры/`colorMap` затрагивает
+   `palette`, `MergeSimilarColors`, UI; делать аккуратно с тестами
+   сопоставления.
+7. **Тесты:** consistency-инварианты; `paletteFullyUsedInColorMap`;
+   существующие тесты `runVektorTrace`/`recolorVectorDocument`.
+8. **Метрика:** `paletteColorsWithoutLayers`, `droppedClusters`,
+   `vectorDocLayerCount`.
+9. **Сложность:** S–M.
+10. **Приоритет:** **P2** (в основном исчезнет после C-1).
+
+### 8.4 Details
+
+#### D-1. Отличить тонкие детали от текстуры/шума (thin-detail pass)
+1. **Проблема:** thin-проход на реальных изображениях выдаёт сотни ложных
+   штрихов из текстуры/краёв и «мостит» несвязанные фрагменты.
+2. **Данные:** `thinStrokes` rug 414, faces 574, smile 203, graffiti 58 против
+   0–45 на синтетике; `pxThin` 11 527–25 895; `thinDetails.png` — россыпь
+   коротких фрагментов; критерии: ширина ≤ 3,86 prep px, площадь ≤ 152 prep px,
+   contrast ≥ 60,8, gap ≤ 9,28 prep px; нет проверки текстуры/формы/длины.
+3. **Где:** `thinDetails.ts:310-401` (критерии), `:204-268` (bridging),
+   `:455-459` (gap/ширина), `:436-482` (per-cluster bbox/фит).
+4. **Изменение:** (а) добавить признаки «настоящей линии»: длина скелета
+   ≥ ~12–16 prep px (или ≥ 3× локальной ширины), прямолинейность/плавность
+   (кривизна не выше порога), контраст с фоном **с обеих сторон** и
+   однородность фона (исключить текстурные зоны — локальная дисперсия или
+   число мелких компонент в окне выше порога); (б) ограничить bridging
+   gap'ом 1–2 px или отключить его для коротких фрагментов; (в) для
+   текстурированных изображений (фото) поднимать порог длины/контраста;
+   (г) не менять поведение на синтетике (регрессия: line-art 15 штрихов).
+5. **Ожидаемый эффект:** rug 414 → единицы/десятки (на ковре линий нет),
+   faces 574 → веснушки остаются как точки? (политика: веснушки — not thin lines,
+   решить), smile 203 → минимум; меньше dissolve-изменений, меньше нагрузки на
+   bridging и фит; визуально чище `thinDetails`.
+6. **Побочные эффекты:** потеря настоящих усов/ресниц/тонких линий (пантера,
+   портреты); требуется разметка/фикстуры; риск недоизвлечь тонкие линии на
+   `line-art`/эскизах.
+7. **Тесты:** фикстуры: одиночная тонкая линия разной ширины/контраста
+   (сохраняется), параллельные линии, текстура-шум (не штрихи), веснушки/точки
+   (не штрихи), усы (сохраняются); регрессия synthetic benchmark (`thinStrokes`
+   ≥ baseline для line-art/portrait и т.п.).
+8. **Метрика:** `thinStrokes`, `thinStrokePoints`, `pxThin`, precision/recall
+   на размеченном наборе, визуальный просмотр `thinDetails.png`, компоненты.
+9. **Сложность:** M–L (нужна калибровка на реальных данных).
+10. **Приоритет:** **P1** (после P-1; решение о политике — на датасете).
+
+#### D-2. Сузить защиту мелких островков (`isProtectedIsland`, `highDetailMask`, `minIslandPixels`)
+1. **Проблема:** защита сохраняет почти все шумовые островки → tiny-компоненты
+   51–95 %, тысячи subpath/слоёв.
+2. **Данные:** §5.1 п.3; `highDetailCellsPrep`: complex 79,7 %, faces 55,1 %,
+   smile 31,8 %, rug 29,7 %, line-art 24,6 %; tiny: smile 2960/3486, faces
+   4510/7901, rug 9310/16347, complex 720/1415, line-art 2528/2661; защита:
+   ≥ 3 prep px + (маска ≥ 50 % или ΔE76 > 24); `keepSmallLoop` обходит
+   minArea 48 prep px².
+3. **Где:** `trace.ts:1467-1500` (`isProtectedIsland`), `:1526-1611`
+   (`collectProtectedIslandPoints`), `:1620-1728` (`dissolveSmallLabelComponents`),
+   `:1993-2012` (порог dissolve), `detailGridAnalysis.ts`.
+4. **Изменение:** (а) для защиты по маске требовать компактность (fill ratio
+   bbox ≥ 0,25–0,3) и минимальную площадь (например, 8–12 prep px или ≥
+   `minTuftArea`, зависящий от ширины пучка), исключить 1–2-px краевые
+   «прослойки» (пиксели, граничащие с двумя крупными кластерами); (б) повысить
+   `PROTECTED_ISLAND_MIN_PIXELS` (3 → 6–8) и/или `minIslandPixels`; (в) сузить
+   `highDetailMask` (морфологическая чистка/исключение текстуры — вместе с
+   D-1/P-6); (г) ΔE-защиту оставить для контрастных островков, но добавить
+   компактность; (д) унифицировать пороги vectorDoc/contourDoc.
+5. **Ожидаемый эффект:** tiny-компоненты −50…−90 % на `smile`/`faces`/`complex`,
+   −20…−40 % на `rug`; subpath/короткие контуры/слои — пропорционально;
+   `bezierFit` и `documentAssembly` ускоряются; палитра-хвост теряет
+   поддержку (синергия с C-1).
+6. **Побочные эффекты:** потеря настоящих мелких деталей (веснушки, блики,
+   буквы, точки глаз) — главный риск; обязательно фикстуры с защищаемыми
+   деталями и визуальная приёмка; возможны изменения `preserveSmallDetails`
+   поведения (должно сохраниться для реальных акцентов).
+7. **Тесты:** фикстуры: буквы 4–10 px, эмблема 6 px, точка-зрачок 2×3 px,
+   веснушки 2–4 px (решение: сохранять или нет), шум-крап 1–3 px на заливке
+   (должен растворяться); проверить `preserveSmallDetails=false` и `true`;
+   существующие тесты `dissolveSmallLabelComponents`; benchmark.
+8. **Метрика:** `tinyComponentTotal`, `componentTotal`, `subpathCount`,
+   `shortContourCount`, `paletteColorsWithoutLayers`, traceMs; визуал.
+9. **Сложность:** M.
+10. **Приоритет:** **P0** (вместе с C-1; иначе хвост палитры останется).
+
+#### D-3. Согласовать тонкие штрихи с `colorMap` и tufting-расчётом
+1. **Проблема:** штрихи — open-path без заливки, не в `colorMap`; пряжа и
+   сложность их не видят; тонкая линия в tufting-представлении не является
+   tuftable-областью.
+2. **Данные:** `trace.ts:2104-2128`; `colorMap` из `quantized.labels`
+   (`vektorBridge.ts:388-472`); `pxThin` 2980–25 895; `thinStrokes` 58–574.
+3. **Где:** `trace.ts:2104-2128`, `vektorBridge.ts:388-472`,
+   `traceWorker.ts:252-273`, `yarnAndCost.ts`.
+4. **Изменение:** продуктовое решение: (а) оставить как декоративный слой и
+   явно исключить из tufting-расчёта (документировать; добавить подпись в UI
+   «штрихи не входят в расход пряжи»); (б) либо дать тонким линиям
+   tuftable-представление: заполнять узкую полосу (polygon/ribbon) цветом,
+   включать в `colorMap`/палитру/сложность; (в) как минимум считать
+   и показывать площадь/длину штрихов в отчёте сложности.
+5. **Ожидаемый эффект:** прозрачность расчётов для пользователя; при (б) —
+   корректный расход пряжи и сложность, но рост числа цветовых компонент
+   (нужна фильтрация D-1).
+6. **Побочные эффекты:** (б) меняет структуру документа и цветовую карту,
+   добавляет площадь тонких цветных областей; риск увеличить шум.
+7. **Тесты:** согласованность `colorMap` ↔ `palette` ↔ `vectorDoc` (при (б)
+   — наличие штриховых пикселей в colorMap); тесты сложности/пряжи.
+8. **Метрика:** соответствие площади штрихов в `colorMap`; доля штрихов в
+   сложности.
+9. **Сложность:** M.
+10. **Приоритет:** **P2** (продуктовое решение).
+
+### 8.5 Contours
+
+#### Co-1. Фильтрация коротких/шумовых границ `contourVectorDoc` и единая очистка
+1. **Проблема:** `contourDoc` содержит тысячи границ длиной 1–10 px; каждая
+   фитится Безье.
+2. **Данные:** §5.1 п.4; средняя длина 4,9 px (`rug`), 8,4 (`smile`), 9,9
+   (`faces`), 19,4 (`complex`); 72 %/77 %/59 %/29 % — короче 4 px; contourDoc
+   даёт 46–72 % `bezierFit`.
+3. **Где:** `vektorBridge.ts:963-1006` (фит всех цепей), `:797-813` (очистка).
+4. **Изменение:** (а) ввести минимальный порог для цепей contourDoc: длина
+   (в рабочих px) ≥ `minContourLength` и/или площадь замкнутой петли
+   ≥ `detailThreshold·areaScale`; короткие открытые цепи, не являющиеся
+   частью крупных замкнутых границ, не фитить/не выводить (осторожно:
+   замкнутые границы могут состоять из нескольких открытых цепей через
+   deg-3/4 узлы — фильтровать нужно замкнутые циклы/малые петли, а не
+   произвольные сегменты большой границы!); (б) унифицировать очистку меток
+   vectorDoc/contourDoc (порог 31/48, fringe) или строить contourDoc по тем же
+   `cleanedLabels`; (в) после C-1/D-2 порог можно сделать адаптивным
+   (пропорционально `detailThreshold`/ширине пучка).
+5. **Ожидаемый эффект:** `rug` cSub 21 046 → сотни–тысячи; `faces` 5887 → <1–2 тыс.;
+   `smile` 1094 → ~200–400; `complex` 2464 → <1 тыс.; contourDoc `bezierFit`
+   −50…−80 %; UI-контуры чище; меньше расхождений с vectorDoc.
+6. **Побочные эффекты:** потеря мелких замкнутых контуров (например, точек
+   глаз/веснушек), если порог слишком высок; сложность фильтрации цепей на
+   узлах (не разорвать большую границу); нужны тесты на замкнутость.
+7. **Тесты:** фикстура с «шумовыми» петлями 1–3 px и крупным контуром —
+   крупный остаётся целиком, шум уходит; фикстура с островком-деталью
+   (защищённый) — сохраняется; существующие тесты `buildSingleLineBezierContours`
+   (3 шт.), координатные тесты, benchmark.
+8. **Метрика:** `contourDoc.subpathCount`, `shortContourCount`, `bezierFit`,
+   `contourPolylineCount`, визуал `bezier.png`/`layerComposition.png`.
+9. **Сложность:** M.
+10. **Приоритет:** **P1** (независимо полезна даже до C-1/D-2).
+
+#### Co-2. Строгий containment в production (`buildAnchorContourHierarchy`, `buildContourHierarchy`)
+1. **Проблема:** группировка дыр по первой точке не устойчива к пересечениям/
+   касаниям (та же, что исправлена в диагностике TASK 008.2).
+2. **Данные:** `trace.ts:1418-1425` (`valid[i].samplePoly[0]`), `:1256-1262`;
+   диагностические тесты 008.2 показывают, что пересекающиеся контуры
+   ошибочно считаются вложенными; в benchmark `holeSubpathCount` (строгий) vs
+   production-группировка не сравнивались.
+3. **Где:** `trace.ts:1234-1279`, `:1387-1441`.
+4. **Изменение:** перенести подход `ringsStrictlyNested` (все вершины строго
+   внутри, нет пересечений/касаний рёбер, допуск 1e-9, bbox-предфильтр,
+   родитель — минимальная содержащая площадь) в production; для
+   `sampleAnchorsPolygon` использовать его же полигон (учитывать Bezier
+   приближение — как и в диагностике, anchor-полигон, с документированием).
+5. **Ожидаемый эффект:** корректная группировка отверстий на пересекающихся/
+   касающихся контурах; меньше ложных «дырок» в слоях; согласованность
+   production- и диагностических метрик.
+6. **Побочные эффекты:** меняется структура путей/групп на пересечениях →
+   визуальные различия в редких случаях; производительность — см. P-4.
+7. **Тесты:** портировать тесты TASK 008.2 (9 сценариев) на
+   `buildAnchorContourHierarchy`/`buildContourHierarchy`; тест на
+   непересекающиеся/невыпуклые; визуальная регрессия на benchmark-рендерах.
+8. **Метрика:** число holes/групп; совпадение с диагностикой (строгая метрика
+   должна совпадать с production-группировкой); визуал.
+9. **Сложность:** S–M (код + P-4 ускорение).
+10. **Приоритет:** **P1**.
+
+#### Co-3. Измерить точность подгонки Безье и overshoot (диагностика)
+1. **Проблема:** нет метрики отклонения кривой от сырой цепочки; нельзя
+   судить о сглаживании/overshoot.
+2. **Данные:** см. §4.1, §5.2 H1; параметры fitTolerance 1,89 prep px,
+   relax drift 1,04 px, Chaikin 2, flat-collapse 0,32 px.
+3. **Где:** `geometry.ts` (фит), `trace.ts`/`vektorBridge.ts` (сырые цепи),
+   `diagnostics/types.ts` (новые метрики).
+4. **Изменение:** диагностическая задача (не меняет pipeline): для каждого
+   fitted subpath семплировать Bezier и считать max/mean расстояние до сырой
+   цепи и выход за bbox/оболочку; добавить `fitDeviation` в `DocumentMetrics`
+   (новый формат отчёта version 4). После появления метрики — калибровать
+   допуски на датасете.
+5. **Ожидаемый эффект:** объективная оценка формы; возможность безопасно
+   менять tolerance/Chaikin.
+6. **Побочные эффекты:** замедление диагностики (только при включённой
+   диагностике); формат отчёта меняется.
+7. **Тесты:** синтетические кривые с известным отклонением; детерминизм.
+8. **Метрика:** max/mean отклонение px, p95, доля > 1 px; визуал.
+9. **Сложность:** M.
+10. **Приоритет:** **P2** (нужно для решений по форме; не блокирует P0).
+
+### 8.6 Layers
+
+#### L-1. Порядок слоёв и палитры
+1. **Проблема:** `vectorDocLayerOrderMatchesPalette = false` во всех 11 кейсах.
+2. **Данные:** `consistency` всех кейсов; `trace.ts:1895-1902` сортирует по
+   площади, `vektorBridge.ts:447-465` — палитра по индексу кластера.
+3. **Где:** `trace.ts:1895-1902`, `vektorBridge.ts:447-465`.
+4. **Изменение:** либо сортировать палитру/цвета в том же порядке (по
+   площади), либо осознанно оставить и перестать трактовать как
+   несогласованность (документировать, поправить описание метрики).
+5. **Ожидаемый эффект:** предсказуемый порядок «палитра ↔ слои»; меньше
+   ложных сигналов в отчёте.
+6. **Побочные эффекты:** переиндексация палитры повлияет на UI/выбор цвета
+   (нужны тесты); лучше — вариант «документировать» без переиндексации.
+7. **Тесты:** consistency-тест; порядок слоёв/палитры на fixture.
+8. **Метрика:** `vectorDocLayerOrderMatchesPalette`.
+9. **Сложность:** S.
+10. **Приоритет:** **P2**.
+
+#### L-2. Дубликаты subpath как ожидаемые общие границы cutout
+1. **Проблема:** метрика `exactDuplicateSubpaths` читается как дефект, но это
+   следствие cutout-рисования (100 % межслоевые в probe).
+2. **Данные:** §5.1 п.9; 2–1137 дублей; медианная площадь 3,33 px².
+3. **Где:** `trace.ts:2050-2142`, `diagnostics/metrics.ts` (семантика метрики).
+4. **Изменение:** не «исправлять» геометрию; опционально разделить метрику на
+   same-layer / cross-layer (диагностическое изменение + version 4) и
+   задокументировать; после C-1/D-2 число дублей упадёт вместе с tiny-
+   островками.
+5. **Ожидаемый эффект:** корректная интерпретация; меньше ложных тревог.
+6. **Побочные эффекты:** изменение формата отчёта; правка тестов
+   диагностики.
+7. **Тесты:** если менять формат — тесты на same/cross-layer дубликаты.
+8. **Метрика:** exact duplicates (cross-layer доля).
+9. **Сложность:** S.
+10. **Приоритет:** **P2**.
+
+#### L-3. Структура слоёв для tufting: меньше «мусорных» слоёв и путей
+1. **Проблема:** 16 слоёв на 4-цветном смайле; 1000–6026 путей; каждый
+   хвостовой цвет — слой; имена неинформативны.
+2. **Данные:** `smile` 16 слоёв / 1000 путей / 1022 subpath при 4 основных
+   цветах; `rug` 16 слоёв / 6026 путей; `logo` 5 слоёв / 7 путей при палитре 9;
+   `paletteColorsWithoutLayers` 1–4.
+3. **Где:** `trace.ts:2050-2142` (слои/пути), `vektorBridge.ts:443-465`.
+4. **Изменение:** (а) после C-1/D-2 число слоёв сократится автоматически;
+   (б) политика «один слой на цвет с ненулевой полезной площадью», минимум
+   площади — продуктовый параметр (ширина пучка); (в) опционально —
+   группировка мелких островков внутри слоя в один path? (риск для
+   редактирования/экспорта; не делать без нужды); (г) имена слоёв: добавить
+   площадь/долю в имя (`Слой 1 · #HEX · 12,3 %`) — косметика, S.
+5. **Ожидаемый эффект:** 4–10 слоёв на `smile`/`faces` вместо 16, меньше
+   путей на 1–2 порядка, понятные имена.
+6. **Побочные эффекты:** при слиянии мелких островков в один path меняется
+   редактируемость; менять только с согласия; переименование может затронуть
+   тесты/экспорт.
+7. **Тесты:** структура слоёв на fixture, экспорт PDF/SVG, UI-тесты (если
+   имена).
+8. **Метрика:** `layerCount`, `pathCount`, `subpathCount`, распределение
+   площадей слоёв, визуал панели слоёв.
+9. **Сложность:** S–M (в основном следствие C-1/D-2).
+10. **Приоритет:** **P1** (за счёт C-1/D-2; отдельно — P2).
+
+---
+
+## 9. Приоритизированный roadmap и порядок implementation tasks
+
+### 9.1 Сводная таблица предложений
+
+| ID | Направление | Предложение | Приоритет | Сложность | Ожидаемый эффект |
+|---|---|---|---|---|---|
+| P-1 | Speed | Убрать O(k³) в `bridgeNearbyPolylines` | **P0** | S–M | thin 142 с → ~1 с (faces), 72 → <1 с (rug), 15,8 → <0,5 с (smile) |
+| C-1 | Colors→всё | Убрать антиалиасинговый хвост палитры | **P0** | M | палитра 9→5, 16→4–6/10–12; компоненты −50…−90 % |
+| D-2 | Details→всё | Сузить защиту островков | **P0** | M | tiny −50…−90 %; меньше subpath/слоёв; быстрее fit |
+| C-2 | Colors | Отделить акценты от краевых смесей | P1 | M | сохранить акценты при C-1; −2–4 цвета |
+| D-1 | Details | Дискриминация тонких штрихов vs текстура | P1 | M–L | thin 414/574/203 → единицы; чище thinDetails |
+| Co-1 | Contours | Фильтр коротких границ contourDoc + единая очистка | P1 | M | cSub 21 046 → сотни; contourDoc fit −50–80 % |
+| Co-2 | Contours/Layers | Строгий containment в production | P1 | S–M | корректные отверстия на пересечениях |
+| P-2 | Speed | Ускорить `detectHighDetailGridMask` | P1 | S–M | highDetail 2,4–3,7 с → 0,5–0,8 с |
+| P-3 | Speed | Быстрые пути/сокращение `bezierFit` | P1 | M | −20–70 % после Co-1/C-1/D-2 |
+| L-3 | Layers | Меньше мусорных слоёв/путей | P1 | S–M | следствие C-1/D-2; имена с долей |
+| P-4 | Speed/Contours | Ускорить `buildAnchorContourHierarchy` | P2 | M | asm rug 1,9 с → <0,2 с |
+| P-5 | Speed | A/B правила `FINE_DETAIL_MIN_TRACE_DIM=800` | P2 | S | возможно ~1,5× на фото |
+| P-6 | Speed/Colors | Один проход highDetail (маска с trace) | P2 | S–M | −0,7–1,5 с; меньше accent |
+| C-3 | Colors | Проверить CIELAB ΔE | P2 | M–L | гипотеза |
+| C-4 | Colors/Layers | Палитра = слои (нет сирот) | P2 | S–M | нет мёртвых цветов |
+| D-3 | Details/Layers | Штрихи в `colorMap`/tufting или явно вне | P2 | M | прозрачность расчёта |
+| Co-3 | Contours | Метрика точности Безье/overshoot | P2 | M | объективная оценка формы |
+| L-1 | Layers | Порядок слоёв/палитры | P2 | S | согласованность UI |
+| L-2 | Layers | Дубликаты: классификация/документация | P2 | S | корректная интерпретация |
+| H4/H12 | — | Проверка bridging/gap и worker `mergeSimilarColors` | P2 | — | на датасете |
+
+### 9.2 Порядок отдельных implementation tasks (после ревью)
+
+Зависимости: P-1 и Co-1 можно делать сразу (независимы). C-1/C-2/D-2 — одна
+связка (цвета + защита), после них пересчитать benchmark и пересмотреть P-3.
+D-1 — после P-1 (чтобы можно было измерять без 3-минутных прогонов), но до
+финального тюнинга порогов нужен датасет. Co-2/P-4 — вместе. P-2 — в любой
+момент как бит-идентичная оптимизация. P-5/P-6/C-3/Co-3 — после появления
+датасета и метрик.
+
+| Шаг | Задача | Зависит от | Критерии приёмки (метрики) |
+|---|---|---|---|
+| 1 | **TASK 010 (P-1):** переписать `bridgeNearbyPolylines` на пространственный индекс | — | `npm test`, parity thinStrokes на synthetic + реальных, `thinMs` faces ≤ 2 с, rug ≤ 2 с, smile ≤ 0,5 с, общий trace faces ≤ 20 с, rug ≤ 35 с |
+| 2 | **TASK 011 (Co-1):** фильтр коротких границ contourDoc (+ единая очистка) | — | cSub rug ≤ 2 000, faces ≤ 1 500, smile ≤ 400; contourDoc fit −50 %; замкнутость сохранена; тесты |
+| 3 | **TASK 012 (C-1 + C-2):** палитра без краевых смесей + акцентная защита | — | `logo-flat` pal ≤ 6; `smile` pal ≤ 6; `faces` ≤ 12; tail share < 1 % на flat/иллюстрациях; акценты-фикстуры сохранены; тесты |
+| 4 | **TASK 013 (D-2):** сужение защиты островков + унификация порогов | TASK 012 (метрики палитры стабильны) | tiny −50 % на smile/faces/complex; фикстуры мелких деталей сохранены; `preserveSmallDetails` работает |
+| 5 | **TASK 014 (P-2):** типизированные массивы в `detectHighDetailGridMask` | — | маска бит-в-бит идентична; highDetail −60–80 %; тесты |
+| 6 | **TASK 015 (Co-2 + P-4):** строгий containment + bbox/O(L²) в production-иерархии | TASK 011–013 желательно | 9 тестов 008.2 адаптированы; asm rug < 0,2 с; визуальная регрессия пройдена |
+| 7 | **TASK 016 (D-1):** дискриминация тонких штрихов | TASK 010, датасет (разметка) | rug thinStrokes ≤ 30, faces ≤ 150 (или подтверждены веснушки), line-art ≥ 15; тесты-фикстуры |
+| 8 | **TASK 017 (P-3):** быстрые пути/оптимизация `bezierFit` | TASK 011–013 | `bezierFit` −30–60 % относительно после шагов 1–4; отклонение от эталона в допуске; benchmark |
+| 9 | **TASK 018 (данные + Co-3):** собрать dataset, метрики точности Безье/overshoot | — | датасет 14+ изображений с артефактами; отчёт отклонений; визуальная приёмка |
+| 10 | **TASK 019 (L-3, C-4, L-1, L-2):** структура слоёв, палитра=слои, порядок, классификация дублей | TASK 012–013 | consistency: noLayer=0; порядок документирован/совпал; тесты |
+| 11 | **TASK 020 (P-5, P-6, C-3, D-3, H4/H12):** A/B 800 vs 640, один проход highDetail, перцептивная метрика, штрихи в tufting | TASK 018 | решения на основе датасета; зафиксированные A/B-отчёты |
+
+Для каждого шага: `npm test`, `npm run typecheck`, `npm run build`,
+`git diff --check`, `npm run benchmark`, обновление документации и
+диагностических тестов при изменении семантики метрик.
+
+---
+
+## 10. Вывод
+
+**Что сейчас мешает качеству больше всего**
+
+1. **Загрязнение палитры антиалиасинговыми/интерполяционными цветами** (Lanczos
+   из preprocessing + accent floor по `highDetailMask`): 2–11 «цветов» с долей
+   < 1 % на большинство кейсов, на них 50–91 % всех компонент, отсюда тысячи
+   subpath, коротких контуров, дублей, слоёв-призраков и дорогой `bezierFit`.
+2. **Слишком широкая защита мелких островков** (`highDetailMask` покрывает
+   20–80 % растра, ΔE-защита с порогом 3 px): сохраняет почти весь шум
+   (tiny < 4 px: 720–9310 на кейс; 51–95 % всех компонент).
+3. **Thin-detail pass на реальных изображениях**: 78–93 % времени (O(k³)
+   bridging в `bridgeNearbyPolylines`, до 142 с на одном изображении) и сотни
+   ложных «штрихов» на текстуре/краях.
+4. **`contourVectorDoc` без фильтра коротких границ**: до 21 046 subpath,
+   59–77 % короче 4 px; 46–72 % всего `bezierFit`.
+5. **На синтетике** основных статей две: `highDetailAnalysis` (два прохода с
+   объектами Lab, 13–37 %) и `bezierFit` (до 49 %, в основном contourDoc).
+
+**Что нужно исправить первым**
+
+- P-1 — `bridgeNearbyPolylines` (чистое ускорение в 100–150× на thin-проходе,
+  без изменения поведения).
+- C-1 + C-2 — палитра без краевых смесей (с сохранением настоящих акцентов).
+- D-2 — сужение защиты островков (вместе с C-1/C-2 и только с фикстурами
+  мелких деталей).
+- Затем Co-1 (фильтр contourDoc), P-2 (`detectHighDetailGridMask`), Co-2
+  (строгий containment в production).
+
+**Что пока нельзя достоверно оценить**
+
+- Визуальную точность контуров: overshoot, сглаживание углов, потерю мелких
+  выступов, «правильность» формы — нет метрики отклонения Безье и нет
+  эталонных визуальных пар.
+- Адекватность палитры и «правильность» объединения/разделения цветов для
+  конкретных сюжетов (кожа, близкие оттенки) — нет эталонов и реального
+  датасета.
+- Пригодность структуры слоёв для tufting-мастера, допустимое число слоёв/
+  путей/минимальную площадь цвета — продуктовое решение без датасета.
+- Влияние `FINE_DETAIL_MIN_TRACE_DIM=800`, ΔE-защиты и thin-порогов на
+  субъективное качество — нужны A/B на 14+ реальных изображениях по 7
+  категориям (§7).
+- Природу `contourDoc` exact-дубликатов (H6) и расхождение `vectorDoc` ↔
+  `contourDoc` (H10) — нужны целевые probe/метрики.
+
+**Какие изменения наиболее рискованны**
+
+1. **Пороги защиты мелких деталей / квантования (C-1, C-2, D-2):** легко
+   потерять настоящие глаза, буквы, эмблемы, веснушки; обязательны фикстуры
+   акцентов и визуальная приёмка на реальном датасете.
+2. **Замена перцептивной метрики на CIELAB (C-3):** меняет все пороги сразу
+   (stopDist, merge, defringe, contrast, island) — большой объём калибровки.
+3. **Правило `FINE_DETAIL_MIN_TRACE_DIM=800` и правило dissolve:** влияет на
+   всё одновременно (палитра, компоненты, штрихи, время); менять только после
+   датасета.
+4. **Строгий containment в production (Co-2):** меняет группировку отверстий/
+   путей на пересекающихся контурах — нужна визуальная регрессия.
+5. **Перенос тонких штрихов в `colorMap` (D-3):** меняет расчёт пряжи и
+   сложности, добавляет площади/шум.
+
+---
+
+## Приложение: воспроизведение
+
+```bash
+# синтетический benchmark (7 категорий, version 3)
+npm run benchmark
+
+# с локальными реальными PNG (папка вне репозитория) и захватом изображений
+npm run benchmark -- --images <temp>/real-009 --out <temp>/bench-real-009 --capture
+
+# проверки
+npm test
+npm run typecheck
+npm run build
+git diff --check
+```
+
+Локальные реальные PNG, использованные в аудите (не коммитить; копии в temp):
+`C:\tafting\source\smile.png`,
+`C:\tafting\source\Generated Image December 09, 2026 - 11_04AM.png`,
+`C:\tafting\source\KIE.AI_Seedream5.png`,
+`C:\tafting\vektorlab\public\assets\aistudio\Generated_Image_December_07__2026_-_5_25PM_db9f00f0.png`.
+Результаты прогонов и захваченные `*.png` сохранены в
+`%TEMP%\opencode\bench-real-009` и `benchmark-results/` (в `.gitignore`);
+временные probe-скрипты удалены.
