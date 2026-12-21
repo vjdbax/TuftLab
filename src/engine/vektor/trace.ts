@@ -30,6 +30,43 @@ import type {
   VectorPath,
   VectorSubpath,
 } from './types';
+import type { VectorizationDiagnosticsSink } from './diagnostics/types';
+import { countLabelComponents } from './diagnostics/metrics';
+
+/* ------------------------------------------------------------------ */
+/*  Диагностическая обёртка подгонки Безье (TASK 008)                  */
+/*  При выключенном diagnostics — прямой вызов без накладных расходов. */
+/* ------------------------------------------------------------------ */
+
+function fitClosedTimed(
+  rawPts: Point2D[],
+  options: CurveFitOptions,
+  alreadySmoothed: boolean,
+  diagnostics?: VectorizationDiagnosticsSink
+): AnchorPoint[] {
+  if (!diagnostics) return fitClosedLoopToBezierAnchors(rawPts, options, alreadySmoothed);
+  diagnostics.pushStage('bezierFit');
+  try {
+    return fitClosedLoopToBezierAnchors(rawPts, options, alreadySmoothed);
+  } finally {
+    diagnostics.popStage();
+  }
+}
+
+function fitOpenTimed(
+  rawPts: Point2D[],
+  options: CurveFitOptions,
+  tangentHints: Parameters<typeof fitOpenChainToBezierAnchors>[2] | undefined,
+  diagnostics?: VectorizationDiagnosticsSink
+): AnchorPoint[] {
+  if (!diagnostics) return fitOpenChainToBezierAnchors(rawPts, options, tangentHints);
+  diagnostics.pushStage('bezierFit');
+  try {
+    return fitOpenChainToBezierAnchors(rawPts, options, tangentHints);
+  } finally {
+    diagnostics.popStage();
+  }
+}
 
 interface DirectedEdge {
   x1: number;
@@ -644,7 +681,8 @@ export function extractPlanarRegionBezierLoops(
   height: number,
   backgroundClusterIndex: number | null,
   curveOptions: CurveFitOptions,
-  outerBackgroundMask: Uint8Array | null = null
+  outerBackgroundMask: Uint8Array | null = null,
+  diagnostics?: VectorizationDiagnosticsSink
 ): Map<number, AnchorPoint[][]> {
   const norm = new Int16Array(width * height);
   for (let i = 0; i < labels.length; i++) {
@@ -798,7 +836,7 @@ export function extractPlanarRegionBezierLoops(
       ) {
         rawPts.pop();
       }
-      const anchors = fitClosedLoopToBezierAnchors(rawPts, curveOptions, false);
+      const anchors = fitClosedTimed(rawPts, curveOptions, false, diagnostics);
       const revAnchors = reverseAnchorChain(anchors);
 
       if (rightLabel >= 0 && anchors.length >= 2) {
@@ -1038,10 +1076,15 @@ export function extractPlanarRegionBezierLoops(
   }
 
   for (const arc of rawOpenArcs) {
-    const anchors = fitOpenChainToBezierAnchors(arc.rawPts, curveOptions, {
-      startTangentHint: arc.startTangentHint,
-      endTangentHint: arc.endTangentHint,
-    });
+    const anchors = fitOpenTimed(
+      arc.rawPts,
+      curveOptions,
+      {
+        startTangentHint: arc.startTangentHint,
+        endTangentHint: arc.endTangentHint,
+      },
+      diagnostics
+    );
     const revAnchors = reverseAnchorChain(anchors);
 
     if (arc.rightLabel >= 0 && anchors.length >= 2) {
@@ -1696,7 +1739,8 @@ function extractStackedRegionBezierLoops(
   width: number,
   height: number,
   orderedClusters: number[],
-  curveOptions: CurveFitOptions
+  curveOptions: CurveFitOptions,
+  diagnostics?: VectorizationDiagnosticsSink
 ): Map<number, AnchorPoint[][]> {
   const total = width * height;
   const maxLabel = Math.max(0, ...orderedClusters) + 1;
@@ -1795,7 +1839,7 @@ function extractStackedRegionBezierLoops(
     if (polyLoops.length === 0) continue;
 
     const anchorLoops = polyLoops
-      .map((pts) => fitClosedLoopToBezierAnchors(pts, curveOptions, false))
+      .map((pts) => fitClosedTimed(pts, curveOptions, false, diagnostics))
       .filter((a) => a.length >= 2);
     if (anchorLoops.length > 0) {
       result.set(clusterIdx, anchorLoops);
@@ -1812,7 +1856,8 @@ export function traceQuantizedToDocument(
   settings: TraceSettings,
   documentName = 'Векторный макет',
   scaleFactor = 1,
-  highDetailMask: Uint8Array | null = null
+  highDetailMask: Uint8Array | null = null,
+  diagnostics?: VectorizationDiagnosticsSink
 ): VectorDocument {
   const {
     width,
@@ -1879,11 +1924,20 @@ export function traceQuantizedToDocument(
     }
   }
 
+  /* Диагностика: число компонент до обработки тонких деталей. */
+  if (diagnostics) {
+    diagnostics.addCount(
+      'componentsBeforeThin',
+      countLabelComponents(maskedLabels, width, height)
+    );
+  }
+
   // Hybrid Thin-Detail Pass: extract elongated thin whiskers/hair highlights as crisp Bezier strokes
   // BEFORE small-detail dissolution wipes them out!
   let thinStrokesByCluster = new Map<number, ExtractedThinStroke[]>();
   let labelsAfterThin: Int16Array = maskedLabels;
   if (settings.thinDetailStrokes !== false) {
+    diagnostics?.pushStage('thinDetailExtraction');
     const thinRes = extractThinDetailStrokes(
       maskedLabels,
       width,
@@ -1894,6 +1948,7 @@ export function traceQuantizedToDocument(
       curveOptions,
       settings.thinDetailSensitivity ?? 60
     );
+    diagnostics?.popStage();
     labelsAfterThin = thinRes.cleanedLabels;
     for (const s of thinRes.strokes) {
       let arr = thinStrokesByCluster.get(s.clusterIdx);
@@ -1903,12 +1958,43 @@ export function traceQuantizedToDocument(
       }
       arr.push(s);
     }
+    if (diagnostics) {
+      diagnostics.addCount(
+        'componentsAfterThin',
+        countLabelComponents(thinRes.cleanedLabels, width, height)
+      );
+      let changed = 0;
+      for (let i = 0; i < maskedLabels.length; i++) {
+        if (maskedLabels[i] !== thinRes.cleanedLabels[i]) changed++;
+      }
+      diagnostics.addCount('pixelsChangedByThinPass', changed);
+      diagnostics.addCount('thinStrokes', thinRes.strokes.length);
+      let points = 0;
+      for (const s of thinRes.strokes) points += s.anchors.length;
+      diagnostics.addCount('thinStrokePoints', points);
+      diagnostics.addCount(
+        'thinStrokeSegments',
+        Math.max(0, points - thinRes.strokes.length)
+      );
+      if (diagnostics.captureImages) {
+        diagnostics.recordThinStrokes(
+          thinRes.strokes.map((s) => ({ anchors: s.anchors }))
+        );
+      }
+    }
+  } else if (diagnostics) {
+    /* Тонкий проход выключен: «до» и «после» совпадают. */
+    diagnostics.addCount(
+      'componentsAfterThin',
+      countLabelComponents(maskedLabels, width, height)
+    );
   }
 
   const minIslandPixels =
     curveOptions.curveMode === 'poly'
       ? Math.max(2, Math.floor(settings.detailThreshold * 0.35 * areaScale))
       : Math.max(3, Math.floor(settings.detailThreshold * 0.65 * areaScale));
+  diagnostics?.pushStage('smallComponentProcessing');
   const cleanedLabels = dissolveSmallLabelComponents(
     labelsAfterThin,
     width,
@@ -1916,7 +2002,16 @@ export function traceQuantizedToDocument(
     minIslandPixels,
     islandGuard
   );
+  diagnostics?.popStage();
+  if (diagnostics) {
+    let changed = 0;
+    for (let i = 0; i < labelsAfterThin.length; i++) {
+      if (labelsAfterThin[i] !== cleanedLabels[i]) changed++;
+    }
+    diagnostics.addCount('pixelsChangedByDissolve', changed);
+  }
 
+  diagnostics?.pushStage('contourExtraction');
   const regionLoops =
     topologyMode === 'stacking'
       ? extractStackedRegionBezierLoops(
@@ -1924,7 +2019,8 @@ export function traceQuantizedToDocument(
           width,
           height,
           clusterIndices,
-          curveOptions
+          curveOptions,
+          diagnostics
         )
       : extractPlanarRegionBezierLoops(
           cleanedLabels,
@@ -1932,17 +2028,22 @@ export function traceQuantizedToDocument(
           height,
           backgroundClusterIndex,
           curveOptions,
-          outerBackgroundMask
+          outerBackgroundMask,
+          diagnostics
         );
+  diagnostics?.popStage();
 
   const scaledMinArea = settings.detailThreshold * areaScale;
+  diagnostics?.pushStage('smallComponentProcessing');
   const protectedPoints = islandGuard
     ? collectProtectedIslandPoints(cleanedLabels, width, height, scaledMinArea, islandGuard)
     : [];
+  diagnostics?.popStage();
   const keepSmallLoop =
     protectedPoints.length > 0
       ? (samplePoly: Point2D[]): boolean => containsAnyPoint(samplePoly, protectedPoints)
       : null;
+  diagnostics?.pushStage('documentAssembly');
   const layers: VectorLayer[] = [];
   let layerCounter = 1;
 
@@ -2080,7 +2181,7 @@ export function traceQuantizedToDocument(
       outlineGroups.forEach((group, groupIdx) => {
         const outerLoop = group[0];
         const anchors = scaleAnchors(
-          fitClosedLoopToBezierAnchors(outerLoop, outlineCurveOpts, false),
+          fitClosedTimed(outerLoop, outlineCurveOpts, false, diagnostics),
           scaleX,
           scaleY,
           dilated.pad,
@@ -2117,6 +2218,8 @@ export function traceQuantizedToDocument(
       }
     }
   }
+
+  diagnostics?.popStage(); // documentAssembly (слои + внешняя обводка)
 
   return {
     id: `doc-${Date.now()}`,

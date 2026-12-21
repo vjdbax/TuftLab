@@ -15,7 +15,8 @@
     "build": "npm run typecheck && npm run build:renderer && npm run build:electron",
     "build:exe": "npm run build && electron-builder --win portable --x64",
     "start": "electron .",
-    "test": "vitest run"
+    "test": "vitest run",
+    "benchmark": "vite-node scripts/vectorization-benchmark.ts"
   },
   "dependencies": {
     "jspdf": "^4.2.1",

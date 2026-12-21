@@ -56,10 +56,23 @@ import {
 } from './vektor/geometry';
 import type { CurveFitOptions } from './vektor/geometry';
 import type { VectorLayer, VectorPath, Point2D } from './vektor/types';
+import type {
+  VectorizationDiagnostics,
+  VectorizationDiagnosticsSink,
+} from './vektor/diagnostics/types';
 
 /* ------------------------------------------------------------------ */
 /*  Вспомогательные утилиты                                            */
 /* ------------------------------------------------------------------ */
+
+/** Число ячеек маски, равных 1 (диагностика high-detail). */
+function countMaskCells(mask: Uint8Array): number {
+  let n = 0;
+  for (let i = 0; i < mask.length; i++) {
+    if (mask[i] === 1) n++;
+  }
+  return n;
+}
 
 function hexToRgbTuple(hex: string): { r: number; g: number; b: number } {
   const { r, g, b } = hexToRgb(hex);
@@ -156,6 +169,12 @@ export interface RunVektorTraceOptions {
   heightCm: number;
   boundingBox: BoundingBox | null;
   settings: Partial<TraceSettings>;
+  /**
+   * Необязательный коллектор диагностики (TASK 008). По умолчанию null —
+   * диагностика выключена: ни один диагностический блок не выполняется,
+   * результат и производительность не меняются.
+   */
+  diagnostics?: VectorizationDiagnostics | null;
 }
 
 /**
@@ -172,8 +191,17 @@ export function runVektorTrace(
   contours: ContourPath[];
 } {
   const { imageData, rugMask, widthCm, heightCm, boundingBox, settings } = options;
+  const diag: VectorizationDiagnostics | null = options.diagnostics ?? null;
+  diag?.beginRun();
+  diag?.recordImage({
+    name: 'original',
+    width: imageData.width,
+    height: imageData.height,
+    data: imageData.data,
+  });
 
   // 1) Копируем RGBA и обнуляем альфу там, где маска ковра === 0.
+  diag?.pushStage('inputPrep');
   const rgba = new Uint8ClampedArray(imageData.data);
   const width = imageData.width;
   const height = imageData.height;
@@ -183,12 +211,19 @@ export function runVektorTrace(
       rgba[i * 4 + 3] = 0;
     }
   }
+  diag?.popStage();
 
   // 2) Масштабируем до maxTraceDimension перед предобработкой, чтобы не блокировать UI.
   const ss = settings.supersampleFactor ?? 2;
   const preserveDetails = settings.preserveSmallDetails ?? true;
-  const hasFineDetail =
-    preserveDetails && detectHighDetailGridMask(rgba, width, height).includes(1);
+  let hasFineDetail = false;
+  if (preserveDetails) {
+    diag?.pushStage('highDetailAnalysis');
+    const inputDetailMask = detectHighDetailGridMask(rgba, width, height);
+    diag?.popStage();
+    hasFineDetail = inputDetailMask.includes(1);
+    if (diag) diag.addCount('highDetailCellsInput', countMaskCells(inputDetailMask));
+  }
   const baseMaxDim = settings.maxTraceDimension ?? 640;
   const maxTraceDim =
     ss >= 4
@@ -199,16 +234,28 @@ export function runVektorTrace(
   let traceW = width;
   let traceH = height;
   if (maxSrcDim > maxTraceDim && maxTraceDim > 0) {
+    diag?.pushStage('downsample');
     const ratio = maxTraceDim / maxSrcDim;
     traceW = Math.max(1, Math.round(width * ratio));
     traceH = Math.max(1, Math.round(height * ratio));
     traceRgba = downsampleRgba(rgba, width, height, traceW, traceH);
+    diag?.popStage();
   }
+  diag?.pushStage('preprocess');
   const preprocessed: PreprocessedRaster = preprocessRasterForTracing(traceRgba, traceW, traceH, {
     bilateralFilter: settings.bilateralFilter ?? true,
     bilateralStrength: settings.bilateralStrength ?? 55,
     supersampleFactor: ss,
   });
+  diag?.popStage();
+  if (diag?.captureImages) {
+    diag.recordImage({
+      name: 'preprocessed',
+      width: preprocessed.width,
+      height: preprocessed.height,
+      data: preprocessed.rgba,
+    });
+  }
 
   const prepWidth = preprocessed.width;
   const prepHeight = preprocessed.height;
@@ -216,14 +263,18 @@ export function runVektorTrace(
 
   /* Маска мелкой детализации в координатах prep-раста: защищает буквы и значки
      от растворения и даёт редким акцентным цветам шанс стать центроидом. */
-  const highDetailMask =
-    preserveDetails && hasFineDetail
-      ? detectHighDetailGridMask(preprocessed.rgba, prepWidth, prepHeight)
-      : null;
+  let highDetailMask: Uint8Array | null = null;
+  if (preserveDetails && hasFineDetail) {
+    diag?.pushStage('highDetailAnalysis');
+    highDetailMask = detectHighDetailGridMask(preprocessed.rgba, prepWidth, prepHeight);
+    diag?.popStage();
+    if (diag) diag.addCount('highDetailCellsPrep', countMaskCells(highDetailMask));
+  }
 
   // 3) Автоопределение числа цветов, если нужно.
   let colorCount = settings.colorCount ?? 5;
   if (settings.autoColorCount !== false) {
+    diag?.pushStage('colorCountEstimation');
     colorCount = estimateOptimalColorCount(
       preprocessed.rgba,
       prepWidth,
@@ -233,9 +284,11 @@ export function runVektorTrace(
       highDetailMask
     );
     colorCount = Math.max(2, Math.min(16, colorCount));
+    diag?.popStage();
   }
 
   // 4) Квантование.
+  diag?.pushStage('quantization');
   const quantized: QuantizedResult = quantizeImageData(
     preprocessed.rgba,
     prepWidth,
@@ -253,6 +306,7 @@ export function runVektorTrace(
       highDetailMask,
     }
   );
+  diag?.popStage();
 
   // 5) Трассировка в VectorDocument.
   const mergedSettings: TraceSettings = {
@@ -293,27 +347,36 @@ export function runVektorTrace(
     mergedSettings,
     'Векторный макет',
     preprocessed.scaleFactor,
-    highDetailMask
+    highDetailMask,
+    diag ?? undefined
   );
   /* Оба документа строятся в координатах prep-раста (traceW·scale × traceH·scale).
      Переводим их в рабочий растр одним коэффициентом working / prep — без
      зависимости от того, включён ли supersampling и был ли downsample. */
+  diag?.pushStage('documentAssembly');
   const vectorDoc = toWorkingRasterDocument(rawVectorDoc, width, height);
+  diag?.popStage();
 
   /* 5b) Единый контурный документ: топологический граф общих границ цветов
      (каждое ребро между A и B ровно один раз) — без двойных переплетённых
      линий, свойственных слоевому рисованию. Строится в координатах prep-раста
      и приводится к рабочему растру тем же правилом, что и vectorDoc. */
-  const rawContourDoc: VectorDocument = buildSingleLineBezierContours(quantized, rugMask, {
-    settings: mergedSettings,
-    highDetailMask,
-    scaleFactor: preprocessed.scaleFactor,
-    sourceWidth: width,
-    sourceHeight: height,
-    traceWidth: traceW,
-    traceHeight: traceH,
-    documentName: 'Контуры',
-  });
+  const rawContourDoc: VectorDocument = buildSingleLineBezierContours(
+    quantized,
+    rugMask,
+    {
+      settings: mergedSettings,
+      highDetailMask,
+      scaleFactor: preprocessed.scaleFactor,
+      sourceWidth: width,
+      sourceHeight: height,
+      traceWidth: traceW,
+      traceHeight: traceH,
+      documentName: 'Контуры',
+    },
+    diag ?? undefined
+  );
+  diag?.pushStage('documentAssembly');
   const contourVectorDoc = toWorkingRasterDocument(rawContourDoc, width, height);
 
   /* 6–7) Палитра и карта цветов — напрямую из ярлыков квантования.
@@ -416,6 +479,34 @@ export function runVektorTrace(
     heightCm,
     boundingBox
   );
+  diag?.popStage(); // documentAssembly (контурный документ + палитра + colorMap + contours)
+
+  /* Диагностика (TASK 008): финализация метрик. Вызывается только при
+     явно переданном коллекторе; на результат не влияет. */
+  diag?.endRun();
+  diag?.complete({
+    input: { width, height, data: imageData.data },
+    rugMask,
+    trace: { width: traceW, height: traceH },
+    prep: {
+      width: prepWidth,
+      height: prepHeight,
+      scaleFactor: preprocessed.scaleFactor,
+    },
+    colorCount: {
+      requested: settings.colorCount ?? 5,
+      actual: colorCount,
+      auto: settings.autoColorCount !== false,
+    },
+    quantized,
+    clusterToPalette,
+    palette,
+    colorMap,
+    vectorDoc,
+    contourVectorDoc,
+    contours,
+    settings: mergedSettings,
+  });
 
   return { vectorDoc, contourVectorDoc, palette, colorMap, contours };
 }
@@ -648,7 +739,8 @@ export function suppressAntialiasFringe(
 export function buildSingleLineBezierContours(
   quantized: QuantizedResult,
   rugMask: Uint8Array | null,
-  options: SingleLineContourOptions
+  options: SingleLineContourOptions,
+  diagnostics?: VectorizationDiagnosticsSink
 ): VectorDocument {
   const { settings, scaleFactor, sourceWidth, sourceHeight, traceWidth, traceHeight } = options;
   const highDetailMask = options.highDetailMask ?? null;
@@ -709,16 +801,20 @@ export function buildSingleLineBezierContours(
     settings.preserveSmallDetails === false
       ? null
       : { palette: quantized.palette.map(hexToRgbTuple), highDetailMask };
+  diagnostics?.pushStage('smallComponentProcessing');
+  const dissolved = dissolveSmallLabelComponents(labels, gridW, gridH, minIslandPixels, guard);
   const cleaned = suppressAntialiasFringe(
-    dissolveSmallLabelComponents(labels, gridW, gridH, minIslandPixels, guard),
+    dissolved,
     gridW,
     gridH,
     quantized.palette,
     Math.max(1, scaleFactor)
   );
+  diagnostics?.popStage();
 
   /* 3) Топологический граф общих границ: правая и нижняя граница каждого
      пикселя — каждое ребро между A и B регистрируется ровно один раз. */
+  diagnostics?.pushStage('contourExtraction');
   const vertexId = (x: number, y: number): number => y * vertexCols + x;
 
   let edgeCount = 0;
@@ -859,10 +955,15 @@ export function buildSingleLineBezierContours(
     const points = walk.points.slice(0, -1); // замыкающая вершина дублирует первую
     chains.push({ points, closed: true, clusterIdx: resolveCluster(edgeL0[e], edgeL1[e]) });
   }
+  diagnostics?.popStage(); // contourExtraction
+
+  /* Диагностика: сырые цепочки границ до Безье (ссылка, без копии). */
+  diagnostics?.recordRawChains(chains);
 
   /* 5) Подгонка Безье с фиксацией узловых концов. Сглаживание (Chaikin) выполняют
      сами fitOpenChainToBezierAnchors / fitClosedLoopToBezierAnchors, поэтому здесь
      только сжатие коллинеарных точек; аккуратный допуск не даёт кривым гулять на ±2 px. */
+  diagnostics?.pushStage('bezierFit');
   const fitOptions: CurveFitOptions = {
     curveMode: settings.curveMode ?? 'auto',
     smoothing: settings.smoothing ?? 60,
@@ -902,7 +1003,9 @@ export function buildSingleLineBezierContours(
       opacity: 1,
     });
   }
+  diagnostics?.popStage(); // bezierFit
 
+  diagnostics?.pushStage('documentAssembly');
   const layers: VectorLayer[] = [...pathsByCluster.entries()]
     .sort((a, b) => a[0] - b[0])
     .map(([clusterIdx, paths]) => ({
@@ -914,6 +1017,8 @@ export function buildSingleLineBezierContours(
       opacity: 1,
       paths,
     }));
+
+  diagnostics?.popStage(); // documentAssembly
 
   return { ...emptyDoc, layers };
 }
