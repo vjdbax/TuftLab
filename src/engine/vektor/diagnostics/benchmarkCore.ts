@@ -69,8 +69,12 @@ export interface BenchmarkCaseResult {
 }
 
 export interface BenchmarkReport {
-  /** Версия формата: 2 — точные дубликаты + классификация вложенности (TASK 008.1). */
-  version: 2;
+  /**
+   * Версия формата: 2 — точные дубликаты + классификация вложенности
+   * (TASK 008.1); 3 — строгий containment для hole/nesting-метрик
+   * (TASK 008.2: пересечения и касания больше не считаются вложением).
+   */
+  version: 3;
   startedAtIso: string;
   durationMs: number;
   environment: BenchmarkEnvironment;
@@ -243,7 +247,7 @@ export function runBenchmarkSuite(
   }
 
   return {
-    version: 2,
+    version: 3,
     startedAtIso,
     durationMs: round2(now() - suiteStart),
     environment: options.environment ?? detectEnvironment(),

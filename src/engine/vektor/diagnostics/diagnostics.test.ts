@@ -439,7 +439,7 @@ describe('Диагностика векторизации (TASK 008)', () => {
     expect(report.cases[1].report).toBeUndefined();
     expect(report.cases[2].ok).toBe(true);
     expect(report.cases[2].report).toBeDefined();
-    expect(report.version).toBe(2);
+    expect(report.version).toBe(3);
     expect(report.settings).toBeDefined();
   });
 
@@ -753,6 +753,180 @@ describe('TASK 008.1: вложенность контуров (отверсти�
     expect(m.holeSubpathCount).toBe(1);
     expect(m.internalIslandCount).toBe(1);
     expect(m.maxNestingDepth).toBe(2);
+  });
+});
+
+describe('TASK 008.2: строгий containment (пересечения и касания)', () => {
+  const ring = (size: number, ox = 0, oy = 0): ReturnType<typeof anchor>[] => [
+    anchorWith(ox, oy),
+    anchorWith(ox + size, oy),
+    anchorWith(ox + size, oy + size),
+    anchorWith(ox, oy + size),
+  ];
+
+  it('1. Полностью вложенный контур — hole', () => {
+    const m = computeLayerTopologyMetrics(
+      docOf([subpath(ring(100), true), subpath(ring(30, 35, 35), true)]),
+      0
+    );
+    expect(m.holeSubpathCount).toBe(1);
+    expect(m.externalContourCount).toBe(1);
+    expect(m.internalIslandCount).toBe(0);
+    expect(m.nestedSubpathCount).toBe(1);
+    expect(m.maxNestingDepth).toBe(1);
+  });
+
+  it('2. Три уровня: external → hole → island', () => {
+    const m = computeLayerTopologyMetrics(
+      docOf([
+        subpath(ring(100), true),
+        subpath(ring(60, 20, 20), true),
+        subpath(ring(20, 40, 40), true),
+      ]),
+      0
+    );
+    expect(m.externalContourCount).toBe(1);
+    expect(m.holeSubpathCount).toBe(1);
+    expect(m.internalIslandCount).toBe(1);
+    expect(m.nestedSubpathCount).toBe(2);
+    expect(m.maxNestingDepth).toBe(2);
+  });
+
+  it('3. Пересекающийся контур с первой точкой внутри родителя — НЕ hole', () => {
+    // Ребёнок (50,50)-(150,150): первая точка (50,50) внутри родителя
+    // (0,0)-(100,100), но контур пересекает его границу.
+    const m = computeLayerTopologyMetrics(
+      docOf([subpath(ring(100), true), subpath(ring(100, 50, 50), true)]),
+      0
+    );
+    expect(m.holeSubpathCount).toBe(0);
+    expect(m.externalContourCount).toBe(2);
+    expect(m.internalIslandCount).toBe(0);
+    expect(m.nestedSubpathCount).toBe(0);
+    expect(m.maxNestingDepth).toBe(0);
+  });
+
+  it('4. Пересекающийся контур с первой точкой снаружи — НЕ hole', () => {
+    // Ребёнок (-50,-50)-(50,50): первая точка (-50,-50) вне родителя,
+    // половина контура внутри — частичное пересечение.
+    const m = computeLayerTopologyMetrics(
+      docOf([subpath(ring(100), true), subpath(ring(100, -50, -50), true)]),
+      0
+    );
+    expect(m.holeSubpathCount).toBe(0);
+    expect(m.externalContourCount).toBe(2);
+    expect(m.internalIslandCount).toBe(0);
+    expect(m.nestedSubpathCount).toBe(0);
+    expect(m.maxNestingDepth).toBe(0);
+  });
+
+  it('5. Касание границы родителя — не строгое вложение', () => {
+    // Ребёнок (0,20)-(50,80): вершины (0,20) и (0,80) лежат на левой
+    // границе родителя (0,0)-(100,100) — касание, не вложение.
+    const touching = [
+      anchorWith(0, 20),
+      anchorWith(50, 20),
+      anchorWith(50, 80),
+      anchorWith(0, 80),
+    ];
+    const m = computeLayerTopologyMetrics(
+      docOf([subpath(ring(100), true), subpath(touching, true)]),
+      0
+    );
+    expect(m.holeSubpathCount).toBe(0);
+    expect(m.externalContourCount).toBe(2);
+    expect(m.nestedSubpathCount).toBe(0);
+    expect(m.maxNestingDepth).toBe(0);
+  });
+
+  it('6. Все вершины внутри, но рёбра пересекают границу невыпуклого родителя — НЕ вложение', () => {
+    // Родитель — C-образная фигура, вырез справа: (30,30)-(100,70) вне полигона.
+    const cShape: ReturnType<typeof anchor>[] = [
+      anchorWith(0, 0),
+      anchorWith(100, 0),
+      anchorWith(100, 30),
+      anchorWith(30, 30),
+      anchorWith(30, 70),
+      anchorWith(100, 70),
+      anchorWith(100, 100),
+      anchorWith(0, 100),
+    ];
+    // Ребёнок — прямоугольник (10,10)-(80,90): все 4 вершины строго
+    // внутри C (левое ребро и верхний/нижний выступы), но правая грань
+    // x=80 проходит через вырез и пересекает границу дважды.
+    const child = [
+      anchorWith(10, 10),
+      anchorWith(80, 10),
+      anchorWith(80, 90),
+      anchorWith(10, 90),
+    ];
+    const m = computeLayerTopologyMetrics(
+      docOf([subpath(cShape, true), subpath(child, true)]),
+      0
+    );
+    expect(m.holeSubpathCount).toBe(0);
+    expect(m.externalContourCount).toBe(2);
+    expect(m.internalIslandCount).toBe(0);
+    expect(m.nestedSubpathCount).toBe(0);
+    expect(m.maxNestingDepth).toBe(0);
+  });
+
+  it('7. Два независимых непересекающихся контура — два external', () => {
+    const m = computeLayerTopologyMetrics(
+      docOf([subpath(ring(40), true), subpath(ring(40, 60, 60), true)]),
+      0
+    );
+    expect(m.externalContourCount).toBe(2);
+    expect(m.holeSubpathCount).toBe(0);
+    expect(m.internalIslandCount).toBe(0);
+    expect(m.nestedSubpathCount).toBe(0);
+    expect(m.maxNestingDepth).toBe(0);
+  });
+
+  it('8. Несколько корректно вложенных отверстий — правильные счётчики', () => {
+    const m = computeLayerTopologyMetrics(
+      docOf([
+        subpath(ring(120), true),
+        subpath(ring(20, 10, 10), true),
+        subpath(ring(20, 90, 10), true),
+        subpath(ring(20, 10, 90), true),
+        subpath(ring(20, 90, 90), true),
+      ]),
+      0
+    );
+    expect(m.holeSubpathCount).toBe(4);
+    expect(m.externalContourCount).toBe(1);
+    expect(m.internalIslandCount).toBe(0);
+    expect(m.nestedSubpathCount).toBe(4);
+    expect(m.maxNestingDepth).toBe(1);
+  });
+
+  it('9. Обратное направление обхода не меняет классификацию', () => {
+    const outerCW = ring(100);
+    const outerCCW = [outerCW[0], outerCW[3], outerCW[2], outerCW[1]];
+    const holeCW = ring(40, 30, 30);
+    const holeCCW = [holeCW[0], holeCW[3], holeCW[2], holeCW[1]];
+
+    const forward = computeLayerTopologyMetrics(
+      docOf([subpath(outerCW, true), subpath(holeCW, true)]),
+      0
+    );
+    const reversed = computeLayerTopologyMetrics(
+      docOf([subpath(outerCCW, true), subpath(holeCCW, true)]),
+      0
+    );
+    const mixed = computeLayerTopologyMetrics(
+      docOf([subpath(outerCCW, true), subpath(holeCW, true)]),
+      0
+    );
+
+    for (const m of [forward, reversed, mixed]) {
+      expect(m.holeSubpathCount).toBe(1);
+      expect(m.externalContourCount).toBe(1);
+      expect(m.internalIslandCount).toBe(0);
+      expect(m.nestedSubpathCount).toBe(1);
+      expect(m.maxNestingDepth).toBe(1);
+    }
   });
 });
 

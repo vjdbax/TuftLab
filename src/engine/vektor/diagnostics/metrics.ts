@@ -710,14 +710,111 @@ function pathHasValidGeometry(path: VectorPath): boolean {
 }
 
 /**
+ * Допуск строгого containment, px (погрешность арифметики с плавающей
+ * точкой для координат в пикселях). Точки/рёбра, находящиеся от границы
+ * родителя на расстоянии ≤ допуска, считаются касанием и строгим
+ * вложением не являются.
+ */
+const CONTAINMENT_EPSILON_PX = 1e-9;
+
+/** Расстояние знака точки p до прямой ab (в px); для вырожденного ab — расстояние до точки. */
+function lineSide(a: Point2D, b: Point2D, p: Point2D): number {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const len = Math.hypot(dx, dy);
+  if (len === 0) return Math.hypot(p.x - a.x, p.y - a.y);
+  return (dx * (p.y - a.y) - dy * (p.x - a.x)) / len;
+}
+
+/** Точка p лежит на отрезке ab (с допуском CONTAINMENT_EPSILON_PX). */
+function pointOnSegment(p: Point2D, a: Point2D, b: Point2D): boolean {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const len = Math.hypot(dx, dy);
+  if (len === 0) {
+    return Math.hypot(p.x - a.x, p.y - a.y) <= CONTAINMENT_EPSILON_PX;
+  }
+  const cross = dx * (p.y - a.y) - dy * (p.x - a.x);
+  if (Math.abs(cross) / len > CONTAINMENT_EPSILON_PX) return false;
+  const dot = (p.x - a.x) * dx + (p.y - a.y) * dy;
+  return dot >= -CONTAINMENT_EPSILON_PX && dot <= len * len + CONTAINMENT_EPSILON_PX;
+}
+
+/** Точка лежит на границе кольца (на любом из его рёбер). */
+function pointOnRingBoundary(p: Point2D, ring: Point2D[]): boolean {
+  for (let i = 0; i < ring.length; i++) {
+    if (pointOnSegment(p, ring[i], ring[(i + 1) % ring.length])) return true;
+  }
+  return false;
+}
+
+/** Отрезки ab и cd пересекаются (пересечение, касание или коллинеарное перекрытие). */
+function segmentsIntersect(
+  a: Point2D,
+  b: Point2D,
+  c: Point2D,
+  d: Point2D
+): boolean {
+  const e = CONTAINMENT_EPSILON_PX;
+  const s1 = lineSide(a, b, c);
+  const s2 = lineSide(a, b, d);
+  const s3 = lineSide(c, d, a);
+  const s4 = lineSide(c, d, b);
+  const proper =
+    ((s1 > e && s2 < -e) || (s1 < -e && s2 > e)) &&
+    ((s3 > e && s4 < -e) || (s3 < -e && s4 > e));
+  if (proper) return true;
+  if (Math.abs(s1) <= e && pointOnSegment(c, a, b)) return true;
+  if (Math.abs(s2) <= e && pointOnSegment(d, a, b)) return true;
+  if (Math.abs(s3) <= e && pointOnSegment(a, c, d)) return true;
+  if (Math.abs(s4) <= e && pointOnSegment(b, c, d)) return true;
+  return false;
+}
+
+/**
+ * Строгое геометрическое вложение child в parent по anchor-полигонам:
+ *
+ * 1. каждая вершина child строго внутри parent (не на границе);
+ * 2. ни одна пара рёбер child × parent не пересекается — пересечение,
+ *    касание и коллинеарное перекрытие отклоняют вложение;
+ * 3. если child содержит parent (или совпадает с ним), вершины child
+ *    вне parent — проверка отклоняет.
+ *
+ * Ограничение: контуры аппроксимируются полилиниями по координатам
+ * anchors — Bezier handles не учитываются (см. docs).
+ */
+function ringsStrictlyNested(
+  child: Point2D[],
+  parent: Point2D[]
+): boolean {
+  for (const v of child) {
+    if (pointOnRingBoundary(v, parent)) return false;
+    if (!pointInPolygon(v, parent)) return false;
+  }
+  for (let i = 0; i < child.length; i++) {
+    const a1 = child[i];
+    const a2 = child[(i + 1) % child.length];
+    for (let j = 0; j < parent.length; j++) {
+      const b1 = parent[j];
+      const b2 = parent[(j + 1) % parent.length];
+      if (segmentsIntersect(a1, a2, b1, b2)) return false;
+    }
+  }
+  return true;
+}
+
+/**
  * Иерархия вложенности замкнутых колец одного VectorPath (even-odd).
  *
  * Валидность: ≥3 точек, все координаты конечны, площадь контура ≠ 0.
- * Непосредственный родитель — содержащее кольцо с минимальной площадью;
- * глубина = глубина родителя + 1. Классификация: глубина 0 — внешний
- * контур, нечётная глубина — отверстие, чётная ≥ 2 — внутренний остров.
- * Открытые и вырожденные кольца исключены; непересекающиеся кольца
- * независимы (их точки-представители не попадают внутрь друг друга).
+ * Родитель — непосредственно содержащее кольцо с минимальной площадью
+ * среди действительно содержащих (строгий containment, ringsStrictlyNested:
+ * все вершины ребёнка строго внутри + отсутствие пересечений/касаний
+ * рёбер). Глубина = глубина родителя + 1. Классификация: глубина 0 —
+ * внешний контур, нечётная глубина — отверстие, чётная ≥ 2 — внутренний
+ * остров. Частично пересекающиеся и касающиеся кольца не вкладываются
+ * друг в друга и классифицируются независимо. Открытые и вырожденные
+ * кольца исключены.
  */
 function classifyPathNesting(path: VectorPath): {
   holes: number;
@@ -729,6 +826,10 @@ function classifyPathNesting(path: VectorPath): {
     points: Point2D[];
     area: number;
     depth: number;
+    minX: number;
+    minY: number;
+    maxX: number;
+    maxY: number;
   }
   const rings: Ring[] = [];
   for (const subpath of path.subpaths) {
@@ -744,7 +845,17 @@ function classifyPathNesting(path: VectorPath): {
     const points = subpath.points.map((p) => ({ x: p.x, y: p.y }));
     const area = polygonSignedArea(points);
     if (area === 0) continue;
-    rings.push({ points, area: Math.abs(area), depth: 0 });
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const p of points) {
+      if (p.x < minX) minX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y > maxY) maxY = p.y;
+    }
+    rings.push({ points, area: Math.abs(area), depth: 0, minX, minY, maxX, maxY });
   }
 
   let holes = 0;
@@ -753,7 +864,8 @@ function classifyPathNesting(path: VectorPath): {
   let maxDepth = 0;
 
   // Глубина вычисляется в порядке убывания площади, чтобы родитель
-  // (кольцо бо́льшей площади) уже имел свою глубину.
+  // (кольцо бо́льшей площади) уже имел свою глубину: строгое вложение
+  // гарантирует строго бо́льшую площадь родителя.
   const byArea = [...rings].sort((a, b) => b.area - a.area);
   for (let i = 0; i < byArea.length; i++) {
     const child = byArea[i];
@@ -763,7 +875,16 @@ function classifyPathNesting(path: VectorPath): {
       if (i === j) continue;
       const other = byArea[j];
       if (other.area <= child.area) continue;
-      if (!pointInPolygon(child.points[0], other.points)) continue;
+      // bbox-предфильтр: вложение подразумевает вложение bbox.
+      if (
+        child.minX < other.minX - CONTAINMENT_EPSILON_PX ||
+        child.maxX > other.maxX + CONTAINMENT_EPSILON_PX ||
+        child.minY < other.minY - CONTAINMENT_EPSILON_PX ||
+        child.maxY > other.maxY + CONTAINMENT_EPSILON_PX
+      ) {
+        continue;
+      }
+      if (!ringsStrictlyNested(child.points, other.points)) continue;
       if (other.area < parentArea) {
         parentArea = other.area;
         parentDepth = other.depth;
