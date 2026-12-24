@@ -119,6 +119,10 @@ interface ColorBin {
   maxCompFill: number;
   /** max(w,h)/min(w,h) bbox крупнейшей компоненты бина (C-2). */
   maxCompAspect: number;
+  /** Число компактных компонент бина (C-2, TASK 012.1). */
+  compactCount: number;
+  /** Суммарная площадь компактных компонент бина (C-2, TASK 012.1). */
+  compactArea: number;
 }
 
 /** Минимум пикселей акцентного бина в зоне детализации (компактный островок). */
@@ -138,6 +142,21 @@ const ACCENT_MAX_ASPECT = 4;
 
 /** Потолок числа бинов, получающих статус акцента (C-2, ориентир аудита ≈ 3–4). */
 const ACCENT_BIN_CAP = 4;
+
+/**
+ * Потолок числа компактных компонент для многокомпонентного акцента (C-2,
+ * TASK 012.1): надпись из нескольких раздельных штрихов/элементов (2..8)
+ * сохраняется, а множество мелких шумовых точек (десятки компонент) — нет.
+ */
+const MULTI_COMPONENT_ACCENT_MAX = 8;
+
+/**
+ * Минимальная доля площади цвета, покрытая компактными компонентами, для
+ * многокомпонентного акцента (C-2, TASK 012.1). Выше порога доминирования
+ * (0.5): фрагменты антиалиасинга частично распадаются на тонкие куски
+ * (покрытие 50–78 %), тогда как настоящие штрихи/элементы сплошные (≈100 %).
+ */
+const MULTI_COMPONENT_MIN_COVERAGE = 0.8;
 
 /** Минимальная площадь крупнейшей компоненты, чтобы бин считался значимым, пиксели. */
 const MIN_SIGNIFICANT_COMPONENT = 4;
@@ -161,12 +180,22 @@ const BLEND_SEG_T_MAX = 0.95;
 const BLEND_SEG_DIST_SQ = 26 * 26;
 const BLEND_PAIR_DIST_SQ = 40 * 40;
 
-/** Статистика крупнейшей 4-связной компоненты группы. */
+/** Статистика компонент группы: крупнейшая + агрегат компактных. */
 interface GroupComponentStat {
+  /** Площадь крупнейшей компоненты (любой формы). */
   area: number;
+  /** Fill-ratio bbox крупнейшей компоненты. */
   fill: number;
+  /** max(w,h)/min(w,h) bbox крупнейшей компоненты. */
   aspect: number;
+  /** Число компактных компонент (area ≥ 8, fill ≥ 0.25, aspect ≤ 4). */
+  compactCount: number;
+  /** Суммарная площадь компактных компонент. */
+  compactArea: number;
 }
+
+/** Структура группы (бина/кластера) для единого критерия C-2. */
+type AccentStructure = Pick<GroupComponentStat, 'area' | 'fill' | 'aspect' | 'compactCount' | 'compactArea'>;
 
 /**
  * Статистика крупнейшей 4-связной компоненты каждой группы в `groupOf`
@@ -183,7 +212,9 @@ function computeLargestComponentStats(
   groupCount: number
 ): GroupComponentStat[] {
   const stats: GroupComponentStat[] = new Array<GroupComponentStat>(groupCount);
-  for (let g = 0; g < groupCount; g++) stats[g] = { area: 0, fill: 0, aspect: 0 };
+  for (let g = 0; g < groupCount; g++) {
+    stats[g] = { area: 0, fill: 0, aspect: 0, compactCount: 0, compactArea: 0 };
+  }
   const total = width * height;
   if (total <= 0 || width <= 0 || height <= 0) return stats;
 
@@ -232,47 +263,74 @@ function computeLargestComponentStats(
     const fill = area / (bw * bh);
     const aspect = Math.max(bw, bh) / Math.max(1, Math.min(bw, bh));
     const cur = stats[g];
-    if (area > cur.area) stats[g] = { area, fill, aspect };
+    if (area > cur.area) {
+      cur.area = area;
+      cur.fill = fill;
+      cur.aspect = aspect;
+    }
+    if (area >= ACCENT_MIN_AREA && fill >= ACCENT_MIN_FILL && aspect <= ACCENT_MAX_ASPECT) {
+      cur.compactCount++;
+      cur.compactArea += area;
+    }
   }
   return stats;
 }
 
 /**
- * Компактный «свой» островок: главная компонента — цельный объект
- * (акцент, настоящая область), а не кайма вдоль границы и не крап.
- * Ориентиры C-2: площадь ≥ 8 px, fill ≥ 0.25, вытянутость ≤ 4 и не менее
- * половины площади группы (иначе компонента — лишь один из многих фрагментов).
+ * Единый консервативный критерий осмысленной структуры цвета (C-2,
+ * TASK 012/012.1) — используется и для статуса акцента (`isAccentBin`),
+ * и для исключения blend-крапа из отбора, и для защиты от cleanup:
+ *
+ *  1) цельный доминирующий объект: крупнейшая компонента компактна
+ *     (площадь ≥ 8 px, fill ≥ 0.25, вытянутость ≤ 4) и занимает ≥ 50 %
+ *     площади цвета — зрачок, эмблема, звезда, маленький контрастный элемент;
+ *  2) несколько компактных компонент одного цвета (надпись из раздельных
+ *     штрихов, несколько мелких элементов): их немного (2..MULTI_COMPONENT_ACCENT_MAX)
+ *     и вместе они покрывают ≥ MULTI_COMPONENT_MIN_COVERAGE площади цвета.
+ *
+ * Кайма вдоль границы (компактных компонент нет либо они покрывают меньше
+ * половины площади) и множество мелких шумовых точек либо частично распавшиеся
+ * на тонкие куски фрагменты (число компактных компонент больше потолка или
+ * покрытие ниже порога) акцентом не считаются.
  */
-function hasCoherentComponent(
-  area: number,
-  fill: number,
-  aspect: number,
-  totalArea: number
-): boolean {
+function hasAccentStructure(stat: AccentStructure, totalArea: number): boolean {
+  const single =
+    stat.area >= ACCENT_MIN_AREA &&
+    stat.area * 2 >= totalArea &&
+    stat.fill >= ACCENT_MIN_FILL &&
+    stat.aspect <= ACCENT_MAX_ASPECT;
+  if (single) return true;
   return (
-    area >= ACCENT_MIN_AREA &&
-    area * 2 >= totalArea &&
-    fill >= ACCENT_MIN_FILL &&
-    aspect <= ACCENT_MAX_ASPECT
+    stat.compactCount >= 2 &&
+    stat.compactCount <= MULTI_COMPONENT_ACCENT_MAX &&
+    stat.compactArea >= totalArea * MULTI_COMPONENT_MIN_COVERAGE
   );
+}
+
+function binStructure(bin: ColorBin): AccentStructure {
+  return {
+    area: bin.maxCompArea,
+    fill: bin.maxCompFill,
+    aspect: bin.maxCompAspect,
+    compactCount: bin.compactCount,
+    compactArea: bin.compactArea,
+  };
 }
 
 /**
  * Редкий цвет, сосредоточенный в зоне мелкой детализации (гербы, надписи, зрачки):
  * его не отсекаем порогом значимости, чтобы он мог стать отдельным центроидом.
- * C-2: бин — акцент только если его крупнейшая компонента — компактный островок
- * (площадь ≥ 8, fill ≥ 0.25, вытянутость ≤ 4); длинная кайма антиалиасинга
- * статус акцента не получает. Текст из нескольких штрихов проходит по самой
- * крупной букве/штриху; текстурный крап отсекается cleanup-этапом C-1
- * (малая поддержка + blend-геометрия + отсутствие доминирующей компоненты).
+ * C-2: бин — акцент только если его структура проходит единый критерий
+ * `hasAccentStructure` (цельный объект или несколько компактных штрихов);
+ * длинная кайма антиалиасинга и множество мелких шумовых точек статус
+ * акцента не получают. Тот же критерий применяется в `cleanupTailClusters`,
+ * поэтому цвет, выбранный как акцент, не удаляется очисткой.
  */
 function isAccentBin(bin: ColorBin): boolean {
   return (
     bin.detailCount >= ACCENT_MIN_DETAIL_PIXELS &&
     bin.detailCount * 2 >= bin.count &&
-    bin.maxCompArea >= ACCENT_MIN_AREA &&
-    bin.maxCompFill >= ACCENT_MIN_FILL &&
-    bin.maxCompAspect <= ACCENT_MAX_ASPECT
+    hasAccentStructure(binStructure(bin), bin.count)
   );
 }
 
@@ -458,6 +516,8 @@ function extractColorBins(
       maxCompArea: 0,
       maxCompFill: 0,
       maxCompAspect: 0,
+      compactCount: 0,
+      compactArea: 0,
     });
   }
 
@@ -474,6 +534,8 @@ function extractColorBins(
       bins[i].maxCompArea = compStats[i].area;
       bins[i].maxCompFill = compStats[i].fill;
       bins[i].maxCompAspect = compStats[i].aspect;
+      bins[i].compactCount = compStats[i].compactCount;
+      bins[i].compactArea = compStats[i].compactArea;
     }
   }
 
@@ -507,7 +569,7 @@ export function estimateOptimalColorCount(
   const blendScattered = bins.map(
     (b) =>
       isBlendBetweenHeavier(b, b.count, blendOthers, blendOrder) &&
-      !hasCoherentComponent(b.maxCompArea, b.maxCompFill, b.maxCompAspect, b.count)
+      !hasAccentStructure(binStructure(b), b.count)
   );
 
   // Allow delicate accents (e.g. pale cyan eye/tooth shading) down to 0.08% of opaque pixels
@@ -617,7 +679,7 @@ function buildColorCentroids(
     const b = bins[i];
     const blendScattered =
       isBlendBetweenHeavier(b, b.count, blendOthers, blendOrder) &&
-      !hasCoherentComponent(b.maxCompArea, b.maxCompFill, b.maxCompAspect, b.count);
+      !hasAccentStructure(binStructure(b), b.count);
     if (!blendScattered) workIdx.push(i);
   }
   if (workIdx.length < 2) workIdx = bins.map((_, i) => i);
@@ -904,8 +966,10 @@ function defringeAntiAliasedEdges(
  * Удаляется кластер, который одновременно:
  *   1) малоподдерживаем (< 1 % непрозрачных пикселей);
  *   2) является геометрической смесью двух более весомых цветов (C-1 B);
- *   3) не содержит собственной компактной доминирующей компоненты (C-2:
- *      настоящий маленький объект защищён, кайма/крап — нет).
+ *   3) не проходит единый критерий осмысленной структуры `hasAccentStructure`
+ *      (C-2: цельный компактный объект или несколько компактных компонент —
+ *      надпись из штрихов, мелкие элементы — защищены; кайма и множество
+ *      мелких шумовых точек — нет).
  * Пустые (недостижимые) кластеры удаляются всегда. Решения считаются по
  * полной статистике и применяются одновременно — итог не зависит от порядка
  * обхода. Labels перенумеровываются плотно, удалённые кластеры сливаются с
@@ -957,7 +1021,7 @@ function cleanupTailClusters(
     if (counts[c] >= TAIL_SUPPORT_FRAC * opaque) continue;
     if (!isBlendBetweenHeavier(centroids[c], counts[c], others, blendOrder)) continue;
     const s = compStats[c];
-    if (hasCoherentComponent(s.area, s.fill, s.aspect, counts[c])) continue;
+    if (hasAccentStructure(s, counts[c])) continue;
     removed[c] = true;
     removedCount++;
   }

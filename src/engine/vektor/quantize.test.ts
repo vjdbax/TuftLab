@@ -538,6 +538,95 @@ describe('C-1 fixture F: customPalette не очищается и не пере�
 });
 
 /* ------------------------------------------------------------------ */
+/*  TASK 012.1: многокомпонентные blend-акценты                          */
+/* ------------------------------------------------------------------ */
+
+describe('TASK 012.1: многокомпонентные blend-акценты (единый критерий C-2)', () => {
+  const bg: RgbTuple = [232, 232, 232];
+  const shape: RgbTuple = [32, 64, 128];
+  const shapeRect = { x: 30, y: 30, w: 110, h: 110 };
+
+  it('A. надпись из трёх раздельных штрихов, лежащая на отрезке фон→фигура, остаётся в конечной палитре', () => {
+    const text = mix(bg, shape, 0.5); // #8494B4 — геометрическая смесь двух крупных цветов
+    const rgba = makeImage(ACCENT_CANVAS, ACCENT_CANVAS, (x, y) => {
+      if (y >= 100 && y < 106 && x >= 200 && x < 214) {
+        // три раздельных вертикальных штриха 2×6 (по 12 px, между ними зазоры 4 px)
+        if ((x - 200) % 6 < 2) return text;
+      }
+      return accentBase(shape, bg, shapeRect)(x, y);
+    });
+    const mask = makeMask(ACCENT_CANVAS, ACCENT_CANVAS, [{ x: 195, y: 95, w: 25, h: 16 }]);
+    const { result } = runAuto(rgba, ACCENT_CANVAS, ACCENT_CANVAS, mask);
+
+    // Цвет надписи в конечной палитре (полный quantizeImageData, не только estimate).
+    expect(result.palette.length).toBe(3);
+    expect(paletteHas(result, text)).toBe(true);
+    const textIdx = result.palette.indexOf(hex(text));
+    expect(textIdx).toBeGreaterThanOrEqual(0);
+    expect(result.pixelCounts[textIdx]).toBeGreaterThanOrEqual(36);
+    // Labels пикселей штрихов указывают на этот цвет (remap не убил его).
+    for (const sx of [200, 206, 212]) {
+      const idx = (104 * ACCENT_CANVAS + sx) * 1; // y=104, x=sx
+      expect(result.labels[idx]).toBe(textIdx);
+    }
+    expectQuantizeInvariants(result);
+  });
+
+  it('B. несколько компактных элементов одного blend-цвета (ни один < 50 % площади) сохраняются', () => {
+    const accent = mix(bg, shape, 0.6); // #7D90C0
+    const rgba = makeImage(ACCENT_CANVAS, ACCENT_CANVAS, (x, y) => {
+      if (inRect(x, y, 220, 100, 4, 4)) return accent;
+      if (inRect(x, y, 228, 104, 4, 4)) return accent;
+      if (inRect(x, y, 236, 108, 4, 4)) return accent;
+      return accentBase(shape, bg, shapeRect)(x, y);
+    });
+    const mask = makeMask(ACCENT_CANVAS, ACCENT_CANVAS, [{ x: 215, y: 95, w: 32, h: 24 }]);
+    const { result } = runAuto(rgba, ACCENT_CANVAS, ACCENT_CANVAS, mask);
+
+    expect(result.palette.length).toBe(3);
+    expect(paletteHas(result, accent)).toBe(true);
+    const accentIdx = result.palette.indexOf(hex(accent));
+    expect(accentIdx).toBeGreaterThanOrEqual(0);
+    expect(result.pixelCounts[accentIdx]).toBeGreaterThanOrEqual(48);
+    for (const [px, py] of [
+      [221, 101],
+      [229, 105],
+      [237, 109],
+    ]) {
+      expect(result.labels[py * ACCENT_CANVAS + px]).toBe(accentIdx);
+    }
+    expectQuantizeInvariants(result);
+  });
+
+  it('C. множество мелких шумовых точек blend-цвета (30 компактных пятен 3×3) не защищается и не раздувает палитру', () => {
+    const speckColor = mix(bg, shape, 0.5);
+    const specks = new Set<number>();
+    for (let n = 0; n < 30; n++) {
+      const sx = 168 + (n % 6) * 10;
+      const sy = 150 + Math.floor(n / 6) * 9;
+      for (let y = sy; y < sy + 3; y++) {
+        for (let x = sx; x < sx + 3; x++) specks.add(y * ACCENT_CANVAS + x);
+      }
+    }
+    const rgba = makeImage(ACCENT_CANVAS, ACCENT_CANVAS, (x, y) => {
+      if (specks.has(y * ACCENT_CANVAS + x)) return speckColor;
+      return accentBase(shape, bg, shapeRect)(x, y);
+    });
+    const mask = makeMask(ACCENT_CANVAS, ACCENT_CANVAS, [{ x: 160, y: 145, w: 75, h: 55 }]);
+    const { result } = runAuto(rgba, ACCENT_CANVAS, ACCENT_CANVAS, mask);
+
+    // Все 30 пятен — компактные (9 px, fill 1, aspect 1), но их слишком много:
+    // потолок MULTI_COMPONENT_ACCENT_MAX не даёт крапу получить статус акцента.
+    expect(result.palette.length).toBe(2);
+    expect(nearPalette(result, bg)).toBe(true);
+    expect(nearPalette(result, shape)).toBe(true);
+    expect(paletteHas(result, speckColor)).toBe(false);
+    expect(nearPalette(result, speckColor, 14)).toBe(false);
+    expectQuantizeInvariants(result);
+  });
+});
+
+/* ------------------------------------------------------------------ */
 /*  Инварианты: детерминизм, прозрачность, согласованность              */
 /* ------------------------------------------------------------------ */
 
