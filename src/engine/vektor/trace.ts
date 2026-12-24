@@ -1463,11 +1463,33 @@ function scaleAnchors(
   }));
 }
 
-/** Островки от этого размера, контрастные или в зоне детализации, не растворяются. */
-export const PROTECTED_ISLAND_MIN_PIXELS = 3;
+/**
+ * Островки от этого размера могут защищаться от растворения (TASK 013).
+ * 6 prep px — нижняя граница диапазона 6–8: сохраняет зрачок 2×3 px даже при
+ * supersample=1 (6 px) и мелкие 6–7-px детали line-art/detailed; шумовой крап
+ * 1–5 px растворяется.
+ */
+export const PROTECTED_ISLAND_MIN_PIXELS = 6;
+
+/** Минимальный fill-ratio bbox защищаемого островка (компактность, как в C-2). */
+export const PROTECTED_ISLAND_MIN_FILL = 0.25;
+
+/** Максимальная вытянутость bbox защищаемого островка (max/min стороны). */
+export const PROTECTED_ISLAND_MAX_ASPECT = 4;
+
+/**
+ * Доля контактов с двумя главными соседями, при которой островок считается
+ * «прослойкой» между ними (TASK 013): если его цвет — смесь цветов этих двух
+ * соседей (отрезок RGB, как в C-1), это антиалиасинговая кайма, а не деталь.
+ */
+export const PROTECTED_ISLAND_SLIVER_TOP2_SHARE = 0.8;
 
 /** ΔE76 между островком и его главным соседом, выше которого островок — контрастный. */
 export const ISLAND_CONTRAST_DELTA_E = 24;
+
+/** Геометрия blend-теста краевой прослойки (в духе C-1/TASK 012). */
+const ISLAND_BLEND_SEG_DIST_SQ = 26 * 26;
+const ISLAND_BLEND_PAIR_DIST_SQ = 40 * 40;
 
 /** Защита мелких контрастных элементов (буквы, гербы, точки глаз) от растворения. */
 export interface SmallIslandGuard {
@@ -1477,24 +1499,136 @@ export interface SmallIslandGuard {
   highDetailMask: Uint8Array | null;
 }
 
+/** Геометрия и окружение компонента-островка для единого правила защиты (TASK 013). */
+interface IslandSample {
+  /** Площадь компонента, prep-пиксели. */
+  size: number;
+  /** Пикселей компонента в highDetailMask. */
+  maskPixels: number;
+  /** Отношение площади к площади bbox. */
+  fill: number;
+  /** Вытянутость bbox: max(w,h)/min(w,h). */
+  aspect: number;
+  /** Самый частый соседний ярлык (−1 — соседей нет). */
+  mainNeighbour: number;
+  /** Второй по частоте соседний ярлык (−1 — нет). */
+  secondNeighbour: number;
+  /** Доля контактов с двумя главными соседями от всех контактов (1 — один сосед). */
+  top2Share: number;
+}
+
+function buildIslandSample(
+  compIndices: readonly number[],
+  width: number,
+  height: number,
+  mask: Uint8Array | null,
+  neighbourContacts: ReadonlyMap<number, number>
+): IslandSample {
+  let minX = width;
+  let maxX = -1;
+  let minY = height;
+  let maxY = -1;
+  let maskPixels = 0;
+  for (let k = 0; k < compIndices.length; k++) {
+    const idx = compIndices[k];
+    const x = idx % width;
+    const y = (idx - x) / width;
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+    if (mask !== null && mask[idx] === 1) maskPixels++;
+  }
+  const size = compIndices.length;
+  const bw = Math.max(1, maxX - minX + 1);
+  const bh = Math.max(1, maxY - minY + 1);
+  const fill = size / (bw * bh);
+  const aspect = Math.max(bw, bh) / Math.min(bw, bh);
+
+  let main = -1;
+  let second = -1;
+  let c1 = 0;
+  let c2 = 0;
+  let total = 0;
+  for (const [label, count] of neighbourContacts) {
+    total += count;
+    if (count > c1) {
+      second = main;
+      c2 = c1;
+      main = label;
+      c1 = count;
+    } else if (count > c2) {
+      second = label;
+      c2 = count;
+    }
+  }
+  const top2Share = total > 0 ? (c1 + c2) / total : 1;
+  return {
+    size,
+    maskPixels,
+    fill,
+    aspect,
+    mainNeighbour: main,
+    secondNeighbour: second,
+    top2Share,
+  };
+}
+
+/** Точка-цвет лежит на отрезке RGB между двумя соседями (антиалиасинговая смесь). */
+function isBlendColorBetween(island: RgbColor, a: RgbColor, b: RgbColor): boolean {
+  const abx = a.r - b.r;
+  const aby = a.g - b.g;
+  const abz = a.b - b.b;
+  if (abx * abx + aby * aby + abz * abz < ISLAND_BLEND_PAIR_DIST_SQ) return false;
+  const vx = b.r - a.r;
+  const vy = b.g - a.g;
+  const vz = b.b - a.b;
+  const lenSq = vx * vx + vy * vy + vz * vz;
+  if (lenSq < 1e-6) return false;
+  const t = Math.max(
+    0,
+    Math.min(1, ((island.r - a.r) * vx + (island.g - a.g) * vy + (island.b - a.b) * vz) / lenSq)
+  );
+  const dx = island.r - (a.r + t * vx);
+  const dy = island.g - (a.g + t * vy);
+  const dz = island.b - (a.b + t * vz);
+  return t >= 0.05 && t <= 0.95 && dx * dx + dy * dy + dz * dz <= ISLAND_BLEND_SEG_DIST_SQ;
+}
+
+/**
+ * Единое правило защиты мелкого островка от растворения (TASK 013):
+ *   1) размер ≥ PROTECTED_ISLAND_MIN_PIXELS;
+ *   2) компактность: fill-ratio bbox ≥ 0.25 и вытянутость ≤ 4 (как в C-2);
+ *   3) не краевая прослойка: компонент не является смесью цветов двух своих
+ *      главных соседей (≥ 80 % контактов) — антиалиасинговая кайма между
+ *      крупными областями не защищается даже в highDetailMask;
+ *   4) основание защиты: большинство пикселей в highDetailMask ИЛИ ΔE76 к
+ *      главному соседу > 24.
+ */
 function isProtectedIsland(
-  compIndices: number[],
+  sample: IslandSample,
   islandLabel: number,
-  neighbourLabel: number,
   guard: SmallIslandGuard,
   paletteLabs: Lab[]
 ): boolean {
-  if (compIndices.length < PROTECTED_ISLAND_MIN_PIXELS) return false;
+  if (sample.size < PROTECTED_ISLAND_MIN_PIXELS) return false;
+  if (sample.fill < PROTECTED_ISLAND_MIN_FILL) return false;
+  if (sample.aspect > PROTECTED_ISLAND_MAX_ASPECT) return false;
 
-  const mask = guard.highDetailMask;
-  if (mask) {
-    let detail = 0;
-    for (let k = 0; k < compIndices.length; k++) detail += mask[compIndices[k]];
-    if (detail * 2 >= compIndices.length) return true;
+  if (sample.secondNeighbour >= 0 && sample.top2Share >= PROTECTED_ISLAND_SLIVER_TOP2_SHARE) {
+    const islandRgb = guard.palette[islandLabel];
+    const aRgb = guard.palette[sample.mainNeighbour];
+    const bRgb = guard.palette[sample.secondNeighbour];
+    if (islandRgb && aRgb && bRgb && isBlendColorBetween(islandRgb, aRgb, bRgb)) {
+      return false;
+    }
   }
 
+  if (guard.highDetailMask && sample.maskPixels * 2 >= sample.size) return true;
+
+  if (sample.mainNeighbour < 0) return false;
   const island = paletteLabs[islandLabel];
-  const neighbour = paletteLabs[neighbourLabel];
+  const neighbour = paletteLabs[sample.mainNeighbour];
   if (!island || !neighbour) return false;
   return deltaE(island, neighbour) > ISLAND_CONTRAST_DELTA_E;
 }
@@ -1591,19 +1725,45 @@ export function collectProtectedIslandPoints(
         }
       }
     }
-    let neighbourLabel = -1;
-    let bestCount = 0;
-    for (const [nl, count] of neighbourCounts) {
-      if (count > bestCount) {
-        bestCount = count;
-        neighbourLabel = nl;
-      }
-    }
-    if (neighbourLabel < 0) continue;
+    const sample = buildIslandSample(
+      component,
+      width,
+      height,
+      guard.highDetailMask,
+      neighbourCounts
+    );
+    if (sample.mainNeighbour < 0) continue;
 
-    if (isProtectedIsland(component, label, neighbourLabel, guard, paletteLabs)) {
-      const x = start % width;
-      points.push({ x: x + 0.5, y: (start - x) / width + 0.5 });
+    if (isProtectedIsland(sample, label, guard, paletteLabs)) {
+      /* Несколько точек-представителей (TASK 013): упрощённый контур островка
+         скругляет углы, поэтому центр первого (углового) пикселя может
+         оказаться снаружи полигона. Добавляем ближайший к центроиду пиксель и
+         средний по обходу — хотя бы одна точка попадает внутрь контура. */
+      let sumX = 0;
+      let sumY = 0;
+      for (const idx of component) {
+        const x = idx % width;
+        sumX += x;
+        sumY += (idx - x) / width;
+      }
+      const cx = sumX / component.length;
+      const cy = sumY / component.length;
+      let nearIdx = component[0];
+      let nearD = Infinity;
+      for (const idx of component) {
+        const x = idx % width;
+        const y = (idx - x) / width;
+        const d = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+        if (d < nearD) {
+          nearD = d;
+          nearIdx = idx;
+        }
+      }
+      const representatives = [start, nearIdx, component[component.length >> 1]];
+      for (const idx of representatives) {
+        const x = idx % width;
+        points.push({ x: x + 0.5, y: (idx - x) / width + 0.5 });
+      }
     }
   }
 
@@ -1654,21 +1814,24 @@ export function createSmallIslandGuard(
 }
 
 /**
- * Единая формула порога растворения мелких компонент (prep-пиксели):
- *   max(minPixels, floor(detailThreshold * factor * areaScale)).
+ * Единый порог растворения мелких компонент (TASK 013, prep-пиксели):
+ *   max(MIN_ISLAND_DISSOLVE_MIN_PIXELS,
+ *       floor(detailThreshold * MIN_ISLAND_DISSOLVE_FACTOR * areaScale)).
  *
- * Коэффициенты у документов разные осознанно (это не дублирование):
- *  - vectorDoc:  factor 0.65 (0.35 в curveMode='poly'), minPixels 3 (2 в poly);
- *  - contourDoc: factor 1.0, minPixels 2 — контурный граф чистится
- *    консервативнее, т.к. не имеет слоевых заливок и thin-detail штрихов.
+ * Одинаков для vectorDoc и contourDoc (ранее vectorDoc использовал 0.65 → 31 px,
+ * contourDoc — 1.0 → 48 px): оба документа строятся по одним и тем же
+ * растворённым labels, а защищённые островки (`isProtectedIsland`) сохраняются
+ * независимо от порога. Различие документов — только в специфичных шагах
+ * очистки (thin-detail pass и suppressAntialiasFringe), не в пороге.
  */
-export function resolveMinIslandPixels(
-  detailThreshold: number,
-  areaScale: number,
-  factor: number,
-  minPixels: number
-): number {
-  return Math.max(minPixels, Math.floor(detailThreshold * factor * areaScale));
+export const MIN_ISLAND_DISSOLVE_FACTOR = 1.0;
+export const MIN_ISLAND_DISSOLVE_MIN_PIXELS = 2;
+
+export function resolveMinIslandPixels(detailThreshold: number, areaScale: number): number {
+  return Math.max(
+    MIN_ISLAND_DISSOLVE_MIN_PIXELS,
+    Math.floor(detailThreshold * MIN_ISLAND_DISSOLVE_FACTOR * areaScale)
+  );
 }
 
 /**
@@ -1772,11 +1935,17 @@ export function dissolveSmallLabelComponents(
           bestLabel = nbLabel;
         }
       }
-      const protectedIsland =
-        guard !== null &&
-        bestLabel >= 0 &&
-        label < paletteLabs.length &&
-        isProtectedIsland(compIndices, label, bestLabel, guard, paletteLabs);
+      let protectedIsland = false;
+      if (guard !== null && bestLabel >= 0 && label < paletteLabs.length) {
+        const sample = buildIslandSample(
+          compIndices,
+          width,
+          height,
+          guard.highDetailMask,
+          nbCounts
+        );
+        protectedIsland = isProtectedIsland(sample, label, guard, paletteLabs);
+      }
       if (bestLabel >= 0 && !protectedIsland) {
         for (let k = 0; k < compIndices.length; k++) {
           out[compIndices[k]] = bestLabel;
@@ -2041,12 +2210,10 @@ export function traceQuantizedToDocument(
     );
   }
 
-  /* Общий dissolve (TASK 011): та же функция, что в contourDoc, но со
-     своими коэффициентами порога для vectorDoc (0.35/0.65 × detailThreshold). */
-  const minIslandPixels =
-    curveOptions.curveMode === 'poly'
-      ? resolveMinIslandPixels(settings.detailThreshold, areaScale, 0.35, 2)
-      : resolveMinIslandPixels(settings.detailThreshold, areaScale, 0.65, 3);
+  /* Общий dissolve (TASK 011/013): та же функция и тот же порог, что в
+     contourDoc (единый resolveMinIslandPixels); защита мелких островков —
+     isProtectedIsland (компактность, размер, не-прослойка). */
+  const minIslandPixels = resolveMinIslandPixels(settings.detailThreshold, areaScale);
   diagnostics?.pushStage('smallComponentProcessing');
   const cleanedLabels = dissolveSmallLabelComponents(
     labelsAfterThin,

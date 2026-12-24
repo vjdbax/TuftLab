@@ -798,11 +798,10 @@ export function buildSingleLineBezierContours(
     }
   }
 
-  /* 2) Очистка labels contourDoc (TASK 011 — явный порядок шагов):
+  /* 2) Очистка labels contourDoc (TASK 011/013 — явный порядок шагов):
      - общий с vectorDoc шаг: dissolveSmallLabelComponents с общим guard
-       (createSmallIslandGuard) и общей формулой порога (resolveMinIslandPixels);
-       коэффициент contourDoc = 1.0 × detailThreshold × areaScale (у vectorDoc —
-       0.65 / 0.35), т.к. контурный граф чистится консервативнее;
+       (createSmallIslandGuard) и единым порогом (resolveMinIslandPixels —
+       одинаков для обоих документов с TASK 013);
      - специфика contourDoc: suppressAntialiasFringe поглощает 1–2 px
        антиалиасинговые каймы; в vectorDoc этот шаг не применяется;
      - thin-detail pass в contourDoc не применяется: контуры строятся по
@@ -810,9 +809,7 @@ export function buildSingleLineBezierContours(
   const areaScale = scaleFactor * scaleFactor;
   const minIslandPixels = resolveMinIslandPixels(
     settings.detailThreshold ?? 12,
-    areaScale,
-    1.0,
-    2
+    areaScale
   );
   const guard: SmallIslandGuard | null = createSmallIslandGuard(
     quantized.palette,

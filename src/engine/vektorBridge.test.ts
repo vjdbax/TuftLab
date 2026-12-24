@@ -1652,3 +1652,75 @@ describe('TASK 012: палитра и акценты в полном конве�
     }
   });
 });
+
+/* ------------------------------------------------------------------ */
+/*  TASK 013 (D-2): preserveSmallDetails в полном конвейере            */
+/* ------------------------------------------------------------------ */
+
+describe('TASK 013: preserveSmallDetails сохраняет мелкие детали и растворяет их при false', () => {
+  /** Кожаный фон + 6 веснушек 3×3 px рабочего растра (prep 6×6 при ss=2). */
+  function makeFreckleImage(): ImageData {
+    const size = 96;
+    const freckles: [number, number][] = [
+      [20, 20],
+      [40, 22],
+      [60, 24],
+      [24, 44],
+      [44, 46],
+      [64, 48],
+    ];
+    return makeColorImageData(size, size, (x, y) => {
+      for (const [fx, fy] of freckles) {
+        if (x >= fx && x < fx + 3 && y >= fy && y < fy + 3) return { r: 150, g: 84, b: 48 };
+      }
+      return { r: 244, g: 191, b: 161 };
+    });
+  }
+
+  const custom = [
+    { hex: '#F4BFA1', sensitivity: 50 },
+    { hex: '#965430', sensitivity: 50 },
+  ];
+
+  function traceFreckles(preserveSmallDetails: boolean) {
+    const imageData = makeFreckleImage();
+    return runVektorTrace({
+      imageData,
+      rugMask: new Uint8Array(96 * 96).fill(1),
+      widthCm: 10,
+      heightCm: 10,
+      boundingBox: { x: 0, y: 0, width: 96, height: 96 },
+      settings: {
+        ...defaultSettings,
+        autoColorCount: false,
+        colorCount: 2,
+        customPalette: custom,
+        supersampleFactor: 2,
+        preserveSmallDetails,
+      },
+    });
+  }
+
+  function freckleSubpaths(result: ReturnType<typeof runVektorTrace>): number {
+    let n = 0;
+    for (const layer of result.vectorDoc.layers) {
+      if (layer.color.toUpperCase() !== '#965430') continue;
+      for (const path of layer.paths) n += path.subpaths.length;
+    }
+    return n;
+  }
+
+  it('true: веснушки защищены и остаются замкнутыми контурами; false: растворяются', () => {
+    const on = traceFreckles(true);
+    const off = traceFreckles(false);
+
+    expect(freckleSubpaths(on)).toBeGreaterThanOrEqual(6);
+    expect(freckleSubpaths(off)).toBe(0);
+    // Палитра и colorMap не зависят от dissolve (TASK 012 стабильна).
+    expect(on.palette.map((c) => c.hex)).toEqual(off.palette.map((c) => c.hex));
+    for (let i = 0; i < on.colorMap.length; i++) {
+      expect(on.colorMap[i]).toBeGreaterThanOrEqual(-1);
+      expect(on.colorMap[i]).toBeLessThan(on.palette.length);
+    }
+  });
+});
