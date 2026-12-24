@@ -1452,3 +1452,203 @@ describe('dissolveSmallLabelComponents: защита контраста', () => 
     expect(guarded[9 * width + 9]).toBe(0);
   });
 });
+
+/* ------------------------------------------------------------------ */
+/*  TASK 012: очистка хвоста палитры и сохранение акцентов             */
+/* ------------------------------------------------------------------ */
+
+function makeColorImageData(
+  width: number,
+  height: number,
+  colorAt: (x: number, y: number) => { r: number; g: number; b: number }
+): ImageData {
+  const data = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const c = colorAt(x, y);
+      const off = (y * width + x) * 4;
+      data[off] = c.r;
+      data[off + 1] = c.g;
+      data[off + 2] = c.b;
+      data[off + 3] = 255;
+    }
+  }
+  return { data, width, height, colorSpace: 'srgb' } as unknown as ImageData;
+}
+
+/** Цвет присутствует в палитре с допуском на Lloyd-сдвиг центроида. */
+function paletteHasNear(
+  palette: PaletteColor[],
+  r: number,
+  g: number,
+  b: number,
+  maxRawDist = 14
+): boolean {
+  return palette.some((entry) => {
+    const v = parseInt(entry.hex.replace('#', ''), 16);
+    const d = Math.hypot(((v >> 16) & 255) - r, ((v >> 8) & 255) - g, (v & 255) - b);
+    return d <= maxRawDist;
+  });
+}
+
+describe('TASK 012: палитра и акценты в полном конвейере', () => {
+  const custom = [
+    { hex: '#AA0000', sensitivity: 70 },
+    { hex: '#00BB00', sensitivity: 40 },
+    { hex: '#0000CC', sensitivity: 55 },
+    { hex: '#FFCC00', sensitivity: 50 },
+  ];
+
+  /** Картинка со всеми 4 пользовательскими цветами и зоной детализации. */
+  function makeCustomPaletteImage(): ImageData {
+    return makeColorImageData(240, 240, (x, y) => {
+      if (x >= 20 && x < 90 && y >= 20 && y < 90) return { r: 170, g: 0, b: 0 };
+      if (x >= 110 && x < 180 && y >= 20 && y < 90) return { r: 0, g: 187, b: 0 };
+      if (x >= 20 && x < 90 && y >= 110 && y < 180) return { r: 0, g: 0, b: 204 };
+      if (x >= 175 && x < 189 && y >= 175 && y < 189) return { r: 255, g: 204, b: 0 };
+      // Полосатый патч — зона мелкой детализации (маска считается).
+      if (x >= 110 && x < 180 && y >= 110 && y < 180) {
+        return (Math.floor(x / 4) + Math.floor(y / 4)) % 2 === 0
+          ? { r: 32, g: 32, b: 32 }
+          : { r: 240, g: 240, b: 240 };
+      }
+      return { r: 240, g: 240, b: 240 };
+    });
+  }
+
+  it('customPalette: порядок и значения сохраняются (preserveSmallDetails: true)', () => {
+    const imageData = makeCustomPaletteImage();
+    const mask = new Uint8Array(240 * 240).fill(1);
+    const result = runVektorTrace({
+      imageData,
+      rugMask: mask,
+      widthCm: 10,
+      heightCm: 10,
+      boundingBox: { x: 0, y: 0, width: 240, height: 240 },
+      settings: {
+        ...defaultSettings,
+        autoColorCount: false,
+        colorCount: 4,
+        preserveSmallDetails: true,
+        customPalette: custom,
+      },
+    });
+    expect(result.palette.map((c) => c.hex)).toEqual(custom.map((c) => c.hex));
+    // Индексы colorMap согласованы с палитрой.
+    for (let i = 0; i < result.colorMap.length; i++) {
+      const label = result.colorMap[i];
+      expect(label).toBeGreaterThanOrEqual(-1);
+      expect(label).toBeLessThan(result.palette.length);
+    }
+  });
+
+  it('customPalette: порядок и значения сохраняются (preserveSmallDetails: false)', () => {
+    const imageData = makeCustomPaletteImage();
+    const mask = new Uint8Array(240 * 240).fill(1);
+    const result = runVektorTrace({
+      imageData,
+      rugMask: mask,
+      widthCm: 10,
+      heightCm: 10,
+      boundingBox: { x: 0, y: 0, width: 240, height: 240 },
+      settings: {
+        ...defaultSettings,
+        autoColorCount: false,
+        colorCount: 4,
+        preserveSmallDetails: false,
+        customPalette: custom,
+      },
+    });
+    expect(result.palette.map((c) => c.hex)).toEqual(custom.map((c) => c.hex));
+  });
+
+  it('маленький акцент 7×7 в зоне детализации сохраняется при preserveSmallDetails: true', () => {
+    const width = 300;
+    const height = 300;
+    const imageData = makeColorImageData(width, height, (x, y) => {
+      if (x >= 40 && x < 160 && y >= 40 && y < 160) return { r: 32, g: 64, b: 128 };
+      if (x >= 210 && x < 217 && y >= 90 && y < 97) return { r: 208, g: 32, b: 32 };
+      if (x >= 180 && x < 260 && y >= 60 && y < 140) {
+        return (Math.floor(x / 4) + Math.floor(y / 4)) % 2 === 0
+          ? { r: 32, g: 32, b: 32 }
+          : { r: 240, g: 240, b: 240 };
+      }
+      return { r: 240, g: 240, b: 240 };
+    });
+    const mask = new Uint8Array(width * height).fill(1);
+    const result = runVektorTrace({
+      imageData,
+      rugMask: mask,
+      widthCm: 10,
+      heightCm: 10,
+      boundingBox: { x: 0, y: 0, width, height },
+      settings: {
+        ...defaultSettings,
+        autoColorCount: true,
+        preserveSmallDetails: true,
+        despeckle: true,
+        supersampleFactor: 2,
+      },
+    });
+    expect(paletteHasNear(result.palette, 208, 32, 32, 16)).toBe(true);
+    expect(result.palette.length).toBeGreaterThan(0);
+  });
+
+  it('плоская графика с краевыми смесями: палитра ≤ 6 при supersampleFactor 1 и 2', () => {
+    const size = 160;
+    const bands = [
+      { r: 216, g: 48, b: 48 },
+      { r: 240, g: 192, b: 32 },
+      { r: 48, g: 160, b: 80 },
+      { r: 48, g: 80, b: 200 },
+      { r: 245, g: 245, b: 245 },
+    ];
+    const bandW = size / bands.length;
+    const boundaries: number[] = [];
+    for (let i = 1; i < bands.length; i++) boundaries.push(Math.round(i * bandW));
+    const mixc = (
+      a: { r: number; g: number; b: number },
+      b: { r: number; g: number; b: number },
+      t: number
+    ) => ({
+      r: Math.round(a.r + (b.r - a.r) * t),
+      g: Math.round(a.g + (b.g - a.g) * t),
+      b: Math.round(a.b + (b.b - a.b) * t),
+    });
+    const imageData = makeColorImageData(size, size, (x) => {
+      for (const b of boundaries) {
+        if (x >= b - 2 && x <= b + 1) {
+          const leftIdx = Math.min(bands.length - 1, Math.floor((b - 1) / bandW));
+          const rightIdx = Math.min(bands.length - 1, Math.floor(b / bandW));
+          const t = x <= b - 1 ? (x === b - 2 ? 0.4 : 0.7) : x === b ? 0.6 : 0.3;
+          return mixc(bands[leftIdx], bands[rightIdx], t);
+        }
+      }
+      const band = Math.min(bands.length - 1, Math.floor(x / bandW));
+      return bands[band];
+    });
+    const mask = new Uint8Array(size * size).fill(1);
+
+    for (const ss of [1, 2] as const) {
+      const result = runVektorTrace({
+        imageData,
+        rugMask: mask,
+        widthCm: 10,
+        heightCm: 10,
+        boundingBox: { x: 0, y: 0, width: size, height: size },
+        settings: {
+          ...defaultSettings,
+          autoColorCount: true,
+          preserveSmallDetails: true,
+          despeckle: true,
+          bilateralFilter: true,
+          supersampleFactor: ss,
+        },
+      });
+      expect(result.palette.length).toBeLessThanOrEqual(6);
+      for (const band of bands) {
+        expect(paletteHasNear(result.palette, band.r, band.g, band.b, 14)).toBe(true);
+      }
+    }
+  });
+});

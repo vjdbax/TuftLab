@@ -113,6 +113,12 @@ interface ColorBin {
   weight: number;
   /** Пикселей бина в зоне мелкой детализации (highDetailMask === 1). */
   detailCount: number;
+  /** Площадь крупнейшей 4-связной компоненты бина, пиксели (C-2). */
+  maxCompArea: number;
+  /** Fill-ratio bbox крупнейшей компоненты бина (C-2). */
+  maxCompFill: number;
+  /** max(w,h)/min(w,h) bbox крупнейшей компоненты бина (C-2). */
+  maxCompAspect: number;
 }
 
 /** Минимум пикселей акцентного бина в зоне детализации (компактный островок). */
@@ -121,12 +127,244 @@ const ACCENT_MIN_DETAIL_PIXELS = 3;
 /** Нижняя граница доли акцентного бина в score выбора центроидов. */
 const ACCENT_FRACTION_FLOOR = 0.02;
 
+/** Минимальная площадь компактной компоненты-акцента, пиксели (C-2, ориентир аудита ≥ 8). */
+const ACCENT_MIN_AREA = 8;
+
+/** Минимальный fill-ratio bbox компактной компоненты (C-2, ориентир аудита ≥ 0.25). */
+const ACCENT_MIN_FILL = 0.25;
+
+/** Максимальное вытягивание компактной компоненты: кайма вдоль границы отсекается (C-2). */
+const ACCENT_MAX_ASPECT = 4;
+
+/** Потолок числа бинов, получающих статус акцента (C-2, ориентир аудита ≈ 3–4). */
+const ACCENT_BIN_CAP = 4;
+
+/** Минимальная площадь крупнейшей компоненты, чтобы бин считался значимым, пиксели. */
+const MIN_SIGNIFICANT_COMPONENT = 4;
+
+/** Доля площади (от непрозрачных пикселей), ниже которой кластер — малоподдерживаемый (C-1). */
+const TAIL_SUPPORT_FRAC = 0.01;
+
+/** Превесство партнёров blend-теста относительно кандидата. */
+const BLEND_PARTNER_RATIO = 4;
+
 /**
- * Редкий цвет, сосредоточенный в зоне мелкой детализации (гербы, надписи): его не
- * отсекаем порогом значимости, чтобы он мог стать отдельным центроидом палитры.
+ * Потолок числа партнёров blend-теста (самые весомые первыми): ограничивает
+ * стоимость O(n³) → O(n·cap²) на больших растрах. На практике партнёрами
+ * blend-смеси являются доминирующие цвета — они всегда в первых позициях.
+ */
+const BLEND_PARTNER_CAP = 48;
+
+/* Параметры blend-теста (геометрия отрезка, в духе defringeAntiAliasedEdges). */
+const BLEND_SEG_T_MIN = 0.05;
+const BLEND_SEG_T_MAX = 0.95;
+const BLEND_SEG_DIST_SQ = 26 * 26;
+const BLEND_PAIR_DIST_SQ = 40 * 40;
+
+/** Статистика крупнейшей 4-связной компоненты группы. */
+interface GroupComponentStat {
+  area: number;
+  fill: number;
+  aspect: number;
+}
+
+/**
+ * Статистика крупнейшей 4-связной компоненты каждой группы в `groupOf`
+ * (группы < 0 пропускаются — прозрачность/-1). Детерминировано: обход
+ * start-пикселей row-major, порядок соседей фиксирован; при равной площади
+ * побеждает первая найденная компонента; от порядка обхода соседей результат
+ * (агрегаты компонент) не зависит. Реализовано BFS в пределах выделенных
+ * массивов (без Map — критично по памяти/времени на prep-растрах 1600²).
+ */
+function computeLargestComponentStats(
+  groupOf: Int32Array | Int16Array,
+  width: number,
+  height: number,
+  groupCount: number
+): GroupComponentStat[] {
+  const stats: GroupComponentStat[] = new Array<GroupComponentStat>(groupCount);
+  for (let g = 0; g < groupCount; g++) stats[g] = { area: 0, fill: 0, aspect: 0 };
+  const total = width * height;
+  if (total <= 0 || width <= 0 || height <= 0) return stats;
+
+  const visited = new Uint8Array(total);
+  const queue = new Int32Array(total);
+  for (let start = 0; start < total; start++) {
+    if (visited[start] !== 0 || groupOf[start] < 0) continue;
+    const g = groupOf[start];
+    let head = 0;
+    let tail = 0;
+    queue[tail++] = start;
+    visited[start] = 1;
+    let area = 0;
+    let minX = width;
+    let maxX = -1;
+    let minY = height;
+    let maxY = -1;
+    while (head < tail) {
+      const idx = queue[head++];
+      area++;
+      const x = idx % width;
+      const y = (idx - x) / width;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+      if (x + 1 < width && visited[idx + 1] === 0 && groupOf[idx + 1] === g) {
+        visited[idx + 1] = 1;
+        queue[tail++] = idx + 1;
+      }
+      if (x > 0 && visited[idx - 1] === 0 && groupOf[idx - 1] === g) {
+        visited[idx - 1] = 1;
+        queue[tail++] = idx - 1;
+      }
+      if (y + 1 < height && visited[idx + width] === 0 && groupOf[idx + width] === g) {
+        visited[idx + width] = 1;
+        queue[tail++] = idx + width;
+      }
+      if (y > 0 && visited[idx - width] === 0 && groupOf[idx - width] === g) {
+        visited[idx - width] = 1;
+        queue[tail++] = idx - width;
+      }
+    }
+    const bw = maxX - minX + 1;
+    const bh = maxY - minY + 1;
+    const fill = area / (bw * bh);
+    const aspect = Math.max(bw, bh) / Math.max(1, Math.min(bw, bh));
+    const cur = stats[g];
+    if (area > cur.area) stats[g] = { area, fill, aspect };
+  }
+  return stats;
+}
+
+/**
+ * Компактный «свой» островок: главная компонента — цельный объект
+ * (акцент, настоящая область), а не кайма вдоль границы и не крап.
+ * Ориентиры C-2: площадь ≥ 8 px, fill ≥ 0.25, вытянутость ≤ 4 и не менее
+ * половины площади группы (иначе компонента — лишь один из многих фрагментов).
+ */
+function hasCoherentComponent(
+  area: number,
+  fill: number,
+  aspect: number,
+  totalArea: number
+): boolean {
+  return (
+    area >= ACCENT_MIN_AREA &&
+    area * 2 >= totalArea &&
+    fill >= ACCENT_MIN_FILL &&
+    aspect <= ACCENT_MAX_ASPECT
+  );
+}
+
+/**
+ * Редкий цвет, сосредоточенный в зоне мелкой детализации (гербы, надписи, зрачки):
+ * его не отсекаем порогом значимости, чтобы он мог стать отдельным центроидом.
+ * C-2: бин — акцент только если его крупнейшая компонента — компактный островок
+ * (площадь ≥ 8, fill ≥ 0.25, вытянутость ≤ 4); длинная кайма антиалиасинга
+ * статус акцента не получает. Текст из нескольких штрихов проходит по самой
+ * крупной букве/штриху; текстурный крап отсекается cleanup-этапом C-1
+ * (малая поддержка + blend-геометрия + отсутствие доминирующей компоненты).
  */
 function isAccentBin(bin: ColorBin): boolean {
-  return bin.detailCount >= ACCENT_MIN_DETAIL_PIXELS && bin.detailCount * 2 >= bin.count;
+  return (
+    bin.detailCount >= ACCENT_MIN_DETAIL_PIXELS &&
+    bin.detailCount * 2 >= bin.count &&
+    bin.maxCompArea >= ACCENT_MIN_AREA &&
+    bin.maxCompFill >= ACCENT_MIN_FILL &&
+    bin.maxCompAspect <= ACCENT_MAX_ASPECT
+  );
+}
+
+/**
+ * Флаги акцентных бинов с потолком `ACCENT_BIN_CAP` (детерминированная
+ * сортировка: detailCount ↓, count ↓, индекс ↑). Одинаково применяется в
+ * `estimateOptimalColorCount` и `buildColorCentroids`.
+ */
+function computeAccentFlags(bins: readonly ColorBin[]): boolean[] {
+  const flags = new Array<boolean>(bins.length).fill(false);
+  const candidates: number[] = [];
+  for (let i = 0; i < bins.length; i++) {
+    if (isAccentBin(bins[i])) candidates.push(i);
+  }
+  candidates.sort((a, b) => {
+    const byDetail = bins[b].detailCount - bins[a].detailCount;
+    if (byDetail !== 0) return byDetail;
+    const byCount = bins[b].count - bins[a].count;
+    if (byCount !== 0) return byCount;
+    return a - b;
+  });
+  const limit = Math.min(ACCENT_BIN_CAP, candidates.length);
+  for (let i = 0; i < limit; i++) flags[candidates[i]] = true;
+  return flags;
+}
+
+interface BlendCandidate {
+  r: number;
+  g: number;
+  b: number;
+  weight: number;
+}
+
+/** Индексы кандидатов по убыванию веса (при равенстве — по индексу): детерминированно. */
+function sortByWeightDesc(candidates: readonly BlendCandidate[]): number[] {
+  const order = candidates.map((_, i) => i);
+  order.sort((a, b) => candidates[b].weight - candidates[a].weight || a - b);
+  return order;
+}
+
+/**
+ * C-1 (подход B): цвет лежит на отрезке между двумя более весомыми цветами
+ * (геометрия смеси двух доминирующих областей) — типичный антиалиасинговый/
+ * интерполяционный оттенок, а не самостоятельный цвет.
+ * `order` — индексы `others` по убыванию веса; проверяются не более
+ * `BLEND_PARTNER_CAP` самых весомых подходящих партнёров.
+ */
+function isBlendBetweenHeavier(
+  rgb: RgbColor,
+  weight: number,
+  others: readonly BlendCandidate[],
+  order: readonly number[]
+): boolean {
+  const heavy = weight * BLEND_PARTNER_RATIO;
+  const partners: number[] = [];
+  for (const i of order) {
+    if (others[i].weight < heavy) break; // дальше все легче — ранний выход
+    partners.push(i);
+    if (partners.length >= BLEND_PARTNER_CAP) break;
+  }
+  if (partners.length < 2) return false;
+  for (let ai = 0; ai < partners.length; ai++) {
+    const a = partners[ai];
+    const ca = others[a];
+    for (let bi = ai + 1; bi < partners.length; bi++) {
+      const b = partners[bi];
+      const cb = others[b];
+      const dx = ca.r - cb.r;
+      const dy = ca.g - cb.g;
+      const dz = ca.b - cb.b;
+      if (dx * dx + dy * dy + dz * dz < BLEND_PAIR_DIST_SQ) continue;
+      const seg = pointToRgbSegmentDistSq(
+        rgb.r,
+        rgb.g,
+        rgb.b,
+        ca.r,
+        ca.g,
+        ca.b,
+        cb.r,
+        cb.g,
+        cb.b
+      );
+      if (
+        seg.t >= BLEND_SEG_T_MIN &&
+        seg.t <= BLEND_SEG_T_MAX &&
+        seg.distSq <= BLEND_SEG_DIST_SQ
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 export function computeLuminance(r: number, g: number, b: number): number {
@@ -163,16 +401,20 @@ export function isImageNearMonochrome(
 
 function extractColorBins(
   rgba: Uint8ClampedArray,
-  totalPixels: number,
+  width: number,
+  height: number,
   grayscaleMode = false,
   highDetailMask: Uint8Array | null = null
 ): { bins: ColorBin[]; opaquePixels: number } {
+  const totalPixels = width * height;
   const binMap = new Map<
     number,
     { rSum: number; gSum: number; bSum: number; count: number; detailCount: number }
   >();
   let opaquePixels = 0;
 
+  /* Проход 1: бины + сырые ключи пикселей (для компонентного анализа C-2). */
+  const groupOf = new Int32Array(totalPixels).fill(-1);
   for (let i = 0; i < totalPixels; i++) {
     const off = i * 4;
     if (rgba[off + 3] < 128) continue;
@@ -187,6 +429,7 @@ function extractColorBins(
     const key = grayscaleMode
       ? lum >> 1
       : ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+    groupOf[i] = key;
     const inDetail = highDetailMask !== null && highDetailMask[i] === 1 ? 1 : 0;
     const existing = binMap.get(key);
     if (existing) {
@@ -201,7 +444,10 @@ function extractColorBins(
   }
 
   const bins: ColorBin[] = [];
-  for (const b of binMap.values()) {
+  /* Прямая адресация по 15-битному ключу — быстрее Map на каждом пикселе. */
+  const keyToIndex = new Int32Array(1 << 15).fill(-1);
+  for (const [key, b] of binMap) {
+    keyToIndex[key] = bins.length;
     bins.push({
       r: b.rSum / b.count,
       g: b.gSum / b.count,
@@ -209,7 +455,26 @@ function extractColorBins(
       count: b.count,
       weight: Math.pow(b.count, 0.45),
       detailCount: b.detailCount,
+      maxCompArea: 0,
+      maxCompFill: 0,
+      maxCompAspect: 0,
     });
+  }
+
+  /* Проход 2: ключ → индекс бина и статистика крупнейшей компоненты (C-2). */
+  if (bins.length > 0) {
+    for (let i = 0; i < totalPixels; i++) {
+      const g = groupOf[i];
+      if (g < 0) continue;
+      const idx = keyToIndex[g];
+      groupOf[i] = idx >= 0 ? idx : -1;
+    }
+    const compStats = computeLargestComponentStats(groupOf, width, height, bins.length);
+    for (let i = 0; i < bins.length; i++) {
+      bins[i].maxCompArea = compStats[i].area;
+      bins[i].maxCompFill = compStats[i].fill;
+      bins[i].maxCompAspect = compStats[i].aspect;
+    }
   }
 
   return { bins, opaquePixels };
@@ -228,30 +493,50 @@ export function estimateOptimalColorCount(
   grayscaleMode = false,
   highDetailMask: Uint8Array | null = null
 ): number {
-  const totalPixels = width * height;
-  const { bins, opaquePixels } = extractColorBins(
-    rgba,
-    totalPixels,
-    grayscaleMode,
-    highDetailMask
-  );
+  const { bins, opaquePixels } = extractColorBins(rgba, width, height, grayscaleMode, highDetailMask);
   if (bins.length <= 2 || opaquePixels === 0) return 2;
+
+  const accentFlags = computeAccentFlags(bins);
+  const blendOthers: BlendCandidate[] = bins.map((b) => ({
+    r: b.r,
+    g: b.g,
+    b: b.b,
+    weight: b.count,
+  }));
+  const blendOrder = sortByWeightDesc(blendOthers);
+  const blendScattered = bins.map(
+    (b) =>
+      isBlendBetweenHeavier(b, b.count, blendOthers, blendOrder) &&
+      !hasCoherentComponent(b.maxCompArea, b.maxCompFill, b.maxCompAspect, b.count)
+  );
 
   // Allow delicate accents (e.g. pale cyan eye/tooth shading) down to 0.08% of opaque pixels
   // and compact accents inside high-detail zones (гербы, надписи) regardless of their size.
+  // C-1: бин без единой осмысленной компоненты (один крап < 4 px) значимым не считается.
   const minSignificantPixels = Math.max(3, opaquePixels * 0.0008);
-  const sigBins = bins.filter((b) => b.count >= minSignificantPixels || isAccentBin(b));
-  const workBins = sigBins.length >= 2 ? sigBins : bins;
+  const pool: number[] = [];
+  for (let i = 0; i < bins.length; i++) {
+    const b = bins[i];
+    const significant =
+      (b.count >= minSignificantPixels && b.maxCompArea >= MIN_SIGNIFICANT_COMPONENT) ||
+      accentFlags[i];
+    if (significant) pool.push(i);
+  }
+  // C-1 (подход B): blend-крап не участвует в отборе центроидов, пока остаётся
+  // хотя бы два осмысленных кандидата (политика общая с buildColorCentroids).
+  let workIdx = pool.filter((i) => !blendScattered[i]);
+  if (workIdx.length < 2) workIdx = pool;
+  if (workIdx.length < 2) workIdx = bins.map((_, i) => i);
 
-  let firstIdx = 0;
-  for (let i = 1; i < workBins.length; i++) {
-    if (workBins[i].count > workBins[firstIdx].count) firstIdx = i;
+  let firstIdx = workIdx[0];
+  for (const i of workIdx) {
+    if (bins[i].count > bins[firstIdx].count) firstIdx = i;
   }
 
   const centroids: RgbColor[] = [
-    { r: workBins[firstIdx].r, g: workBins[firstIdx].g, b: workBins[firstIdx].b },
+    { r: bins[firstIdx].r, g: bins[firstIdx].g, b: bins[firstIdx].b },
   ];
-  const minDistSq = new Float64Array(workBins.length).fill(Infinity);
+  const minDistSq = new Float64Array(workIdx.length).fill(Infinity);
 
   const sens = Math.max(0, Math.min(100, globalColorSensitivity)) / 100;
   const stopDist = 28 - sens * 20; // ~27.5 at default 55 sensitivity
@@ -260,74 +545,11 @@ export function estimateOptimalColorCount(
 
   while (centroids.length < maxAutoColors) {
     const last = centroids[centroids.length - 1];
-    let bestIdx = 0;
+    let bestSlot = 0;
     let bestScore = -1;
 
-    for (let i = 0; i < workBins.length; i++) {
-      const d = perceptualColorDistSq(
-        workBins[i].r,
-        workBins[i].g,
-        workBins[i].b,
-        last.r,
-        last.g,
-        last.b,
-        globalColorSensitivity
-      );
-      if (d < minDistSq[i]) minDistSq[i] = d;
-      const rawFrac = workBins[i].count / opaquePixels;
-      const frac = isAccentBin(workBins[i]) ? Math.max(rawFrac, ACCENT_FRACTION_FLOOR) : rawFrac;
-      const score = minDistSq[i] * Math.pow(frac, 0.32);
-      if (score > bestScore) {
-        bestScore = score;
-        bestIdx = i;
-      }
-    }
-
-    if (minDistSq[bestIdx] < stopPerceptualDistSq) {
-      break;
-    }
-
-    centroids.push({
-      r: workBins[bestIdx].r,
-      g: workBins[bestIdx].g,
-      b: workBins[bestIdx].b,
-    });
-  }
-
-  return Math.max(2, Math.min(maxAutoColors, centroids.length));
-}
-
-function buildColorCentroids(
-  rgba: Uint8ClampedArray,
-  totalPixels: number,
-  k: number,
-  globalColorSensitivity: number,
-  grayscaleMode = false,
-  highDetailMask: Uint8Array | null = null
-): RgbColor[] {
-  const { bins } = extractColorBins(rgba, totalPixels, grayscaleMode, highDetailMask);
-  const accentWeightFloor = Math.pow(totalPixels * ACCENT_FRACTION_FLOOR, 0.45);
-  if (bins.length === 0) return [{ r: 0, g: 0, b: 0 }];
-  if (bins.length <= k) {
-    return bins.map((b) => ({ r: b.r, g: b.g, b: b.b }));
-  }
-
-  let firstIdx = 0;
-  for (let i = 1; i < bins.length; i++) {
-    if (bins[i].count > bins[firstIdx].count) firstIdx = i;
-  }
-
-  const centroids: RgbColor[] = [
-    { r: bins[firstIdx].r, g: bins[firstIdx].g, b: bins[firstIdx].b },
-  ];
-  const minDistSq = new Float64Array(bins.length).fill(Infinity);
-
-  while (centroids.length < k) {
-    const last = centroids[centroids.length - 1];
-    let bestIdx = 0;
-    let bestScore = -1;
-
-    for (let i = 0; i < bins.length; i++) {
+    for (let slot = 0; slot < workIdx.length; slot++) {
+      const i = workIdx[slot];
       const d = perceptualColorDistSq(
         bins[i].r,
         bins[i].g,
@@ -337,19 +559,109 @@ function buildColorCentroids(
         last.b,
         globalColorSensitivity
       );
-      if (d < minDistSq[i]) minDistSq[i] = d;
-      const weight = isAccentBin(bins[i])
-        ? Math.max(bins[i].weight, accentWeightFloor)
-        : bins[i].weight;
-      const score = minDistSq[i] * weight;
+      if (d < minDistSq[slot]) minDistSq[slot] = d;
+      const rawFrac = bins[i].count / opaquePixels;
+      const frac = accentFlags[i] ? Math.max(rawFrac, ACCENT_FRACTION_FLOOR) : rawFrac;
+      const score = minDistSq[slot] * Math.pow(frac, 0.32);
       if (score > bestScore) {
         bestScore = score;
-        bestIdx = i;
+        bestSlot = slot;
+      }
+    }
+
+    if (minDistSq[bestSlot] < stopPerceptualDistSq) {
+      break;
+    }
+
+    const picked = workIdx[bestSlot];
+    centroids.push({
+      r: bins[picked].r,
+      g: bins[picked].g,
+      b: bins[picked].b,
+    });
+  }
+
+  return Math.max(2, Math.min(maxAutoColors, centroids.length));
+}
+
+function buildColorCentroids(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  k: number,
+  globalColorSensitivity: number,
+  grayscaleMode = false,
+  highDetailMask: Uint8Array | null = null
+): RgbColor[] {
+  const totalPixels = width * height;
+  const { bins } = extractColorBins(rgba, width, height, grayscaleMode, highDetailMask);
+  const accentFlags = computeAccentFlags(bins);
+  const accentWeightFloor = Math.pow(totalPixels * ACCENT_FRACTION_FLOOR, 0.45);
+  if (bins.length === 0) return [{ r: 0, g: 0, b: 0 }];
+  if (bins.length <= k) {
+    return bins.map((b) => ({ r: b.r, g: b.g, b: b.b }));
+  }
+
+  /* C-1 (подход B): blend-крап (цвет на отрезке между двумя более весомыми,
+     без собственной компактной области) не участвует в отборе стартовых
+     центроидов — политика та же, что в estimateOptimalColorCount. */
+  const blendOthers: BlendCandidate[] = bins.map((b) => ({
+    r: b.r,
+    g: b.g,
+    b: b.b,
+    weight: b.count,
+  }));
+  const blendOrder = sortByWeightDesc(blendOthers);
+  let workIdx: number[] = [];
+  for (let i = 0; i < bins.length; i++) {
+    const b = bins[i];
+    const blendScattered =
+      isBlendBetweenHeavier(b, b.count, blendOthers, blendOrder) &&
+      !hasCoherentComponent(b.maxCompArea, b.maxCompFill, b.maxCompAspect, b.count);
+    if (!blendScattered) workIdx.push(i);
+  }
+  if (workIdx.length < 2) workIdx = bins.map((_, i) => i);
+
+  let firstIdx = workIdx[0];
+  for (const i of workIdx) {
+    if (bins[i].count > bins[firstIdx].count) firstIdx = i;
+  }
+
+  const centroids: RgbColor[] = [
+    { r: bins[firstIdx].r, g: bins[firstIdx].g, b: bins[firstIdx].b },
+  ];
+  const minDistSq = new Float64Array(workIdx.length).fill(Infinity);
+
+  while (centroids.length < k) {
+    const last = centroids[centroids.length - 1];
+    let bestSlot = 0;
+    let bestScore = -1;
+
+    for (let slot = 0; slot < workIdx.length; slot++) {
+      const i = workIdx[slot];
+      const d = perceptualColorDistSq(
+        bins[i].r,
+        bins[i].g,
+        bins[i].b,
+        last.r,
+        last.g,
+        last.b,
+        globalColorSensitivity
+      );
+      if (d < minDistSq[slot]) minDistSq[slot] = d;
+      const weight = accentFlags[i]
+        ? Math.max(bins[i].weight, accentWeightFloor)
+        : bins[i].weight;
+      const score = minDistSq[slot] * weight;
+      if (score > bestScore) {
+        bestScore = score;
+        bestSlot = slot;
       }
     }
 
     if (bestScore <= 0) break;
-    centroids.push({ r: bins[bestIdx].r, g: bins[bestIdx].g, b: bins[bestIdx].b });
+    const picked = workIdx[bestSlot];
+    centroids.push({ r: bins[picked].r, g: bins[picked].g, b: bins[picked].b });
   }
 
   for (let iter = 0; iter < 10; iter++) {
@@ -586,6 +898,125 @@ function defringeAntiAliasedEdges(
   labels.set(next);
 }
 
+/**
+ * C-1 (подход C): пост-квантовая очистка малых blend-кластеров.
+ *
+ * Удаляется кластер, который одновременно:
+ *   1) малоподдерживаем (< 1 % непрозрачных пикселей);
+ *   2) является геометрической смесью двух более весомых цветов (C-1 B);
+ *   3) не содержит собственной компактной доминирующей компоненты (C-2:
+ *      настоящий маленький объект защищён, кайма/крап — нет).
+ * Пустые (недостижимые) кластеры удаляются всегда. Решения считаются по
+ * полной статистике и применяются одновременно — итог не зависит от порядка
+ * обхода. Labels перенумеровываются плотно, удалённые кластеры сливаются с
+ * ближайшим оставшимся цветом; палитра, labels и pixelCounts остаются
+ * согласованными. Для пользовательской палитры не применяется.
+ */
+function cleanupTailClusters(
+  labels: Int16Array,
+  centroids: readonly RgbColor[],
+  width: number,
+  height: number,
+  globalSensitivity: number
+): { centroids: RgbColor[]; labels: Int16Array } {
+  const k = centroids.length;
+  if (k <= 1 || width <= 0 || height <= 0) {
+    return { centroids: centroids.map((c) => ({ ...c })), labels };
+  }
+
+  const counts = new Int32Array(k);
+  let opaque = 0;
+  for (let i = 0; i < labels.length; i++) {
+    const l = labels[i];
+    if (l >= 0 && l < k) {
+      counts[l]++;
+      opaque++;
+    }
+  }
+  if (opaque === 0) {
+    return { centroids: centroids.map((c) => ({ ...c })), labels };
+  }
+
+  const compStats = computeLargestComponentStats(labels, width, height, k);
+  const others: BlendCandidate[] = centroids.map((c, i) => ({
+    r: c.r,
+    g: c.g,
+    b: c.b,
+    weight: counts[i],
+  }));
+  const blendOrder = sortByWeightDesc(others);
+
+  const removed = new Array<boolean>(k).fill(false);
+  let removedCount = 0;
+  for (let c = 0; c < k; c++) {
+    if (counts[c] === 0) {
+      removed[c] = true;
+      removedCount++;
+      continue;
+    }
+    if (counts[c] >= TAIL_SUPPORT_FRAC * opaque) continue;
+    if (!isBlendBetweenHeavier(centroids[c], counts[c], others, blendOrder)) continue;
+    const s = compStats[c];
+    if (hasCoherentComponent(s.area, s.fill, s.aspect, counts[c])) continue;
+    removed[c] = true;
+    removedCount++;
+  }
+
+  /* Гарантия: остаётся хотя бы два кластера; восстанавливаем самые крупные
+     (непустые в приоритете — сортировка по убыванию поддержки). */
+  let remain = k - removedCount;
+  if (remain < 2) {
+    const restoreOrder: number[] = [];
+    for (let c = 0; c < k; c++) if (removed[c]) restoreOrder.push(c);
+    restoreOrder.sort((a, b) => counts[b] - counts[a] || a - b);
+    for (const c of restoreOrder) {
+      if (remain >= 2) break;
+      removed[c] = false;
+      remain++;
+    }
+  }
+
+  const kept: number[] = [];
+  for (let c = 0; c < k; c++) if (!removed[c]) kept.push(c);
+  if (kept.length === k) {
+    return { centroids: centroids.map((c) => ({ ...c })), labels };
+  }
+
+  const remap = new Int32Array(k).fill(-1);
+  kept.forEach((oldIdx, newIdx) => {
+    remap[oldIdx] = newIdx;
+  });
+  const keptCentroids = kept.map((c) => ({ ...centroids[c] }));
+  for (let c = 0; c < k; c++) {
+    if (remap[c] >= 0) continue;
+    let best = 0;
+    let bestD = Infinity;
+    for (let n = 0; n < keptCentroids.length; n++) {
+      const d = perceptualColorDistSq(
+        centroids[c].r,
+        centroids[c].g,
+        centroids[c].b,
+        keptCentroids[n].r,
+        keptCentroids[n].g,
+        keptCentroids[n].b,
+        globalSensitivity
+      );
+      if (d < bestD) {
+        bestD = d;
+        best = n;
+      }
+    }
+    remap[c] = best;
+  }
+
+  const newLabels = new Int16Array(labels.length);
+  for (let i = 0; i < labels.length; i++) {
+    const l = labels[i];
+    newLabels[i] = l < 0 ? -1 : remap[l];
+  }
+  return { centroids: keptCentroids, labels: newLabels };
+}
+
 export function quantizeImageData(
   rgba: Uint8ClampedArray,
   width: number,
@@ -622,7 +1053,8 @@ export function quantizeImageData(
       })
     : buildColorCentroids(
         rgba,
-        totalPixels,
+        width,
+        height,
         k,
         globalColorSensitivity,
         grayscaleMode,
@@ -717,13 +1149,30 @@ export function quantizeImageData(
     labels.set(filtered);
   }
 
+  /* C-1 (TASK 012): очистка хвоста палитры до построения маски фона и
+     pixelCounts — palette, labels и colorMap остаются согласованными.
+     Пользовательская палитра не очищается (fixture F). */
+  let finalLabels: Int16Array = labels;
+  let finalCentroids: RgbColor[] = centroids;
+  if (!hasCustom) {
+    const cleaned = cleanupTailClusters(
+      labels,
+      centroids,
+      width,
+      height,
+      globalColorSensitivity
+    );
+    finalLabels = cleaned.labels;
+    finalCentroids = cleaned.centroids;
+  }
+
   const { backgroundClusterIndex, outerBackgroundMask } = ignoreBackground
-    ? computeOuterBackgroundMask(labels, width, height, centroids.length)
+    ? computeOuterBackgroundMask(finalLabels, width, height, finalCentroids.length)
     : { backgroundClusterIndex: null, outerBackgroundMask: null };
 
-  const pixelCounts = new Array<number>(centroids.length).fill(0);
+  const pixelCounts = new Array<number>(finalCentroids.length).fill(0);
   for (let i = 0; i < totalPixels; i++) {
-    const l = labels[i];
+    const l = finalLabels[i];
     if (l >= 0 && (!outerBackgroundMask || outerBackgroundMask[i] === 0)) {
       pixelCounts[l]++;
     }
@@ -739,13 +1188,13 @@ export function quantizeImageData(
             })()
           : e.hex.toUpperCase()
       )
-    : centroids.map((c) => rgbToHex(c.r, c.g, c.b));
+    : finalCentroids.map((c) => rgbToHex(c.r, c.g, c.b));
 
   return {
     width,
     height,
     palette,
-    labels,
+    labels: finalLabels,
     backgroundClusterIndex,
     outerBackgroundMask,
     pixelCounts,
