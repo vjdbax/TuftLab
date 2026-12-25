@@ -1564,3 +1564,161 @@ export function countLayerNodes(layer: VectorLayer): number {
   }
   return count;
 }
+
+/* ------------------------------------------------------------------ */
+/*  Strict production containment (TASK 015, Co-2).                   */
+/*  Independent production implementation — does NOT depend on        */
+/*  src/engine/vektor/diagnostics.                                    */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Допуск строгого containment, px. Точки/рёбра, находящиеся от границы
+ * родителя на расстоянии ≤ допуска, считаются касанием и строгим
+ * вложением не являются.
+ */
+export const CONTAINMENT_EPSILON_PX = 1e-9;
+
+/** Расстояние знака точки p до прямой ab (в px). */
+function containmentLineSide(a: Point2D, b: Point2D, p: Point2D): number {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const len = Math.hypot(dx, dy);
+  if (len === 0) return Math.hypot(p.x - a.x, p.y - a.y);
+  return (dx * (p.y - a.y) - dy * (p.x - a.x)) / len;
+}
+
+/** Точка p лежит на отрезке ab (с допуском CONTAINMENT_EPSILON_PX). */
+function containmentPointOnSegment(p: Point2D, a: Point2D, b: Point2D): boolean {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const len = Math.hypot(dx, dy);
+  const e = CONTAINMENT_EPSILON_PX;
+  if (len === 0) {
+    return Math.hypot(p.x - a.x, p.y - a.y) <= e;
+  }
+  const cross = dx * (p.y - a.y) - dy * (p.x - a.x);
+  if (Math.abs(cross) / len > e) return false;
+  const dot = (p.x - a.x) * dx + (p.y - a.y) * dy;
+  return dot >= -e && dot <= len * len + e;
+}
+
+/** Точка лежит на границе кольца (на любом из его рёбер). */
+function containmentPointOnRingBoundary(p: Point2D, ring: Point2D[]): boolean {
+  const n = ring.length;
+  for (let i = 0; i < n; i++) {
+    if (containmentPointOnSegment(p, ring[i], ring[(i + 1) % n])) return true;
+  }
+  return false;
+}
+
+/** Отрезки ab и cd пересекаются (касание, пересечение, коллинеарный нахлест). */
+function containmentSegmentsIntersect(
+  a: Point2D,
+  b: Point2D,
+  c: Point2D,
+  d: Point2D
+): boolean {
+  const e = CONTAINMENT_EPSILON_PX;
+  const s1 = containmentLineSide(a, b, c);
+  const s2 = containmentLineSide(a, b, d);
+  const s3 = containmentLineSide(c, d, a);
+  const s4 = containmentLineSide(c, d, b);
+  const proper =
+    ((s1 > e && s2 < -e) || (s1 < -e && s2 > e)) &&
+    ((s3 > e && s4 < -e) || (s3 < -e && s4 > e));
+  if (proper) return true;
+  if (Math.abs(s1) <= e && containmentPointOnSegment(c, a, b)) return true;
+  if (Math.abs(s2) <= e && containmentPointOnSegment(d, a, b)) return true;
+  if (Math.abs(s3) <= e && containmentPointOnSegment(a, c, d)) return true;
+  if (Math.abs(s4) <= e && containmentPointOnSegment(b, c, d)) return true;
+  return false;
+}
+
+/**
+ * Строгое геометрическое вложение child в parent:
+ * 1. каждая вершина child строго внутри parent (не на границе);
+ * 2. ни одно ребро child не пересекает и не касается границы parent;
+ * 3. результат не зависит от направления обхода (even-odd pointInPolygon).
+ * Ограничение: проверяется аппроксимирующий полигон, а не точная
+ * кривая Bezier (см. sampleAnchorsPolygon).
+ */
+export function ringsStrictlyNested(child: Point2D[], parent: Point2D[]): boolean {
+  if (!isValidContour(child) || !isValidContour(parent)) return false;
+  for (const v of child) {
+    if (containmentPointOnRingBoundary(v, parent)) return false;
+    if (!pointInPolygon(v, parent)) return false;
+  }
+  for (let i = 0; i < child.length; i++) {
+    const a1 = child[i];
+    const a2 = child[(i + 1) % child.length];
+    for (let j = 0; j < parent.length; j++) {
+      const b1 = parent[j];
+      const b2 = parent[(j + 1) % parent.length];
+      if (containmentSegmentsIntersect(a1, a2, b1, b2)) return false;
+    }
+  }
+  return true;
+}
+
+/** Валидность контура для иерархии: ≥3 вершин, конечные координаты,
+ *  ненулевая площадь, нет вырожденных (нулевых) сегментов и дублей-соседей. */
+export function isValidContour(points: Point2D[]): boolean {
+  const n = points.length;
+  if (n < 3) return false;
+  for (const p of points) {
+    if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) return false;
+  }
+  for (let i = 0; i < n; i++) {
+    const a = points[i];
+    const b = points[(i + 1) % n];
+    if (a.x === b.x && a.y === b.y) return false; // вырожденный сегмент / дубль
+  }
+  if (Math.abs(polygonSignedArea(points)) === 0) return false;
+  return true;
+}
+
+/** Axis-aligned bounding box контура. */
+export interface ContourBBox {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+}
+
+export function computeContourBBox(points: Point2D[]): ContourBBox {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const p of points) {
+    if (p.x < minX) minX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y > maxY) maxY = p.y;
+  }
+  return { minX, minY, maxX, maxY };
+}
+
+/**
+ * Быстрая отрицательная проверка: bbox дочернего контура должен помещаться
+ * внутрь bbox родителя (с учетом epsilon), иначе строгое вложение невозможно.
+ */
+export function bboxesStrictlyContain(childBox: ContourBBox, parentBox: ContourBBox): boolean {
+  const e = CONTAINMENT_EPSILON_PX;
+  return !(
+    childBox.minX < parentBox.minX - e ||
+    childBox.maxX > parentBox.maxX + e ||
+    childBox.minY < parentBox.minY - e ||
+    childBox.maxY > parentBox.maxY + e
+  );
+}
+
+/** Узел иерархии с предвычисленным bbox (P-4 оптимизация). */
+export interface ContourHierarchyNode {
+  points: Point2D[];
+  absArea: number;
+  signedArea: number;
+  bbox: ContourBBox;
+  parentIndex: number;
+  depth: number;
+}

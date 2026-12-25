@@ -1,14 +1,20 @@
 import {
+  bboxesStrictlyContain,
+  computeContourBBox,
   evaluateCubicBezier,
   fitClosedLoopToBezierAnchors,
   fitOpenChainToBezierAnchors,
+  isValidContour,
   pointInPolygon,
   polygonSignedArea,
+  ringsStrictlyNested,
   rdpOpen,
   reverseAnchorChain,
   simplifyClosedPolygon,
   smoothClosedPolygonChaikin,
   smoothOpenPolylineChaikin,
+  type ContourBBox,
+  type ContourHierarchyNode,
   type CurveFitOptions,
 } from './geometry';
 import { preprocessRasterForTracing } from './preprocess';
@@ -1282,44 +1288,54 @@ export function extractPlanarRegionBezierLoops(
   return result;
 }
 
-interface LoopNode {
-  points: Point2D[];
-  absArea: number;
-  signedArea: number;
-  parentIndex: number;
-  depth: number;
-}
-
 export function buildContourHierarchy(
   loops: Point2D[][],
   minArea: number
 ): Point2D[][][] {
-  const valid: LoopNode[] = [];
+  const valid: ContourHierarchyNode[] = [];
   for (const pts of loops) {
+    if (!isValidContour(pts)) continue;
     const signedArea = polygonSignedArea(pts);
     const absArea = Math.abs(signedArea);
-    if (absArea >= minArea) {
-      valid.push({
-        points: pts,
-        absArea,
-        signedArea,
-        parentIndex: -1,
-        depth: 0,
-      });
-    }
+    if (absArea < minArea) continue;
+    valid.push({
+      points: pts,
+      absArea,
+      signedArea,
+      bbox: computeContourBBox(pts),
+      parentIndex: -1,
+      depth: 0,
+    });
   }
 
+  // По убыванию площади: родитель (большая площадь) обрабатывается раньше потомка.
   valid.sort((a, b) => b.absArea - a.absArea);
 
   for (let i = 0; i < valid.length; i++) {
-    const testPt = valid[i].points[0];
+    const child = valid[i];
+    let bestParentIndex = -1;
+    let bestParentArea = Infinity;
+
+    // Кандидаты — контуры большей площади (j < i). Перебираем в порядке
+    // возрастания площади (j от i-1 к 0): первое попавшееся строгое вложение
+    // — это минимальный по площади подходящий родитель, поиск можно завершить.
     for (let j = i - 1; j >= 0; j--) {
-      if (pointInPolygon(testPt, valid[j].points)) {
-        valid[i].parentIndex = j;
-        valid[i].depth = valid[j].depth + 1;
-        break;
-      }
+      const cand = valid[j];
+      if (cand.absArea <= child.absArea) continue; // равная/меньшая площадь не может содержать
+      // P-4: bbox-предфильтр отсекает неподходящих без дорогой геометрии.
+      if (!bboxesStrictlyContain(child.bbox, cand.bbox)) continue;
+      if (cand.absArea >= bestParentArea) continue; // уже нашли меньшего подходящего родителя
+      if (!ringsStrictlyNested(child.points, cand.points)) continue;
+      bestParentIndex = j;
+      bestParentArea = cand.absArea;
+      break; // минимальный подходящий родитель найден (перебор по возрастанию площади)
     }
+
+    if (bestParentIndex >= 0) {
+      child.parentIndex = bestParentIndex;
+      child.depth = valid[bestParentIndex].depth + 1;
+    }
+    // иначе parentIndex = -1, depth = 0 — корень (внешний контур).
   }
 
   const grouped = new Map<number, Point2D[][]>();
@@ -1443,7 +1459,7 @@ function sampleAnchorsPolygon(anchors: AnchorPoint[]): Point2D[] {
   return pts;
 }
 
-function buildAnchorContourHierarchy(
+export function buildAnchorContourHierarchy(
   loops: RegionLoop[],
   minArea: number,
   keepSmallLoop: ((loop: RegionLoop) => boolean) | null = null
@@ -1452,6 +1468,7 @@ function buildAnchorContourHierarchy(
     anchors: AnchorPoint[];
     samplePoly: Point2D[];
     absArea: number;
+    bbox: ContourBBox;
     parentIndex: number;
     depth: number;
   }
@@ -1459,28 +1476,40 @@ function buildAnchorContourHierarchy(
   const valid: AnchorLoopNode[] = [];
   for (const loop of loops) {
     const samplePoly = sampleAnchorsPolygon(loop.anchors);
+    if (!isValidContour(samplePoly)) continue;
     const absArea = Math.abs(polygonSignedArea(samplePoly));
-    if (absArea >= minArea || (keepSmallLoop !== null && keepSmallLoop(loop))) {
-      valid.push({
-        anchors: loop.anchors,
-        samplePoly,
-        absArea,
-        parentIndex: -1,
-        depth: 0,
-      });
-    }
+    if (absArea < minArea && (keepSmallLoop === null || !keepSmallLoop(loop))) continue;
+    valid.push({
+      anchors: loop.anchors,
+      samplePoly,
+      absArea,
+      bbox: computeContourBBox(samplePoly),
+      parentIndex: -1,
+      depth: 0,
+    });
   }
 
   valid.sort((a, b) => b.absArea - a.absArea);
 
   for (let i = 0; i < valid.length; i++) {
-    const testPt = valid[i].samplePoly[0];
+    const child = valid[i];
+    let bestParentIndex = -1;
+    let bestParentArea = Infinity;
+
     for (let j = i - 1; j >= 0; j--) {
-      if (pointInPolygon(testPt, valid[j].samplePoly)) {
-        valid[i].parentIndex = j;
-        valid[i].depth = valid[j].depth + 1;
-        break;
-      }
+      const cand = valid[j];
+      if (cand.absArea <= child.absArea) continue;
+      if (!bboxesStrictlyContain(child.bbox, cand.bbox)) continue;
+      if (cand.absArea >= bestParentArea) continue;
+      if (!ringsStrictlyNested(child.samplePoly, cand.samplePoly)) continue;
+      bestParentIndex = j;
+      bestParentArea = cand.absArea;
+      break;
+    }
+
+    if (bestParentIndex >= 0) {
+      child.parentIndex = bestParentIndex;
+      child.depth = valid[bestParentIndex].depth + 1;
     }
   }
 
