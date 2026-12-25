@@ -17,17 +17,28 @@ import { describe, expect, it } from 'vitest';
 import {
   buildContourHierarchy,
   buildAnchorContourHierarchy,
+  prepareContourHierarchyNodes,
+  prepareAnchorContourHierarchyNodes,
+  resolvePreparedHierarchy,
+  sampleAnchorsPolygon,
   type RegionLoop,
+  type PreparedHierarchyNode,
+  type HierarchyResolution,
 } from './trace';
 import {
   ringsStrictlyNested,
+  ringsStrictlyNestedPrepared,
   isValidContour,
+  classifyContour,
   hasSelfIntersection,
   computeContourBBox,
   bboxesStrictlyContain,
   CONTAINMENT_EPSILON_PX,
   buildContourSpatialIndex,
   queryContourSpatialIndex,
+  setContainmentProbe,
+  evaluateCubicBezier,
+  type ContainmentProbe,
   type ContourBBox,
 } from './geometry';
 import type { AnchorPoint, Point2D } from './types';
@@ -198,6 +209,16 @@ describe('TASK 015.1: ringsStrictlyNested (strict production containment)', () =
 describe('TASK 015.1: isValidContour и hasSelfIntersection (P1 валидация)', () => {
   it('простой квадрат валиден', () => {
     expect(isValidContour(square(0, 0, 100))).toBe(true);
+    expect(classifyContour(square(0, 0, 100))).toBe('valid');
+  });
+
+  it('classifyContour различает invalid и self-intersecting (TASK 015.2)', () => {
+    expect(classifyContour([pt(0, 0), pt(1, 1)])).toBe('invalid');
+    expect(classifyContour([pt(0, 0), pt(100, 0), pt(50, 0)])).toBe('invalid');
+    const selfCrossing = [pt(0, 0), pt(100, 0), pt(20, 60), pt(80, 60)];
+    expect(hasSelfIntersection(selfCrossing)).toBe(true);
+    expect(classifyContour(selfCrossing)).toBe('self-intersecting');
+    expect(isValidContour(selfCrossing)).toBe(false);
   });
 
   it('меньше 3 вершин — невалиден', () => {
@@ -384,12 +405,21 @@ describe('TASK 015.1: buildContourHierarchy (strict production hierarchy)', () =
     expect(groups.length).toBe(2);
   });
 
-  it('самопересекающийся контур не участвует в иерархии', () => {
-    const figure8: Point2D[] = [pt(0, 0), pt(100, 100), pt(100, 0), pt(0, 100)];
-    const loops = [square(0, 0, 200), figure8];
-    const groups = buildContourHierarchy(loops, 1);
-    expect(groups.length).toBe(1);
-    expect(groups[0]).toHaveLength(1);
+  it('самопересекающийся контур изолируется: корень depth 0, не вложен и не родитель', () => {
+    const selfCrossing: Point2D[] = [pt(0, 0), pt(100, 0), pt(20, 60), pt(80, 60)];
+    const loops = [square(0, 0, 200), selfCrossing];
+    const nodes = prepareContourHierarchyNodes(loops, 1);
+    const resolution = resolvePreparedHierarchy(nodes);
+    const f8 = nodes.find((n) => n.sourceIndex === 1)!;
+    expect(f8.isolated).toBe(true);
+    expect(f8.parentIndex).toBe(-1);
+    expect(f8.depth).toBe(0);
+    const big = nodes.find((n) => n.sourceIndex === 0)!;
+    expect(big.isolated).toBe(false);
+    expect(big.parentIndex).toBe(-1);
+    expect(big.depth).toBe(0);
+    expect(resolution.groups.length).toBe(2);
+    expect(resolution.groups.every((g) => g.length === 1)).toBe(true);
   });
 
   it('повреждённые контуры (NaN координаты) не участвуют', () => {
@@ -493,17 +523,22 @@ describe('TASK 015.1: buildAnchorContourHierarchy (strict anchor hierarchy)', ()
     expect(groups.length).toBe(2);
   });
 
-  it('самопересекающийся цикл якорёв не участвует в иерархии', () => {
-    const figure8Anchors = [
-      anchor(0, 0), anchor(100, 100), anchor(100, 0), anchor(0, 100),
+  it('самопересекающийся цикл якорёв изолируется (корень depth 0, не вложен)', () => {
+    const selfCrossingAnchors = [
+      anchor(0, 0), anchor(100, 0), anchor(20, 60), anchor(80, 60),
     ];
     const loops = [
       regionLoop([anchor(0, 0), anchor(200, 0), anchor(200, 200), anchor(0, 200)]),
-      regionLoop(figure8Anchors),
+      regionLoop(selfCrossingAnchors),
     ];
-    const groups = buildAnchorContourHierarchy(loops, 1);
-    expect(groups.length).toBe(1);
-    expect(groups[0]).toHaveLength(1);
+    const nodes = prepareAnchorContourHierarchyNodes(loops, 1, null);
+    const resolution = resolvePreparedHierarchy(nodes);
+    const f8 = nodes.find((n) => n.sourceIndex === 1)!;
+    expect(f8.isolated).toBe(true);
+    expect(f8.parentIndex).toBe(-1);
+    expect(f8.depth).toBe(0);
+    expect(resolution.groups.length).toBe(2);
+    expect(resolution.groups.every((g) => g.length === 1)).toBe(true);
   });
 
   it('keepSmallLoop сохраняет мелкие детали', () => {
@@ -541,54 +576,67 @@ describe('TASK 015.1: depth и parent relationships', () => {
     expect(groups.length).toBeGreaterThanOrEqual(1);
   });
 });
-
 /* ------------------------------------------------------------------ */
-/*  Differential testing: независимая эталонная иерархия              */
+/*  Differential testing (TASK 015.2): independent reference           */
 /* ------------------------------------------------------------------ */
 
 /**
- * Независимая эталонная реализация строгой иерархии:
- *   - без пространственного индекса,
- *   - без раннего прекращения (проверяет ВСЕ кандидаты),
- *   - использует те же CONTAINMENT_EPSILON_PX = 1e-9,
- *   - корректно обрабатывает boundary touch, edge crossing, collinear overlap,
- *     self-intersection, равные площади,
- *   - выбирает минимальный по площади строго содержащий родитель.
- *
- * НЕ использует production-функции ringsStrictlyNested, isValidContour,
- * hasSelfIntersection — полностью独立 реализация для differential тестирования.
+ * Reference epsilon: independent constant, зафиксированное в reference
+ * отдельно. Семантически совпадает с production CONTAINMENT_EPSILON_PX =
+ * 1e-9 (тот же допуск «касания»), но НЕ импортируется из production,
+ * чтобы reference оставалась независимой.
+ */
+const REF_EPSILON = 1e-9;
+
+/**
+ * Reference point-in-polygon (even-odd ray casting) без искусственного
+ * добавления 1e-12 к знаменателю. Горизонтальные рёбра (yj === yi) луч
+ * не пересекают и пропускаются. Точки на границе обрабатываются отдельно
+ * через refPointOnSegment до вызова этой функции.
  */
 function refPointInPolygon(pt: Point2D, polygon: Point2D[]): boolean {
   let inside = false;
   const n = polygon.length;
   for (let i = 0, j = n - 1; i < n; j = i++) {
-    const xi = polygon[i].x, yi = polygon[i].y;
-    const xj = polygon[j].x, yj = polygon[j].y;
-    const intersect = yi > pt.y !== yj > pt.y &&
-      pt.x < ((xj - xi) * (pt.y - yi)) / (yj - yi + 1e-12) + xi;
-    if (intersect) inside = !inside;
+    const xi = polygon[i].x;
+    const yi = polygon[i].y;
+    const xj = polygon[j].x;
+    const yj = polygon[j].y;
+    if (yi > pt.y !== yj > pt.y) {
+      const xCross = xi + ((pt.y - yi) * (xj - xi)) / (yj - yi);
+      if (pt.x < xCross) inside = !inside;
+    }
   }
   return inside;
 }
 
-function refPointOnSegment(p: Point2D, a: Point2D, b: Point2D): boolean {
-  const e = CONTAINMENT_EPSILON_PX;
+/** Знаковое расстояние от p до прямой ab (px). */
+function refLineSide(a: Point2D, b: Point2D, p: Point2D): number {
   const dx = b.x - a.x;
   const dy = b.y - a.y;
   const len = Math.hypot(dx, dy);
-  if (len === 0) return Math.hypot(p.x - a.x, p.y - a.y) <= e;
-  const cross = dx * (p.y - a.y) - dy * (p.x - a.x);
-  if (Math.abs(cross) / len > e) return false;
-  const dot = (p.x - a.x) * dx + (p.y - a.y) * dy;
-  return dot >= -e && dot <= len * len + e;
+  if (len === 0) return Math.hypot(p.x - a.x, p.y - a.y);
+  return (dx * (p.y - a.y) - dy * (p.x - a.x)) / len;
 }
 
+/** p лежит на отрезке ab с допуском REF_EPSILON (расстояние, px). */
+function refPointOnSegment(p: Point2D, a: Point2D, b: Point2D): boolean {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const len = Math.hypot(dx, dy);
+  if (len === 0) return Math.hypot(p.x - a.x, p.y - a.y) <= REF_EPSILON;
+  if (Math.abs(dx * (p.y - a.y) - dy * (p.x - a.x)) / len > REF_EPSILON) return false;
+  const dot = (p.x - a.x) * dx + (p.y - a.y) * dy;
+  return dot >= -REF_EPSILON && dot <= len * len + REF_EPSILON;
+}
+
+/** Пересечение/касание/коллинеарное наложение отрезков ab и cd. */
 function refSegmentsIntersect(a: Point2D, b: Point2D, c: Point2D, d: Point2D): boolean {
-  const e = CONTAINMENT_EPSILON_PX;
-  const s1 = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-  const s2 = (b.x - a.x) * (d.y - a.y) - (b.y - a.y) * (d.x - a.x);
-  const s3 = (d.x - c.x) * (a.y - c.y) - (d.y - c.y) * (a.x - c.x);
-  const s4 = (d.x - c.x) * (b.y - c.y) - (d.y - c.y) * (b.x - c.x);
+  const e = REF_EPSILON;
+  const s1 = refLineSide(a, b, c);
+  const s2 = refLineSide(a, b, d);
+  const s3 = refLineSide(c, d, a);
+  const s4 = refLineSide(c, d, b);
   const proper =
     ((s1 > e && s2 < -e) || (s1 < -e && s2 > e)) &&
     ((s3 > e && s4 < -e) || (s3 < -e && s4 > e));
@@ -607,13 +655,15 @@ function refHasSelfIntersection(points: Point2D[]): boolean {
     for (let j = i + 1; j < n; j++) {
       if (j === (i + 1) % n) continue;
       if (i === (j + 1) % n) continue;
-      if (refSegmentsIntersect(points[i], points[(i + 1) % n], points[j], points[(j + 1) % n])) return true;
+      if (refSegmentsIntersect(points[i], points[(i + 1) % n], points[j], points[(j + 1) % n])) {
+        return true;
+      }
     }
   }
   return false;
 }
 
-function refIsValidContour(points: Point2D[]): boolean {
+function refIsBasicContour(points: Point2D[]): boolean {
   const n = points.length;
   if (n < 3) return false;
   for (const p of points) {
@@ -629,29 +679,31 @@ function refIsValidContour(points: Point2D[]): boolean {
     area += a.x * b.y - b.x * a.y;
   }
   if (Math.abs(area * 0.5) === 0) return false;
-  if (refHasSelfIntersection(points)) return false;
   return true;
 }
 
+function refIsValidContour(points: Point2D[]): boolean {
+  return refIsBasicContour(points) && !refHasSelfIntersection(points);
+}
+
+/** Строгое вложение для уже провалидированных reference-полигонов. */
 function refRingsStrictlyNested(child: Point2D[], parent: Point2D[]): boolean {
-  if (!refIsValidContour(child) || !refIsValidContour(parent)) return false;
   for (const v of child) {
-    let onBoundary = false;
     for (let i = 0; i < parent.length; i++) {
-      if (refPointOnSegment(v, parent[i], parent[(i + 1) % parent.length])) {
-        onBoundary = true;
-        break;
-      }
+      if (refPointOnSegment(v, parent[i], parent[(i + 1) % parent.length])) return false;
     }
-    if (onBoundary) return false;
     if (!refPointInPolygon(v, parent)) return false;
   }
   for (let i = 0; i < child.length; i++) {
     for (let j = 0; j < parent.length; j++) {
-      if (refSegmentsIntersect(
-        child[i], child[(i + 1) % child.length],
-        parent[j], parent[(j + 1) % parent.length]
-      )) return false;
+      if (
+        refSegmentsIntersect(
+          child[i], child[(i + 1) % child.length],
+          parent[j], parent[(j + 1) % parent.length]
+        )
+      ) {
+        return false;
+      }
     }
   }
   return true;
@@ -668,59 +720,221 @@ function refPolygonSignedArea(points: Point2D[]): number {
   return area * 0.5;
 }
 
-function refBuildHierarchy(loops: Point2D[][], minArea: number): { parent: number[]; depth: number[]; groups: Point2D[][][] } {
-  const valid: { points: Point2D[]; absArea: number; parentIndex: number; depth: number }[] = [];
-  const origIndex: number[] = [];
-  for (let li = 0; li < loops.length; li++) {
-    const pts = loops[li];
-    if (!refIsValidContour(pts)) continue;
+interface RefHierarchy {
+  /** sourceIndex ребёнка -> sourceIndex родителя (-1 = корень). */
+  parent: Map<number, number>;
+  depth: Map<number, number>;
+  roots: number[];
+  /** Группы как массивы sourceIndex. */
+  groups: number[][];
+}
+
+/**
+ * Независимая эталонная иерархия по набору полигонов.
+ * Правила: basic-валидация (refIsBasicContour) + изоляция самопересекающихся
+ * (refHasSelfIntersection: сохраняются как самостоятельные корни, но не
+ * участвуют в вложенности), minArea, строгий containment
+ * (refRingsStrictlyNested), выбор минимального по площади родителя.
+ * Детерминированный tie-break при равных минимальных площадях: больший
+ * sourceIndex (совпадает с порядком перебора production при стабильной
+ * сортировке по площади).
+ */
+function refBuildHierarchyFromPolys(
+  polys: (Point2D[] | null)[],
+  minArea: number,
+  keep?: (sourceIndex: number) => boolean
+): RefHierarchy {
+  interface Node {
+    sourceIndex: number;
+    points: Point2D[];
+    absArea: number;
+    parentNode: number;
+    depth: number;
+    isolated: boolean;
+  }
+  const valid: Node[] = [];
+  for (let sourceIndex = 0; sourceIndex < polys.length; sourceIndex++) {
+    const pts = polys[sourceIndex];
+    if (pts === null) continue;
+    if (!refIsBasicContour(pts)) continue;
+    const isolated = refHasSelfIntersection(pts);
     const absArea = Math.abs(refPolygonSignedArea(pts));
-    if (absArea < minArea) continue;
-    valid.push({ points: pts, absArea, parentIndex: -1, depth: 0 });
-    origIndex.push(li);
+    if (absArea < minArea && !(keep && keep(sourceIndex))) continue;
+    valid.push({ sourceIndex, points: pts, absArea, parentNode: -1, depth: 0, isolated });
   }
   valid.sort((a, b) => b.absArea - a.absArea);
   for (let i = 0; i < valid.length; i++) {
+    if (valid[i].isolated) continue;
     let best = -1;
     let bestArea = Infinity;
+    let bestSource = -1;
     for (let j = 0; j < valid.length; j++) {
       if (i === j) continue;
+      if (valid[j].isolated) continue;
       if (valid[j].absArea <= valid[i].absArea) continue;
       if (!refRingsStrictlyNested(valid[i].points, valid[j].points)) continue;
-      if (valid[j].absArea < bestArea) {
+      if (
+        valid[j].absArea < bestArea ||
+        (valid[j].absArea === bestArea && valid[j].sourceIndex > bestSource)
+      ) {
         bestArea = valid[j].absArea;
         best = j;
+        bestSource = valid[j].sourceIndex;
       }
     }
     if (best >= 0) {
-      valid[i].parentIndex = best;
+      valid[i].parentNode = best;
       valid[i].depth = valid[best].depth + 1;
     }
   }
-  const grouped = new Map<number, Point2D[][]>();
+
+  const parent = new Map<number, number>();
+  const depth = new Map<number, number>();
+  const roots: number[] = [];
+  for (const node of valid) {
+    parent.set(
+      node.sourceIndex,
+      node.parentNode >= 0 ? valid[node.parentNode].sourceIndex : -1
+    );
+    depth.set(node.sourceIndex, node.depth);
+    if (node.parentNode < 0) roots.push(node.sourceIndex);
+  }
+  const grouped = new Map<number, number[]>();
   for (let i = 0; i < valid.length; i++) {
-    if (valid[i].depth % 2 === 0) grouped.set(i, [valid[i].points]);
-    else if (valid[i].parentIndex >= 0) {
-      const g = grouped.get(valid[i].parentIndex);
-      if (g) g.push(valid[i].points);
+    if (valid[i].depth % 2 === 0) grouped.set(i, [valid[i].sourceIndex]);
+    else if (valid[i].parentNode >= 0) {
+      const g = grouped.get(valid[i].parentNode);
+      if (g) g.push(valid[i].sourceIndex);
     }
   }
+  return { parent, depth, roots, groups: Array.from(grouped.values()) };
+}
+
+function refBuildHierarchy(loops: Point2D[][], minArea: number): RefHierarchy {
+  return refBuildHierarchyFromPolys(loops, minArea);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Нормализация и строгое сравнение parent/depth/groups               */
+/* ------------------------------------------------------------------ */
+
+interface NormHierarchy {
+  parent: [number, number][];
+  depth: [number, number][];
+  roots: number[];
+  groups: number[][];
+}
+
+function sortGroups(groups: number[][]): number[][] {
+  return groups
+    .map((g) => [...g].sort((a, b) => a - b))
+    .sort((a, b) => {
+      const sa = a.join(',');
+      const sb = b.join(',');
+      return sa < sb ? -1 : sa > sb ? 1 : 0;
+    });
+}
+
+/** Нормализация production-результата через стабильную идентичность sourceIndex. */
+function normFromProduction<T>(
+  items: readonly unknown[],
+  nodes: PreparedHierarchyNode<T>[],
+  resolution: HierarchyResolution<T>
+): NormHierarchy {
+  const itemToSource = new Map<unknown, number>();
+  for (let i = 0; i < items.length; i++) itemToSource.set(items[i], i);
+  const parent: [number, number][] = nodes.map((n) => [
+    n.sourceIndex,
+    n.parentIndex >= 0 ? nodes[n.parentIndex].sourceIndex : -1,
+  ]);
+  parent.sort((a, b) => a[0] - b[0]);
+  const depth: [number, number][] = nodes.map((n) => [n.sourceIndex, n.depth]);
+  depth.sort((a, b) => a[0] - b[0]);
+  const roots = resolution.rootIndices.map((idx) => nodes[idx].sourceIndex).sort((a, b) => a - b);
+  const groups = sortGroups(
+    resolution.groups.map((g) =>
+      g.map((item) => {
+        const s = itemToSource.get(item);
+        if (s === undefined) throw new Error('group item is not from input list');
+        return s;
+      })
+    )
+  );
+  return { parent, depth, roots, groups };
+}
+
+function normFromRef(ref: RefHierarchy): NormHierarchy {
   return {
-    parent: valid.map((v) => v.parentIndex),
-    depth: valid.map((v) => v.depth),
-    groups: Array.from(grouped.values()),
+    parent: [...ref.parent.entries()].sort((a, b) => a[0] - b[0]),
+    depth: [...ref.depth.entries()].sort((a, b) => a[0] - b[0]),
+    roots: [...ref.roots].sort((a, b) => a - b),
+    groups: sortGroups(ref.groups),
   };
 }
 
-function canonRefGroups(groups: Point2D[][][]): string {
-  const normRing = (ring: Point2D[]) =>
-    [...ring]
-      .map((p) => `${p.x.toFixed(3)},${p.y.toFixed(3)}`)
-      .sort()
-      .join(';');
-  const normGroup = (group: Point2D[][]) =>
-    group.map(normRing).sort().join('|');
-  return groups.map(normGroup).sort().join('\n');
+function hierarchySignature(h: NormHierarchy): string {
+  return JSON.stringify(h);
+}
+
+function hierarchiesEqual(a: NormHierarchy, b: NormHierarchy): boolean {
+  return hierarchySignature(a) === hierarchySignature(b);
+}
+
+/** Сравнить production hierarchy (через диагностические узлы) с reference. */
+function expectSameHierarchy(loops: Point2D[][], minArea = 1): void {
+  const nodes = prepareContourHierarchyNodes(loops, minArea);
+  const resolution = resolvePreparedHierarchy(nodes);
+  const prod = normFromProduction(loops, nodes, resolution);
+  const ref = normFromRef(refBuildHierarchy(loops, minArea));
+  expect(prod).toEqual(ref);
+  // Публичная функция должна возвращать те же группы, что и диагностический путь.
+  const publicGroups = buildContourHierarchy(loops, minArea);
+  const itemToSource = new Map<unknown, number>();
+  loops.forEach((loop, i) => itemToSource.set(loop, i));
+  const publicNormGroups = sortGroups(
+    publicGroups.map((g) =>
+      g.map((item) => {
+        const s = itemToSource.get(item);
+        if (s === undefined) throw new Error('public group item is not from input list');
+        return s;
+      })
+    )
+  );
+  expect(publicNormGroups).toEqual(prod.groups);
+}
+
+/** Сравнить anchor hierarchy (production) с reference по sampled polygon. */
+function expectSameAnchorHierarchy(
+  loops: RegionLoop[],
+  minArea: number,
+  keep?: (loop: RegionLoop) => boolean
+): void {
+  const polys = loops.map((loop) => sampleAnchorsPolygon(loop.anchors));
+  const keepIdx = keep ? (i: number) => keep(loops[i]) : undefined;
+  const ref = normFromRef(refBuildHierarchyFromPolys(polys, minArea, keepIdx));
+
+  const nodes = prepareAnchorContourHierarchyNodes(loops, minArea, keep ?? null);
+  const resolution = resolvePreparedHierarchy(nodes);
+  const prod = normFromProduction(
+    loops.map((loop) => loop.anchors),
+    nodes,
+    resolution
+  );
+  expect(prod).toEqual(ref);
+
+  const publicGroups = buildAnchorContourHierarchy(loops, minArea, keep ?? null);
+  const itemToSource = new Map<unknown, number>();
+  loops.forEach((loop, i) => itemToSource.set(loop.anchors, i));
+  const publicNormGroups = sortGroups(
+    publicGroups.map((g) =>
+      g.map((item) => {
+        const s = itemToSource.get(item);
+        if (s === undefined) throw new Error('public anchor group item is not from input list');
+        return s;
+      })
+    )
+  );
+  expect(publicNormGroups).toEqual(prod.groups);
 }
 
 function mulberry32(seed: number): () => number {
@@ -741,85 +955,785 @@ function randSquare(rnd: () => number, min: number, max: number): Point2D[] {
   return square(cx, cy, size, rnd() < 0.5);
 }
 
-describe('TASK 015.1: differential testing production vs reference hierarchy', () => {
-  it('специальные геометрические сценарии — production совпадает с reference', () => {
-    const scenarios: { name: string; loops: Point2D[][] }[] = [
-      {
-        name: 'один контур внутри другого',
-        loops: [square(0, 0, 100), square(30, 30, 30)],
-      },
-      {
-        name: 'несколько уровней вложенности',
-        loops: [square(0, 0, 100), square(20, 20, 60), square(40, 40, 10)],
-      },
-      {
-        name: 'два независимых внешних контура',
-        loops: [square(0, 0, 40), square(60, 60, 40)],
-      },
-      {
-        name: 'несколько дочерних контуров одного родителя',
-        loops: [square(0, 0, 100), square(10, 10, 20), square(70, 10, 20), square(10, 70, 20), square(70, 70, 20)],
-      },
-      {
-        name: 'касание границы',
-        loops: [square(0, 0, 100), [pt(0, 20), pt(50, 20), pt(50, 80), pt(0, 80)]],
-      },
-      {
-        name: 'пересечение границы',
-        loops: [square(0, 0, 100), square(50, 50, 100)],
-      },
-      {
-        name: 'коллинеарное наложение',
-        loops: [square(0, 0, 100), [pt(0, 0), pt(100, 0), pt(100, 100), pt(0, 100)]],
-      },
-      {
-        name: 'одинаковые bbox при разной геометрии',
-        loops: [square(0, 0, 100), [pt(0, 0), pt(50, 0), pt(50, 100), pt(0, 100)]],
-      },
-      {
-        name: 'одинаковые площади',
-        loops: [square(0, 0, 50), square(100, 100, 50)],
-      },
-      {
-        name: 'самопересекающийся контур',
-        loops: [square(0, 0, 200), [pt(0, 0), pt(100, 100), pt(100, 0), pt(0, 100)]],
-      },
-      {
-        name: 'почти касающиеся контуры',
-        loops: [square(0, 0, 100), [pt(20, 20), pt(99.999, 20), pt(99.999, 80), pt(20, 80)]],
-      },
-      {
-        name: 'очень маленькие и большие координаты',
-        loops: [square(0, 0, 1e-6), square(1e6, 1e6, 1e-6)],
-      },
+/* ------------------------------------------------------------------ */
+/*  Генераторы геометрии для расширенного differential dataset         */
+/* ------------------------------------------------------------------ */
+
+/** Точки радиального полигона вокруг центра с заданными радиусами и поворотом. */
+function radialPolygon(
+  cx: number,
+  cy: number,
+  radii: number[],
+  rotation = 0
+): Point2D[] {
+  const n = radii.length;
+  const pts: Point2D[] = [];
+  for (let i = 0; i < n; i++) {
+    const ang = rotation + (i / n) * Math.PI * 2;
+    pts.push(pt(cx + Math.cos(ang) * radii[i], cy + Math.sin(ang) * radii[i]));
+  }
+  return pts;
+}
+
+/** Выпуклый полигон: точки на окружности (с аффинным сжатием/поворотом). */
+function randConvexPolygon(
+  rnd: () => number,
+  cx: number,
+  cy: number,
+  radius: number,
+  minV = 3,
+  maxV = 12
+): Point2D[] {
+  const n = minV + Math.floor(rnd() * (maxV - minV + 1));
+  const rot = rnd() * Math.PI * 2;
+  const sx = 0.5 + rnd() * 1.5;
+  const sy = 0.5 + rnd() * 1.5;
+  const base = radialPolygon(cx, cy, new Array<number>(n).fill(radius), rot);
+  return base.map((p) => pt(cx + (p.x - cx) * sx, cy + (p.y - cy) * sy));
+}
+
+/** Невыпуклый радиальный полигон (чередование внешних/внутренних радиусов). */
+function randConcavePolygon(
+  rnd: () => number,
+  cx: number,
+  cy: number,
+  radius: number,
+  minV = 5,
+  maxV = 12
+): Point2D[] {
+  let n = minV + Math.floor(rnd() * (maxV - minV + 1));
+  if (n % 2 === 1) n++;
+  const radii: number[] = [];
+  for (let i = 0; i < n; i++) {
+    radii.push(i % 2 === 0 ? radius : radius * (0.3 + 0.35 * rnd()));
+  }
+  return radialPolygon(cx, cy, radii, rnd() * Math.PI * 2);
+}
+
+/** Вытянутый полигон (сильное сжатие по одной оси). */
+function randElongatedPolygon(
+  rnd: () => number,
+  cx: number,
+  cy: number,
+  radius: number
+): Point2D[] {
+  const n = 4 + Math.floor(rnd() * 5);
+  const base = radialPolygon(cx, cy, new Array<number>(n).fill(radius), rnd() * Math.PI * 2);
+  const horizontal = rnd() < 0.5;
+  const stretch = 6 + rnd() * 14;
+  return base.map((p) =>
+    horizontal
+      ? pt(cx + (p.x - cx) * stretch, cy + (p.y - cy) * 0.5)
+      : pt(cx + (p.x - cx) * 0.5, cy + (p.y - cy) * stretch)
+  );
+}
+
+/** Полигон с узким выступом (основание + тонкий выступ). */
+function randProtrusionPolygon(
+  rnd: () => number,
+  cx: number,
+  cy: number,
+  radius: number
+): Point2D[] {
+  const base = radius;
+  const spike = base * 0.6;
+  const halfW = base * (0.04 + rnd() * 0.06);
+  // U-образное основание с выступом вверх.
+  const pts: Point2D[] = [
+    pt(-base, base),
+    pt(base, base),
+    pt(base, 0),
+    pt(halfW, 0),
+    pt(halfW, -spike),
+    pt(-halfW, -spike),
+    pt(-halfW, 0),
+    pt(-base, 0),
+  ];
+  const rot = (rnd() < 0.5 ? 0 : 1) + (rnd() < 0.5 ? 0 : 2);
+  const transform = (p: Point2D): Point2D => {
+    let x = p.x;
+    let y = p.y;
+    if (rot === 1) { const t = x; x = -y; y = t; }
+    else if (rot === 2) { x = -x; y = -y; }
+    else if (rot === 3) { const t = x; x = y; y = -t; }
+    return pt(cx + x + (rnd() - 0.5) * 0.0001, cy + y);
+  };
+  return pts.map(transform);
+}
+
+/** Вложенный набор (2–4 уровня) из одной формы, масштабированной вокруг центра. */
+function randNestedSet(rnd: () => number): Point2D[][] {
+  const cx = 50 + rnd() * 100;
+  const cy = 50 + rnd() * 100;
+  const radius = 30 + rnd() * 60;
+  const levels = 2 + Math.floor(rnd() * 3); // 2..4
+  const useConcave = rnd() < 0.5;
+  const radii: number[] = [];
+  let n: number;
+  if (useConcave) {
+    n = 8 + 2 * Math.floor(rnd() * 3);
+    for (let i = 0; i < n; i++) radii.push(i % 2 === 0 ? radius : radius * 0.45);
+  } else {
+    n = 5 + Math.floor(rnd() * 6);
+    for (let i = 0; i < n; i++) radii.push(radius);
+  }
+  const rot = rnd() * Math.PI * 2;
+  const result: Point2D[][] = [];
+  for (let level = 0; level < levels; level++) {
+    const scale = Math.pow(0.55, level);
+    result.push(
+      radialPolygon(cx, cy, radii.map((r) => r * scale), rot)
+    );
+  }
+  return result;
+}
+
+/** Пересекающиеся полигоны (сдвинутые копии/разные формы, без вложенности). */
+function randCrossingSet(rnd: () => number): Point2D[][] {
+  const cx = 80 + rnd() * 80;
+  const cy = 80 + rnd() * 80;
+  const r = 30 + rnd() * 40;
+  const a = randConvexPolygon(rnd, cx, cy, r);
+  const shift = r * (0.5 + rnd() * 0.6);
+  const ang = rnd() * Math.PI * 2;
+  const b = randConvexPolygon(
+    rnd,
+    cx + Math.cos(ang) * shift,
+    cy + Math.sin(ang) * shift,
+    r * (0.7 + rnd() * 0.4)
+  );
+  return [a, b];
+}
+
+/** Почти касающиеся контуры: зазор порядка epsilon (1e-10..1e-2). */
+function randNearTouchSet(rnd: () => number): Point2D[][] {
+  const gaps = [5e-10, 2e-9, 1e-8, 1e-5, 1e-2, 0];
+  const gap = gaps[Math.floor(rnd() * gaps.length)];
+  const size = 40 + rnd() * 60;
+  const parent = square(0, 0, 200);
+  const side = Math.floor(rnd() * 4);
+  let child: Point2D[];
+  if (side === 0) child = square(gap, 50, size);
+  else if (side === 1) child = square(200 - gap - size, 50, size);
+  else if (side === 2) child = square(50, gap, size);
+  else child = square(50, 200 - gap - size, size);
+  return [parent, child];
+}
+
+/** Полигоны с близкими площадями (разница < 0.1 %, вложенные или рядом). */
+function randCloseAreasSet(rnd: () => number): Point2D[][] {
+  const s = 60 + rnd() * 60;
+  const parent = square(0, 0, s);
+  const delta = 1e-5 + rnd() * 1e-3;
+  if (rnd() < 0.5) {
+    // Вложенный чуть меньший квадрат (близкая площадь).
+    return [parent, square(s * delta, s * delta, s * (1 - 2 * delta))];
+  }
+  // Вложенный чуть меньший прямоугольник (разная геометрия, близкая площадь).
+  return [
+    parent,
+    [
+      pt(s * delta, s * delta),
+      pt(s * (1 - delta), s * delta),
+      pt(s * (1 - delta), s * (1 - delta)),
+      pt(s * delta, s * (1 - delta)),
+    ],
+  ];
+}
+
+/** Одинаковый bbox при разной геометрии. */
+function randEqualBboxSet(rnd: () => number): Point2D[][] {
+  const s = 80 + rnd() * 80;
+  const squarePts = square(0, 0, s);
+  const kind = Math.floor(rnd() * 3);
+  let other: Point2D[];
+  if (kind === 0) {
+    // Ромб, вписанный в тот же bbox (касается середины сторон).
+    other = [pt(s / 2, 0), pt(s, s / 2), pt(s / 2, s), pt(0, s / 2)];
+  } else if (kind === 1) {
+    // Восьмиугольник со срезанными углами — тот же bbox.
+    const c = s * (0.2 + rnd() * 0.1);
+    other = [
+      pt(c, 0), pt(s - c, 0), pt(s, c), pt(s, s - c),
+      pt(s - c, s), pt(c, s), pt(0, s - c), pt(0, c),
     ];
+  } else {
+    // Треугольник с тем же bbox.
+    other = [pt(0, 0), pt(s, s * (0.4 + rnd() * 0.3)), pt(0, s)];
+  }
+  return [squarePts, other];
+}
 
-    for (const s of scenarios) {
-      const production = canonGroups(buildContourHierarchy(s.loops, 1));
-      const reference = canonRefGroups(refBuildHierarchy(s.loops, 1).groups);
-      expect(production).toBe(reference);
-    }
-  });
+/** Смешанное число вершин: вложенные друг в друга полигоны с разным n. */
+function randMixedVertexSet(rnd: () => number): Point2D[][] {
+  const cx = 100 + rnd() * 100;
+  const cy = 100 + rnd() * 100;
+  const outer = randConcavePolygon(rnd, cx, cy, 80, 7, 12);
+  const mid = randConvexPolygon(rnd, cx, cy, 45, 3, 6);
+  const inner = randElongatedPolygon(rnd, cx, cy, 15);
+  return [outer, mid, inner];
+}
 
-  it('seeded random differential: 200 наборов, сравнение parent/depth/structure', () => {
+/* ------------------------------------------------------------------ */
+/*  TASK 015.2: differential — buildContourHierarchy                   */
+/* ------------------------------------------------------------------ */
+
+describe('TASK 015.2: differential buildContourHierarchy (parent/depth/groups)', () => {
+  it('старый набор: 200 seeded случаев (seed 0x5eed2026) — parent/depth/groups', () => {
     const rnd = mulberry32(0x5eed2026);
     let cases = 0;
     for (let t = 0; t < 200; t++) {
       const n = 2 + Math.floor(rnd() * 8);
       const loops: Point2D[][] = [];
       for (let i = 0; i < n; i++) loops.push(randSquare(rnd, 0, 200));
-      const production = canonGroups(buildContourHierarchy(loops, 1));
-      const reference = canonRefGroups(refBuildHierarchy(loops, 1).groups);
-      expect(production).toBe(reference);
+      expectSameHierarchy(loops, 1);
       cases++;
     }
     expect(cases).toBe(200);
   });
 
+  it('новый набор: 500 seeded случаев (seed 0x5eed2026), 10 категорий по 50', () => {
+    const rnd = mulberry32(0x5eed2026);
+    const distribution: Record<string, number> = {};
+    const categories: [string, () => Point2D[][]][] = [
+      ['convex', () => {
+        const cx = 100 + rnd() * 150;
+        const cy = 100 + rnd() * 150;
+        return [randConvexPolygon(rnd, cx, cy, 80), randConvexPolygon(rnd, cx, cy, 30)];
+      }],
+      ['concave', () => {
+        const cx = 100 + rnd() * 150;
+        const cy = 100 + rnd() * 150;
+        return [randConcavePolygon(rnd, cx, cy, 90), randConcavePolygon(rnd, cx, cy, 35)];
+      }],
+      ['elongated', () => {
+        const cx = 150 + rnd() * 100;
+        const cy = 150 + rnd() * 100;
+        return [randElongatedPolygon(rnd, cx, cy, 60), randElongatedPolygon(rnd, cx, cy, 20)];
+      }],
+      ['narrow-protrusion', () => {
+        const cx = 150 + rnd() * 100;
+        const cy = 150 + rnd() * 100;
+        return [randProtrusionPolygon(rnd, cx, cy, 60), randProtrusionPolygon(rnd, cx, cy, 20)];
+      }],
+      ['nested', () => randNestedSet(rnd)],
+      ['crossing', () => randCrossingSet(rnd)],
+      ['near-touch', () => randNearTouchSet(rnd)],
+      ['close-areas', () => randCloseAreasSet(rnd)],
+      ['equal-bbox', () => randEqualBboxSet(rnd)],
+      ['mixed-vertex-counts', () => randMixedVertexSet(rnd)],
+    ];
+
+    for (const [name, build] of categories) {
+      distribution[name] = 0;
+      for (let t = 0; t < 50; t++) {
+        const loops = build();
+        expectSameHierarchy(loops, 1);
+        distribution[name]++;
+      }
+    }
+    expect(distribution).toEqual({
+      convex: 50,
+      concave: 50,
+      elongated: 50,
+      'narrow-protrusion': 50,
+      nested: 50,
+      crossing: 50,
+      'near-touch': 50,
+      'close-areas': 50,
+      'equal-bbox': 50,
+      'mixed-vertex-counts': 50,
+    });
+  });
+
+  it('обязательные детерминированные сценарии (невыпуклые, выступы, равные площади, epsilon...)', () => {
+    const scenarios: { name: string; loops: Point2D[][] }[] = [
+      {
+        name: '1. невыпуклый родитель и полностью вложенный ребёнок',
+        loops: [
+          // U-образный родитель (вырез сверху).
+          [pt(0, 0), pt(100, 0), pt(100, 100), pt(60, 100), pt(60, 40), pt(40, 40), pt(40, 100), pt(0, 100)],
+          square(10, 10, 15), // в нижней части, строго внутри
+        ],
+      },
+      {
+        name: '2. невыпуклый родитель и ребёнок, пересекающий его границу',
+        loops: [
+          [pt(0, 0), pt(100, 0), pt(100, 100), pt(60, 100), pt(60, 40), pt(40, 40), pt(40, 100), pt(0, 100)],
+          square(30, 30, 50), // все вершины внутри, но рёбра пересекают вырез
+        ],
+      },
+      {
+        name: '3. вложенность с узким выступом',
+        loops: [
+          [
+            pt(0, 100), pt(100, 100), pt(100, 60), pt(53, 60), pt(53, 10),
+            pt(47, 10), pt(47, 60), pt(0, 60),
+          ],
+          square(48, 20, 3), // строго внутри узкого выступа (47..53)
+          square(50, 20, 5), // выходит за выступ
+        ],
+      },
+      {
+        name: '4. несколько уровней вложенности невыпуклых контуров',
+        loops: (() => {
+          const radii = [100, 50, 100, 50, 100, 50, 100, 50, 100, 50];
+          const make = (scale: number) =>
+            radialPolygon(100, 100, radii.map((r) => r * scale), 0.1);
+          return [make(1), make(0.6), make(0.3)];
+        })(),
+      },
+      {
+        name: '5. несколько контуров с одинаковыми bbox',
+        loops: [
+          square(0, 0, 100),
+          [pt(50, 0), pt(100, 50), pt(50, 100), pt(0, 50)], // тот же bbox
+          [pt(20, 0), pt(80, 0), pt(100, 20), pt(100, 80), pt(80, 100), pt(20, 100), pt(0, 80), pt(0, 20)],
+        ],
+      },
+      {
+        name: '6. одинаковая площадь при разной геометрии',
+        loops: [
+          // Два равных по площади перекрывающихся родителя + общий ребёнок.
+          [pt(0, 0), pt(100, 0), pt(100, 50), pt(0, 50)],
+          [pt(25, 0), pt(125, 0), pt(125, 50), pt(25, 50)],
+          square(40, 10, 20),
+          // Два независимых равных по площади разных контура.
+          square(300, 0, 50),
+          [pt(400, 0), pt(420, 0), pt(420, 125), pt(400, 125)],
+        ],
+      },
+      {
+        name: '7. почти одинаковые площади',
+        loops: [
+          square(0, 0, 100),
+          square(0.01, 0.01, 99.98),
+          square(300, 0, 100),
+          [pt(400, 0), pt(499.9, 0), pt(499.9, 100.1), pt(400, 100.1)],
+        ],
+      },
+      {
+        name: '8. почти касающиеся контуры (в пределах и за пределами epsilon)',
+        loops: [
+          square(0, 0, 200),
+          square(5e-10, 50, 50), // зазор < epsilon — касание
+          square(300, 0, 200),
+          square(300 + 2e-9, 50, 50), // зазор > epsilon — строго внутри
+          square(600, 0, 200),
+          square(600, 50, 50), // точное касание границы
+        ],
+      },
+      {
+        name: '9. контуры с очень большим количеством вершин',
+        loops: [
+          radialPolygon(150, 150, new Array<number>(200).fill(100), 0),
+          radialPolygon(150, 150, new Array<number>(120).fill(40), 0),
+          radialPolygon(150, 150, new Array<number>(160).fill(60), 0), // пересекает предыдущий
+        ],
+      },
+      {
+        name: '10. повторяющиеся несоседние вершины',
+        loops: [
+          square(0, 0, 200),
+          [pt(10, 10), pt(80, 10), pt(50, 50), pt(80, 80), pt(10, 80), pt(50, 50)], // дубль (50,50)
+        ],
+      },
+      {
+        name: '11. коллинеарное наложение несоседних рёбер',
+        loops: [
+          square(0, 0, 200),
+          [pt(10, 10), pt(110, 10), pt(110, 110), pt(60, 110), pt(60, 10), pt(40, 10), pt(40, 110), pt(10, 110)],
+        ],
+      },
+      {
+        name: '12. несколько независимых внешних контуров с вложенными детьми',
+        loops: [
+          square(0, 0, 100),
+          square(20, 20, 30),
+          square(30, 30, 10),
+          square(200, 0, 100),
+          square(220, 20, 30),
+        ],
+      },
+      // Дополнительно из TASK 015.1.
+      { name: 'один контур внутри другого', loops: [square(0, 0, 100), square(30, 30, 30)] },
+      { name: 'три уровня', loops: [square(0, 0, 100), square(20, 20, 60), square(40, 40, 10)] },
+      { name: 'пересечение границы', loops: [square(0, 0, 100), square(50, 50, 100)] },
+      { name: 'касание границы', loops: [square(0, 0, 100), [pt(0, 20), pt(50, 20), pt(50, 80), pt(0, 80)]] },
+      { name: 'самопересекающийся контур', loops: [square(0, 0, 200), [pt(0, 0), pt(100, 0), pt(20, 60), pt(80, 60)]] },
+      { name: 'очень маленькие и большие координаты', loops: [square(0, 0, 1e-3), square(1e6, 1e6, 1e-3)] },
+    ];
+
+    for (const s of scenarios) {
+      expectSameHierarchy(s.loops, 1);
+    }
+  });
+
+  it('parent/depth различаются при одинаковой группировке — comparator обнаруживает', () => {
+    // R -> H1 -> I1 -> H2 (вложенность) и C, который по первой точке внутри H2,
+    // но пересекает границы H2 и I1, оставаясь строго внутри H1.
+    const R = square(0, 0, 2000);
+    const H1 = square(100, 100, 1800);
+    const I1 = square(200, 200, 1000);
+    const H2 = square(250, 250, 900);
+    const C = square(400, 400, 850);
+    const loops = [R, H1, I1, H2, C];
+
+    const nodes = prepareContourHierarchyNodes(loops, 1);
+    const resolution = resolvePreparedHierarchy(nodes);
+    const prod = normFromProduction(loops, nodes, resolution);
+
+    // Строгий containment: C вложен в H1 (source 1), глубина 2.
+    expect(prod.parent.find(([s]) => s === 4)![1]).toBe(1);
+    expect(prod.depth.find(([s]) => s === 4)![1]).toBe(2);
+    expect(prod).toEqual(normFromRef(refBuildHierarchy(loops, 1)));
+
+    // Legacy-подобная иерархия «первой точки»: C получает parent H2 (source 3), depth 4.
+    const legacy = legacyFirstPointHierarchy(loops);
+    expect(legacy.parent.find(([s]) => s === 4)![1]).toBe(3);
+    expect(legacy.depth.find(([s]) => s === 4)![1]).toBe(4);
+
+    // Группировка при этом полностью совпадает (C на чётной глубине — своя группа):
+    expect(legacy.groups).toEqual(prod.groups);
+    // ...но parent и depth различаются, и строгий comparator это фиксирует.
+    expect(legacy.parent).not.toEqual(prod.parent);
+    expect(legacy.depth).not.toEqual(prod.depth);
+    expect(hierarchiesEqual(prod, legacy)).toBe(false);
+    expect(hierarchiesEqual(prod, normFromRef(refBuildHierarchy(loops, 1)))).toBe(true);
+  });
+
   it('детерминированность: одинаковый ввод даёт одинаковый результат', () => {
     const loops = [square(0, 0, 100), square(30, 30, 30), square(150, 150, 30)];
-    const a = canonGroups(buildContourHierarchy(loops, 1));
-    const b = canonGroups(buildContourHierarchy(loops, 1));
-    expect(a).toBe(b);
+    const a = buildContourHierarchy(loops, 1);
+    const b = buildContourHierarchy(loops, 1);
+    expect(a).toEqual(b);
+  });
+});
+
+/**
+ * Legacy-подобная иерархия только по первой точке (для демонстрации того,
+ * что сравнение одних лишь групп недостаточно). Не используется в production.
+ */
+function legacyFirstPointHierarchy(loops: Point2D[][]): NormHierarchy {
+  interface Node {
+    sourceIndex: number;
+    points: Point2D[];
+    absArea: number;
+    parentIndex: number;
+    depth: number;
+  }
+  const valid: Node[] = [];
+  for (let i = 0; i < loops.length; i++) {
+    const pts = loops[i];
+    const absArea = Math.abs(refPolygonSignedArea(pts));
+    valid.push({ sourceIndex: i, points: pts, absArea, parentIndex: -1, depth: 0 });
+  }
+  valid.sort((a, b) => b.absArea - a.absArea);
+  for (let i = 0; i < valid.length; i++) {
+    const testPt = valid[i].points[0];
+    for (let j = i - 1; j >= 0; j--) {
+      if (refPointInPolygon(testPt, valid[j].points)) {
+        valid[i].parentIndex = j;
+        valid[i].depth = valid[j].depth + 1;
+        break;
+      }
+    }
+  }
+  const parent = new Map<number, number>();
+  const depth = new Map<number, number>();
+  const roots: number[] = [];
+  for (const n of valid) {
+    parent.set(n.sourceIndex, n.parentIndex >= 0 ? valid[n.parentIndex].sourceIndex : -1);
+    depth.set(n.sourceIndex, n.depth);
+    if (n.parentIndex < 0) roots.push(n.sourceIndex);
+  }
+  const grouped = new Map<number, number[]>();
+  for (let i = 0; i < valid.length; i++) {
+    if (valid[i].depth % 2 === 0) grouped.set(i, [valid[i].sourceIndex]);
+    else if (valid[i].parentIndex >= 0) {
+      const g = grouped.get(valid[i].parentIndex);
+      if (g) g.push(valid[i].sourceIndex);
+    }
+  }
+  return {
+    parent: [...parent.entries()].sort((a, b) => a[0] - b[0]),
+    depth: [...depth.entries()].sort((a, b) => a[0] - b[0]),
+    roots: roots.sort((a, b) => a - b),
+    groups: sortGroups(Array.from(grouped.values())),
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/*  TASK 015.2: differential — buildAnchorContourHierarchy             */
+/* ------------------------------------------------------------------ */
+
+function anchorFromPoint(p: Point2D): AnchorPoint {
+  return { x: p.x, y: p.y, handleIn: pt(p.x, p.y), handleOut: pt(p.x, p.y), type: 'corner' };
+}
+
+function anchorsFromPolygon(poly: Point2D[]): AnchorPoint[] {
+  return poly.map(anchorFromPoint);
+}
+
+function anchorsToRegionLoop(poly: Point2D[]): RegionLoop {
+  return regionLoop(anchorsFromPolygon(poly));
+}
+
+describe('TASK 015.2: differential buildAnchorContourHierarchy (parent/depth/groups)', () => {
+  it('специальные сценарии на якорях — сходятся с reference по sampled polygon', () => {
+    const scenarios: { name: string; loops: RegionLoop[] }[] = [
+      {
+        name: 'простая вложенность',
+        loops: [anchorsToRegionLoop(square(0, 0, 100)), anchorsToRegionLoop(square(30, 30, 30))],
+      },
+      {
+        name: 'многоуровневая вложенность',
+        loops: [
+          anchorsToRegionLoop(square(0, 0, 100)),
+          anchorsToRegionLoop(square(20, 20, 60)),
+          anchorsToRegionLoop(square(40, 40, 10)),
+        ],
+      },
+      {
+        name: 'boundary touch',
+        loops: [
+          anchorsToRegionLoop(square(0, 0, 100)),
+          anchorsToRegionLoop([pt(0, 20), pt(50, 20), pt(50, 80), pt(0, 80)]),
+        ],
+      },
+      {
+        name: 'crossing boundary',
+        loops: [anchorsToRegionLoop(square(0, 0, 100)), anchorsToRegionLoop(square(50, 50, 100))],
+      },
+      {
+        name: 'collinear overlap',
+        loops: [anchorsToRegionLoop(square(0, 0, 100)), anchorsToRegionLoop(square(0, 0, 100))],
+      },
+      {
+        name: 'самопересекающийся sampled polygon',
+        loops: [
+          anchorsToRegionLoop(square(0, 0, 200)),
+          anchorsToRegionLoop([pt(0, 0), pt(100, 0), pt(20, 60), pt(80, 60)]),
+        ],
+      },
+      {
+        name: 'несколько детей одного родителя',
+        loops: [
+          anchorsToRegionLoop(square(0, 0, 100)),
+          anchorsToRegionLoop(square(10, 10, 20)),
+          anchorsToRegionLoop(square(70, 10, 20)),
+          anchorsToRegionLoop(square(10, 70, 20)),
+          anchorsToRegionLoop(square(70, 70, 20)),
+        ],
+      },
+    ];
+    for (const s of scenarios) {
+      expectSameAnchorHierarchy(s.loops, 1);
+    }
+  });
+
+  it('seeded random anchors: 200 случаев (seed 0x5eed2026), parent/depth/groups', () => {
+    const rnd = mulberry32(0x5eed2026);
+    let cases = 0;
+    for (let t = 0; t < 200; t++) {
+      const cnt = 2 + Math.floor(rnd() * 5);
+      const loops: RegionLoop[] = [];
+      for (let i = 0; i < cnt; i++) {
+        const poly = randSquare(rnd, 0, 200);
+        loops.push(anchorsToRegionLoop(poly));
+      }
+      expectSameAnchorHierarchy(loops, 1);
+      cases++;
+    }
+    expect(cases).toBe(200);
+  });
+
+  it('seeded random anchors с гладкими Bezier-handles: 100 случаев — reference по sampled polygon', () => {
+    const rnd = mulberry32(0x5eed2026);
+    let cases = 0;
+    for (let t = 0; t < 100; t++) {
+      const cx = 100 + rnd() * 100;
+      const cy = 100 + rnd() * 100;
+      const makeCurvedLoop = (radius: number, phase: number): RegionLoop => {
+        const n = 4 + Math.floor(rnd() * 4);
+        const anchors: AnchorPoint[] = [];
+        for (let i = 0; i < n; i++) {
+          const ang = phase + (i / n) * Math.PI * 2;
+          const r = radius * (0.85 + rnd() * 0.3);
+          const x = cx + Math.cos(ang) * r;
+          const y = cy + Math.sin(ang) * r;
+          const tx = -Math.sin(ang);
+          const ty = Math.cos(ang);
+          const h = r * (0.15 + rnd() * 0.25) * (rnd() < 0.5 ? 1 : -1);
+          anchors.push({
+            x,
+            y,
+            handleIn: pt(x - tx * h, y - ty * h),
+            handleOut: pt(x + tx * h, y + ty * h),
+            type: 'smooth',
+          });
+        }
+        return regionLoop(anchors);
+      };
+      const loops = [makeCurvedLoop(80, rnd() * 6), makeCurvedLoop(35, rnd() * 6)];
+      expectSameAnchorHierarchy(loops, 1);
+      cases++;
+    }
+    expect(cases).toBe(100);
+  });
+
+  it('keepSmallLoop: сохраняет малую петлю и учитывает её в иерархии', () => {
+    const outer = anchorsToRegionLoop(square(0, 0, 100));
+    const small = anchorsToRegionLoop(square(40, 40, 2)); // площадь 4 < minArea
+    const normal = anchorsToRegionLoop(square(10, 10, 20));
+    const loops = [outer, normal, small];
+
+    // Без keepSmallLoop: малая петля отбрасывается.
+    expectSameAnchorHierarchy(loops, 50, undefined);
+
+    // С keepSmallLoop: малая петля сохраняется (глубина 1 -> добавляется к outer).
+    let keptSmall = false;
+    const keep = (loop: RegionLoop): boolean => {
+      const isSmall = loop === small;
+      if (isSmall) keptSmall = true;
+      return isSmall;
+    };
+    const nodes = prepareAnchorContourHierarchyNodes(loops, 50, keep);
+    const resolution = resolvePreparedHierarchy(nodes);
+    expect(keptSmall).toBe(true);
+    expect(nodes.some((n) => n.sourceIndex === 2)).toBe(true);
+    const smallNode = nodes.find((n) => n.sourceIndex === 2)!;
+    expect(smallNode.depth).toBe(1);
+    expect(nodes[smallNode.parentIndex!].sourceIndex).toBe(0);
+    expect(resolution.groups.length).toBeGreaterThanOrEqual(1);
+
+    keptSmall = false;
+    expectSameAnchorHierarchy(loops, 50, keep);
+    expect(keptSmall).toBe(true);
+  });
+
+  it('детерминированность anchor hierarchy', () => {
+    const loops = [anchorsToRegionLoop(square(0, 0, 100)), anchorsToRegionLoop(square(30, 30, 30))];
+    expect(buildAnchorContourHierarchy(loops, 1)).toEqual(buildAnchorContourHierarchy(loops, 1));
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/*  TASK 015.2 (P1): однократная валидация контуров при построении     */
+/* ------------------------------------------------------------------ */
+
+describe('TASK 015.2: переиспользование результата валидации (probe)', () => {
+  it('isValidContour вызывается один раз на контур, без повторов в pair-checks', () => {
+    const loops: Point2D[][] = [];
+    // Вложенная серия квадратов (реальные проверки containment) + внешние.
+    for (let i = 0; i < 8; i++) {
+      loops.push(square(i * 10, i * 10, 200 - i * 20));
+    }
+    for (let i = 0; i < 4; i++) {
+      loops.push(square(400 + i * 30, 0, 25));
+    }
+    const probe: ContainmentProbe = {
+      isValidContourCalls: 0,
+      hasSelfIntersectionCalls: 0,
+      containmentChecks: 0,
+    };
+    setContainmentProbe(probe);
+    let nodes: PreparedHierarchyNode<Point2D[]>[];
+    let resolution: HierarchyResolution<Point2D[]>;
+    try {
+      nodes = prepareContourHierarchyNodes(loops, 1);
+      resolution = resolvePreparedHierarchy(nodes);
+    } finally {
+      setContainmentProbe(null);
+    }
+    expect(probe.isValidContourCalls).toBe(loops.length);
+    expect(probe.hasSelfIntersectionCalls).toBeLessThanOrEqual(loops.length);
+    expect(probe.containmentChecks).toBeGreaterThan(0);
+    expect(resolution.groups.length).toBeGreaterThan(0);
+    // Результат идентичен запуску без probe.
+    expect(normFromProduction(loops, nodes!, resolution!)).toEqual(
+      normFromRef(refBuildHierarchy(loops, 1))
+    );
+  });
+
+  it('публичный ringsStrictlyNested сохраняет безопасную валидацию при независимом вызове', () => {
+    const probe: ContainmentProbe = {
+      isValidContourCalls: 0,
+      hasSelfIntersectionCalls: 0,
+      containmentChecks: 0,
+    };
+    setContainmentProbe(probe);
+    try {
+      expect(ringsStrictlyNested(square(20, 20, 30), square(0, 0, 100))).toBe(true);
+    } finally {
+      setContainmentProbe(null);
+    }
+    // 2 вызова isValidContour (child + parent) на один независимый вызов.
+    expect(probe.isValidContourCalls).toBe(2);
+    expect(probe.containmentChecks).toBe(1);
+  });
+
+  it('ringsStrictlyNestedPrepared не валидирует повторно (только точная проверка)', () => {
+    const probe: ContainmentProbe = {
+      isValidContourCalls: 0,
+      hasSelfIntersectionCalls: 0,
+      containmentChecks: 0,
+    };
+    setContainmentProbe(probe);
+    try {
+      expect(ringsStrictlyNestedPrepared(square(20, 20, 30), square(0, 0, 100))).toBe(true);
+    } finally {
+      setContainmentProbe(null);
+    }
+    expect(probe.isValidContourCalls).toBe(0);
+    expect(probe.hasSelfIntersectionCalls).toBe(0);
+    expect(probe.containmentChecks).toBe(1);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/*  TASK 015.2: Bezier sampling limitation (regression test)           */
+/* ------------------------------------------------------------------ */
+
+describe('TASK 015.2: Bezier sampling limitation', () => {
+  it('sampled polygon строго внутри родителя, но исходная кривая выходит за границу', () => {
+    const parent = square(0, 0, 100);
+    // Замкнутый контур: верхняя сторона — кубическая кривая с bulges вверх,
+    // остальные стороны прямые. Контрольные точки по y = -8, вершины y = 20.
+    // t=0.33/0.67 (точки sampleAnchorsPolygon) дают y ≈ 1.43 > 0 (внутри),
+    // t=0.5 даёт y = 5 + 3*(-8)*0.25 = -1 < 0 (вне родителя).
+    const anchors: AnchorPoint[] = [
+      { x: 20, y: 20, handleIn: pt(20, 20), handleOut: pt(20, -8), type: 'corner' },
+      { x: 80, y: 20, handleIn: pt(80, -8), handleOut: pt(80, 20), type: 'corner' },
+      { x: 80, y: 60, handleIn: pt(80, 60), handleOut: pt(80, 60), type: 'corner' },
+      { x: 20, y: 60, handleIn: pt(20, 60), handleOut: pt(20, 60), type: 'corner' },
+    ];
+
+    const sample = sampleAnchorsPolygon(anchors);
+    // Sampled polygon: строго внутри родителя (строгая проверка проходит).
+    expect(isValidContour(sample)).toBe(true);
+    expect(ringsStrictlyNested(sample, parent)).toBe(true);
+
+    // Контрольная точка кривой при t=0.5 (между sampled t=0.33 и t=0.67)
+    // лежит вне родителя (y = -1 < 0).
+    const mid = evaluateCubicBezier(
+      anchors[0],
+      anchors[0].handleOut,
+      anchors[1].handleIn,
+      anchors[1],
+      0.5
+    );
+    expect(mid.y).toBeLessThan(0);
+    expect(refPointInPolygon(mid, parent)).toBe(false);
+
+    // Anchor hierarchy классифицирует контур как вложенный (по sampled polygon),
+    // несмотря на выход исходной кривой за родителя — известное ограничение.
+    const loops = [regionLoop(anchorsFromPolygon(parent)), regionLoop(anchors)];
+    const nodes = prepareAnchorContourHierarchyNodes(loops, 1, null);
+    resolvePreparedHierarchy(nodes);
+    const childNode = nodes.find((n) => n.sourceIndex === 1);
+    expect(childNode).toBeDefined();
+    expect(childNode!.depth).toBe(1);
+    expect(nodes[childNode!.parentIndex!].sourceIndex).toBe(0);
   });
 });

@@ -1,22 +1,20 @@
 import {
   bboxesStrictlyContain,
   buildContourSpatialIndex,
+  classifyContour,
   computeContourBBox,
   evaluateCubicBezier,
   fitClosedLoopToBezierAnchors,
   fitOpenChainToBezierAnchors,
-  isValidContour,
-  pointInPolygon,
   polygonSignedArea,
   queryContourSpatialIndex,
-  ringsStrictlyNested,
+  ringsStrictlyNestedPrepared,
   rdpOpen,
   reverseAnchorChain,
   simplifyClosedPolygon,
   smoothClosedPolygonChaikin,
   smoothOpenPolylineChaikin,
   type ContourBBox,
-  type ContourHierarchyNode,
   type ContourSpatialIndex,
   type CurveFitOptions,
 } from './geometry';
@@ -1291,30 +1289,85 @@ export function extractPlanarRegionBezierLoops(
   return result;
 }
 
-export function buildContourHierarchy(
+/**
+ * Подготовленный узел иерархии (TASK 015.2). Неизменяемые признаки контура
+ * (валидность, площадь, bbox, ссылка на исходные точки) вычисляются один раз
+ * при подготовке; дальнейшие проверки вложенности используют
+ * ringsStrictlyNestedPrepared() без повторной валидации.
+ */
+export interface PreparedHierarchyNode<T> {
+  /** Исходный элемент (Point2D[] для контуров, AnchorPoint[] для якорей). */
+  item: T;
+  /** Полигон для геометрических проверок (для anchor — sampled polygon). */
+  points: Point2D[];
+  /** Индекс исходного элемента во входном массиве (стабильная идентичность). */
+  sourceIndex: number;
+  absArea: number;
+  signedArea: number;
+  bbox: ContourBBox;
+  parentIndex: number;
+  depth: number;
+  /**
+   * true — контур с самопересечением: сохраняется как самостоятельный корень,
+   * но исключается из поиска родителя/кандидатов (не используется как
+   * родитель или ребёнок в иерархии; TASK 015.2).
+   */
+  isolated: boolean;
+}
+
+export interface HierarchyResolution<T> {
+  /** Группы колец: groups[groupIndex] = массив колец (T — тип кольца). */
+  groups: T[][];
+  /** Индексы корневых элементов (parentIndex < 0) в массиве nodes после сортировки. */
+  rootIndices: number[];
+}
+
+/**
+ * Фаза подготовки контуров: валидация (isValidContour ровно один раз на контур,
+ * включая hasSelfIntersection) + площадь + bbox. Невалидные и слишком малые
+ * контуры исключаются.
+ */
+export function prepareContourHierarchyNodes(
   loops: Point2D[][],
   minArea: number
-): Point2D[][][] {
-  const valid: ContourHierarchyNode[] = [];
-  for (const pts of loops) {
-    if (!isValidContour(pts)) continue;
+): PreparedHierarchyNode<Point2D[]>[] {
+  const nodes: PreparedHierarchyNode<Point2D[]>[] = [];
+  for (let sourceIndex = 0; sourceIndex < loops.length; sourceIndex++) {
+    const pts = loops[sourceIndex];
+    // Валидация выполняется ровно один раз на контур (TASK 015.2, P1).
+    const classification = classifyContour(pts);
+    if (classification === 'invalid') continue;
     const signedArea = polygonSignedArea(pts);
     const absArea = Math.abs(signedArea);
     if (absArea < minArea) continue;
-    valid.push({
+    nodes.push({
+      item: pts,
       points: pts,
+      sourceIndex,
       absArea,
       signedArea,
       bbox: computeContourBBox(pts),
       parentIndex: -1,
       depth: 0,
+      isolated: classification === 'self-intersecting',
     });
   }
+  return nodes;
+}
 
+/**
+ * Фаза иерархии: сортировка по убыванию площади, поиск минимального по площади
+ * строго содержащего родителя (bbox-предфильтр + пространственный индекс для
+ * больших наборов), ранний выход. Проверка вложенности — ringsStrictlyNestedPrepared
+ * (без повторной валидации: узлы уже прошли isValidContour в фазе подготовки).
+ */
+export function resolvePreparedHierarchy<T>(
+  nodes: PreparedHierarchyNode<T>[]
+): HierarchyResolution<T> {
   // По убыванию площади: родитель (большая площадь) обрабатывается раньше потомка.
-  valid.sort((a, b) => b.absArea - a.absArea);
+  nodes.sort((a, b) => b.absArea - a.absArea);
 
-  const n = valid.length;
+  const n = nodes.length;
   // P-4: порог использования пространственного индекса. Для небольшого
   // числа контуров накладные расходы на постройку индекса и Set-перевірку
   // превышают выгоду — тогда используем прямой перебор с bbox-предфильтром.
@@ -1322,55 +1375,65 @@ export function buildContourHierarchy(
   let spatialIndex: ContourSpatialIndex | null = null;
   if (n >= USE_SPATIAL_THRESHOLD) {
     spatialIndex = buildContourSpatialIndex(
-      valid.map((node) => ({ bbox: node.bbox }))
+      nodes.map((node) => ({ bbox: node.bbox }))
     );
   }
 
   for (let i = 0; i < n; i++) {
-    const child = valid[i];
+    const child = nodes[i];
     let bestParentIndex = -1;
-    let bestParentArea = Infinity;
 
-    // Набор кандидатов из пространственного индекса (или null, если
-    // прямой перебор — все кандидаты считаются пространственно близкими).
+    // Самопересекающиеся контуры не ищут родителя и не участвуют в
+    // вложенности — остаются самостоятельными корнями (TASK 015.2).
+    if (child.isolated) continue;
+
     let spatialCands: Set<number> | null = null;
     if (spatialIndex) {
       spatialCands = new Set<number>(queryContourSpatialIndex(spatialIndex, child.bbox));
     }
 
+    // valid отсортирован по убыванию площади: j от i-1 к 0 — от меньшей
+    // площади к большей среди кандидатов; первое строгое вложение —
+    // минимальный по площади подходящий родитель.
     for (let j = i - 1; j >= 0; j--) {
       if (spatialCands && !spatialCands.has(j)) continue;
-      const cand = valid[j];
+      const cand = nodes[j];
+      if (cand.isolated) continue;
       if (cand.absArea <= child.absArea) continue;
-      if (cand.absArea >= bestParentArea) continue;
-      // Для прямого перебора (малый N) добавляем явно bbox-предфильтр,
-      // так как пространственный индекс не отсекает неподходящих.
       if (!spatialIndex && !bboxesStrictlyContain(child.bbox, cand.bbox)) continue;
-      if (!ringsStrictlyNested(child.points, cand.points)) continue;
+      if (!ringsStrictlyNestedPrepared(child.points, cand.points)) continue;
       bestParentIndex = j;
-      bestParentArea = cand.absArea;
       break;
     }
 
     if (bestParentIndex >= 0) {
       child.parentIndex = bestParentIndex;
-      child.depth = valid[bestParentIndex].depth + 1;
+      child.depth = nodes[bestParentIndex].depth + 1;
     }
   }
 
-  const grouped = new Map<number, Point2D[][]>();
-  for (let i = 0; i < valid.length; i++) {
-    if (valid[i].depth % 2 === 0) {
-      grouped.set(i, [valid[i].points]);
-    } else if (valid[i].parentIndex >= 0) {
-      const parentGroup = grouped.get(valid[i].parentIndex);
+  const grouped = new Map<number, T[]>();
+  const rootIndices: number[] = [];
+  for (let i = 0; i < n; i++) {
+    if (nodes[i].parentIndex < 0) rootIndices.push(i);
+    if (nodes[i].depth % 2 === 0) {
+      grouped.set(i, [nodes[i].item]);
+    } else if (nodes[i].parentIndex >= 0) {
+      const parentGroup = grouped.get(nodes[i].parentIndex);
       if (parentGroup) {
-        parentGroup.push(valid[i].points);
+        parentGroup.push(nodes[i].item);
       }
     }
   }
 
-  return Array.from(grouped.values());
+  return { groups: Array.from(grouped.values()), rootIndices };
+}
+
+export function buildContourHierarchy(
+  loops: Point2D[][],
+  minArea: number
+): Point2D[][][] {
+  return resolvePreparedHierarchy(prepareContourHierarchyNodes(loops, minArea)).groups;
 }
 
 function edt1d(f: Float32Array, n: number, d: Float32Array): void {
@@ -1459,7 +1522,14 @@ export function computeMaskOutwardOffset(
   return { mask: outMask, width: pw, height: ph, pad };
 }
 
-function sampleAnchorsPolygon(anchors: AnchorPoint[]): Point2D[] {
+/**
+ * Аппроксимирует замкнутый Bezier-контур anchors полигоном для проверки
+ * вложенности: прямые сегменты (handleOut/handleIn совпадают с anchor с
+ * допуском 0.01) — одно ребро, криволинейные — две внутренние точки при
+ * t = 0.33 и t = 0.67. TASK 015.1/015.2: fitting не меняется; строгая
+ * гарантия даётся только для этого sampled polygon, не для точной кривой.
+ */
+export function sampleAnchorsPolygon(anchors: AnchorPoint[]): Point2D[] {
   const n = anchors.length;
   const pts: Point2D[] = [];
   for (let i = 0; i < n; i++) {
@@ -1479,88 +1549,49 @@ function sampleAnchorsPolygon(anchors: AnchorPoint[]): Point2D[] {
   return pts;
 }
 
+/**
+ * Фаза подготовки anchor-контуров: sampled polygon, валидация (ровно один
+ * раз на контур), площадь, bbox. keepSmallLoop сохраняет мелкие петли,
+ * если срабатывает защита TASK 013.
+ */
+export function prepareAnchorContourHierarchyNodes(
+  loops: RegionLoop[],
+  minArea: number,
+  keepSmallLoop: ((loop: RegionLoop) => boolean) | null = null
+): PreparedHierarchyNode<AnchorPoint[]>[] {
+  const nodes: PreparedHierarchyNode<AnchorPoint[]>[] = [];
+  for (let sourceIndex = 0; sourceIndex < loops.length; sourceIndex++) {
+    const loop = loops[sourceIndex];
+    const samplePoly = sampleAnchorsPolygon(loop.anchors);
+    // Валидация выполняется ровно один раз на контур (TASK 015.2, P1).
+    const classification = classifyContour(samplePoly);
+    if (classification === 'invalid') continue;
+    const signedArea = polygonSignedArea(samplePoly);
+    const absArea = Math.abs(signedArea);
+    if (absArea < minArea && (keepSmallLoop === null || !keepSmallLoop(loop))) continue;
+    nodes.push({
+      item: loop.anchors,
+      points: samplePoly,
+      sourceIndex,
+      absArea,
+      signedArea,
+      bbox: computeContourBBox(samplePoly),
+      parentIndex: -1,
+      depth: 0,
+      isolated: classification === 'self-intersecting',
+    });
+  }
+  return nodes;
+}
+
 export function buildAnchorContourHierarchy(
   loops: RegionLoop[],
   minArea: number,
   keepSmallLoop: ((loop: RegionLoop) => boolean) | null = null
 ): AnchorPoint[][][] {
-  interface AnchorLoopNode {
-    anchors: AnchorPoint[];
-    samplePoly: Point2D[];
-    absArea: number;
-    bbox: ContourBBox;
-    parentIndex: number;
-    depth: number;
-  }
-
-  const valid: AnchorLoopNode[] = [];
-  for (const loop of loops) {
-    const samplePoly = sampleAnchorsPolygon(loop.anchors);
-    if (!isValidContour(samplePoly)) continue;
-    const absArea = Math.abs(polygonSignedArea(samplePoly));
-    if (absArea < minArea && (keepSmallLoop === null || !keepSmallLoop(loop))) continue;
-    valid.push({
-      anchors: loop.anchors,
-      samplePoly,
-      absArea,
-      bbox: computeContourBBox(samplePoly),
-      parentIndex: -1,
-      depth: 0,
-    });
-  }
-
-  valid.sort((a, b) => b.absArea - a.absArea);
-
-  const n = valid.length;
-  const USE_SPATIAL_THRESHOLD = 1000;
-  let spatialIndex: ContourSpatialIndex | null = null;
-  if (n >= USE_SPATIAL_THRESHOLD) {
-    spatialIndex = buildContourSpatialIndex(
-      valid.map((node) => ({ bbox: node.bbox }))
-    );
-  }
-
-  for (let i = 0; i < n; i++) {
-    const child = valid[i];
-    let bestParentIndex = -1;
-    let bestParentArea = Infinity;
-
-    let spatialCands: Set<number> | null = null;
-    if (spatialIndex) {
-      spatialCands = new Set<number>(queryContourSpatialIndex(spatialIndex, child.bbox));
-    }
-
-    for (let j = i - 1; j >= 0; j--) {
-      if (spatialCands && !spatialCands.has(j)) continue;
-      const cand = valid[j];
-      if (cand.absArea <= child.absArea) continue;
-      if (cand.absArea >= bestParentArea) continue;
-      if (!spatialIndex && !bboxesStrictlyContain(child.bbox, cand.bbox)) continue;
-      if (!ringsStrictlyNested(child.samplePoly, cand.samplePoly)) continue;
-      bestParentIndex = j;
-      bestParentArea = cand.absArea;
-      break;
-    }
-
-    if (bestParentIndex >= 0) {
-      child.parentIndex = bestParentIndex;
-      child.depth = valid[bestParentIndex].depth + 1;
-    }
-  }
-
-  const grouped = new Map<number, AnchorPoint[][]>();
-  for (let i = 0; i < valid.length; i++) {
-    if (valid[i].depth % 2 === 0) {
-      grouped.set(i, [valid[i].anchors]);
-    } else if (valid[i].parentIndex >= 0) {
-      const parentGroup = grouped.get(valid[i].parentIndex);
-      if (parentGroup) {
-        parentGroup.push(valid[i].anchors);
-      }
-    }
-  }
-
-  return Array.from(grouped.values());
+  return resolvePreparedHierarchy(
+    prepareAnchorContourHierarchyNodes(loops, minArea, keepSmallLoop)
+  ).groups;
 }
 
 function scaleAnchors(

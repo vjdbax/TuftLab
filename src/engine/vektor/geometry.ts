@@ -1578,6 +1578,25 @@ export function countLayerNodes(layer: VectorLayer): number {
  */
 export const CONTAINMENT_EPSILON_PX = 1e-9;
 
+/**
+ * Диагностический счётчик вызовов геометрических проверок (TASK 015.2).
+ * По умолчанию выключен (null): на горячем пути только проверка null,
+ * постоянные production-счётчики не ведутся. Используется тестами и
+ * benchmark-скриптами через setContainmentProbe().
+ */
+export interface ContainmentProbe {
+  isValidContourCalls: number;
+  hasSelfIntersectionCalls: number;
+  /** Количество точных проверок containment (ringsStrictlyNested*). */
+  containmentChecks: number;
+}
+
+let activeContainmentProbe: ContainmentProbe | null = null;
+
+export function setContainmentProbe(probe: ContainmentProbe | null): void {
+  activeContainmentProbe = probe;
+}
+
 /** Расстояние знака точки p до прямой ab (в px). */
 function containmentLineSide(a: Point2D, b: Point2D, p: Point2D): number {
   const dx = b.x - a.x;
@@ -1635,16 +1654,18 @@ function containmentSegmentsIntersect(
 }
 
 /**
- * Строгое геометрическое вложение child в parent:
- * 1. каждая вершина child строго внутри parent (не на границе);
- * 2. ни одно ребро child не пересекает и не касается границы parent;
- * 3. результат не зависит от направления обхода (even-odd pointInPolygon).
- * Ограничение: проверяется аппроксимирующий полигон, а не точная
- * кривая Bezier (см. sampleAnchorsPolygon).
+ * Строгое геометрическое вложение child в parent БЕЗ повторной валидации.
+ * Вызывающий обязан гарантировать, что оба контура уже прошли
+ * isValidContour() (подготовленные узлы иерархии). Используется внутри
+ * buildContourHierarchy()/buildAnchorContourHierarchy(), где каждый контур
+ * валидируется один раз при подготовке списка valid.
  */
-export function ringsStrictlyNested(child: Point2D[], parent: Point2D[]): boolean {
-  // Защита от невалидных контуров при вызове функции отдельно от иерархии.
-  if (!isValidContour(child) || !isValidContour(parent)) return false;
+export function ringsStrictlyNestedPrepared(
+  child: Point2D[],
+  parent: Point2D[]
+): boolean {
+  const probe = activeContainmentProbe;
+  if (probe) probe.containmentChecks++;
   for (const v of child) {
     if (containmentPointOnRingBoundary(v, parent)) return false;
     if (!pointInPolygon(v, parent)) return false;
@@ -1661,6 +1682,55 @@ export function ringsStrictlyNested(child: Point2D[], parent: Point2D[]): boolea
   return true;
 }
 
+/**
+ * Строгое геометрическое вложение child в parent:
+ * 1. каждая вершина child строго внутри parent (не на границе);
+ * 2. ни одно ребро child не пересекает и не касается границы parent;
+ * 3. результат не зависит от направления обхода (even-odd pointInPolygon).
+ * Ограничение: проверяется аппроксимирующий полигон, а не точная
+ * кривая Bezier (см. sampleAnchorsPolygon).
+ *
+ * Публичная функция самостоятельно валидирует оба контура, поэтому
+ * безопасна при независимом вызове с произвольными данными. Иерархия
+ * использует ringsStrictlyNestedPrepared() для уже провалидированных узлов.
+ */
+export function ringsStrictlyNested(child: Point2D[], parent: Point2D[]): boolean {
+  if (!isValidContour(child) || !isValidContour(parent)) return false;
+  return ringsStrictlyNestedPrepared(child, parent);
+}
+
+/**
+ * Трёхзначная классификация контура (TASK 015.2):
+ *   - 'invalid' — меньше 3 вершин, неконечные координаты, нулевой сегмент
+ *     (дубль соседних вершин) или нулевая площадь: контур не включается в
+ *     иерархию и не выводится;
+ *   - 'self-intersecting' — базово валиден, но имеет самопересечение/касание/
+ *     коллинеарное наложение/повтор несоседних вершин: не может быть
+ *     родителем или ребёнком в иерархии, но сохраняется как самостоятельный
+ *     корневой контур (иначе теряются реальные заполняемые области —
+ *     например, самокасающиеся границы квантизованных регионов);
+ *   - 'valid' — полностью валиден и допускается к вложенности.
+ */
+export type ContourClassification = 'valid' | 'self-intersecting' | 'invalid';
+
+export function classifyContour(points: Point2D[]): ContourClassification {
+  const probe = activeContainmentProbe;
+  if (probe) probe.isValidContourCalls++;
+  const n = points.length;
+  if (n < 3) return 'invalid';
+  for (const p of points) {
+    if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) return 'invalid';
+  }
+  for (let i = 0; i < n; i++) {
+    const a = points[i];
+    const b = points[(i + 1) % n];
+    if (a.x === b.x && a.y === b.y) return 'invalid'; // вырожденный сегмент / дубль
+  }
+  if (Math.abs(polygonSignedArea(points)) === 0) return 'invalid';
+  if (hasSelfIntersection(points)) return 'self-intersecting';
+  return 'valid';
+}
+
 /** Валидность контура для иерархии: ≥3 вершин, конечные координаты,
  *  ненулевая площадь, нет вырожденных (нулевых) сегментов и дублей-соседей,
  *  нет самопересечений (включая касание и коллинеарное наложение несоседей рёбер).
@@ -1669,19 +1739,7 @@ export function ringsStrictlyNested(child: Point2D[], parent: Point2D[]): boolea
  * в иерархии вложенности.
  */
 export function isValidContour(points: Point2D[]): boolean {
-  const n = points.length;
-  if (n < 3) return false;
-  for (const p of points) {
-    if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) return false;
-  }
-  for (let i = 0; i < n; i++) {
-    const a = points[i];
-    const b = points[(i + 1) % n];
-    if (a.x === b.x && a.y === b.y) return false; // вырожденный сегмент / дубль
-  }
-  if (Math.abs(polygonSignedArea(points)) === 0) return false;
-  if (hasSelfIntersection(points)) return false;
-  return true;
+  return classifyContour(points) === 'valid';
 }
 
 /** Axis-aligned bounding box контура. */
@@ -1749,6 +1807,8 @@ export interface ContourHierarchyNode {
  * для быстрого отсечения непересекающихся пар.
  */
 export function hasSelfIntersection(points: Point2D[]): boolean {
+  const probe = activeContainmentProbe;
+  if (probe) probe.hasSelfIntersectionCalls++;
   const n = points.length;
   if (n < 4) return false;
 
