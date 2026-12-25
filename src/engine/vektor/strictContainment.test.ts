@@ -31,8 +31,10 @@ import {
   isValidContour,
   classifyContour,
   hasSelfIntersection,
+  hasAdjacentCollinearOverlap,
   computeContourBBox,
   bboxesStrictlyContain,
+  polygonSignedArea,
   CONTAINMENT_EPSILON_PX,
   buildContourSpatialIndex,
   queryContourSpatialIndex,
@@ -59,6 +61,49 @@ function square(cx: number, cy: number, size: number, cw = false): Point2D[] {
     pt(cx, cy + size),
   ];
   return cw ? [p[0], p[3], p[2], p[1]] : p;
+}
+
+/** TASK 015.3: контур с коллинеарным наложением соседних рёбер
+ *  (обратное движение (0,0)→(10s,0)→(5s,0), площадь ненулевая). */
+function overlappingAdjacentContour(scale = 1): Point2D[] {
+  const s = scale;
+  return [
+    pt(0, 0),
+    pt(10 * s, 0),
+    pt(5 * s, 0),
+    pt(5 * s, 10 * s),
+    pt(0, 10 * s),
+  ];
+}
+
+/** TASK 015.3: наложение замыкающей и первой пары соседних рёбер. */
+function closingAdjacentOverlapContour(scale = 1): Point2D[] {
+  const s = scale;
+  return [
+    pt(10 * s, 0),
+    pt(5 * s, 0),
+    pt(5 * s, 10 * s),
+    pt(0, 10 * s),
+    pt(0, 0),
+    pt(20 * s, 0),
+  ];
+}
+
+/** Поворот + масштаб + сдвиг контура (для seeded differential). */
+function transformContour(
+  poly: Point2D[],
+  ox: number,
+  oy: number,
+  scale: number,
+  angle: number
+): Point2D[] {
+  const cos = Math.cos(angle);
+  const sin = Math.sin(angle);
+  return poly.map((p) => {
+    const x = p.x * scale;
+    const y = p.y * scale;
+    return pt(ox + x * cos - y * sin, oy + x * sin + y * cos);
+  });
 }
 
 function anchor(x: number, y: number): AnchorPoint {
@@ -292,6 +337,211 @@ describe('TASK 015.1: isValidContour и hasSelfIntersection (P1 валидаци
     }
     expect(hasSelfIntersection(big)).toBe(false);
     expect(isValidContour(big)).toBe(true);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/*  TASK 015.3: соседние коллинеарные рёбра                          */
+/* ------------------------------------------------------------------ */
+
+describe('TASK 015.3: adjacent collinear overlap', () => {
+  it('A. прямое обратное наложение соседних рёбер — self-intersecting', () => {
+    const p = [pt(0, 0), pt(10, 0), pt(5, 0), pt(5, 10), pt(0, 10)];
+    expect(polygonSignedArea(p)).not.toBe(0);
+    expect(hasSelfIntersection(p)).toBe(true);
+    expect(classifyContour(p)).toBe('self-intersecting');
+    expect(isValidContour(p)).toBe(false);
+  });
+
+  it('B. обратный порядок обхода — тоже self-intersecting', () => {
+    const rev = [pt(0, 0), pt(10, 0), pt(5, 0), pt(5, 10), pt(0, 10)].reverse();
+    expect(polygonSignedArea(rev)).not.toBe(0);
+    expect(hasSelfIntersection(rev)).toBe(true);
+    expect(classifyContour(rev)).toBe('self-intersecting');
+    expect(isValidContour(rev)).toBe(false);
+  });
+
+  it('C. частичное наложение на соседнем ребре — self-intersecting', () => {
+    const p = [pt(0, 0), pt(10, 0), pt(8, 0), pt(8, 10), pt(0, 10)];
+    expect(hasSelfIntersection(p)).toBe(true);
+    expect(classifyContour(p)).toBe('self-intersecting');
+  });
+
+  it('D. полное совпадение соседних рёбер в обратном направлении — self-intersecting', () => {
+    const p = [pt(0, 0), pt(10, 0), pt(0, 0), pt(0, 10), pt(-5, 5)];
+    expect(polygonSignedArea(p)).not.toBe(0);
+    expect(hasSelfIntersection(p)).toBe(true);
+    expect(classifyContour(p)).toBe('self-intersecting');
+    expect(isValidContour(p)).toBe(false);
+  });
+
+  it('E. только общая вершина (излом / продолжение прямой) — valid', () => {
+    expect(classifyContour(square(0, 0, 10))).toBe('valid');
+    expect(classifyContour([pt(0, 0), pt(10, 0), pt(10, 10)])).toBe('valid');
+    // Коллинеарное продолжение прямой вперёд: направления от общей вершины
+    // противоположны, наложения нет (только общая вершина).
+    const straight = [pt(0, 0), pt(10, 0), pt(20, 0), pt(20, 10), pt(0, 10)];
+    expect(hasSelfIntersection(straight)).toBe(false);
+    expect(classifyContour(straight)).toBe('valid');
+  });
+
+  it('F. замыкание контура: первое и последнее ребро в общей вершине — valid', () => {
+    const p = square(0, 0, 10);
+    expect(hasSelfIntersection(p)).toBe(false);
+    expect(classifyContour(p)).toBe('valid');
+  });
+
+  it('G. почти коллинеарные рёбра и epsilon-семантика', () => {
+    const e = CONTAINMENT_EPSILON_PX;
+    // Отклонение < epsilon → считается коллинеарным, наложение > epsilon → true.
+    expect(hasAdjacentCollinearOverlap(pt(0, 0), pt(10, 0), pt(5, 0.2 * e))).toBe(true);
+    // Отклонение > epsilon → не коллинеарно.
+    expect(hasAdjacentCollinearOverlap(pt(0, 0), pt(10, 0), pt(5, 1e-7))).toBe(false);
+    // Длина наложения < epsilon → не считается наложением.
+    expect(hasAdjacentCollinearOverlap(pt(0, 0), pt(10, 0), pt(10 - 0.5 * e, 0))).toBe(false);
+    // Длина наложения > epsilon → наложение.
+    expect(hasAdjacentCollinearOverlap(pt(0, 0), pt(10, 0), pt(10 - 2 * e, 0))).toBe(true);
+
+    // Полные контуры: отклонение < epsilon → self-intersecting.
+    const nearIn = [pt(0, 0), pt(10, 0), pt(5, 0.2 * e), pt(5, 10), pt(0, 10)];
+    expect(classifyContour(nearIn)).toBe('self-intersecting');
+    // Отклонение > epsilon → корректен.
+    const nearOut = [pt(0, 0), pt(10, 0), pt(5, 1e-7), pt(5, 10), pt(0, 10)];
+    expect(classifyContour(nearOut)).toBe('valid');
+    // Замкнутый контур с наложением > epsilon → self-intersecting.
+    const bigOverlap = [pt(0, 0), pt(10, 0), pt(10 - 2 * e, 0), pt(10 - 2 * e, 10), pt(0, 10)];
+    expect(classifyContour(bigOverlap)).toBe('self-intersecting');
+    // Наложение < epsilon в проверке соседних рёбер не срабатывает, но в
+    // замкнутом контуре точка разворота C лежит на предыдущем ребре →
+    // несоседние рёбра касаются → контур всё равно self-intersecting.
+    expect(classifyContour([pt(0, 0), pt(10, 0), pt(10 - 0.5 * e, 0), pt(10 - 0.5 * e, 10), pt(0, 10)]))
+      .toBe('self-intersecting');
+  });
+
+  it('H. buildContourHierarchy: дефектный контур изолирован (корень, не родитель), ребёнок не прикреплён', () => {
+    const defect = overlappingAdjacentContour(10); // 0..100
+    const child = square(10, 10, 20); // внутри области дефектного контура
+    const loops = [defect, child];
+    const nodes = prepareContourHierarchyNodes(loops, 1);
+    const res = resolvePreparedHierarchy(nodes);
+    const defectNode = nodes.find((n) => n.sourceIndex === 0)!;
+    const childNode = nodes.find((n) => n.sourceIndex === 1)!;
+    expect(defectNode.isolated).toBe(true);
+    expect(defectNode.parentIndex).toBe(-1);
+    expect(defectNode.depth).toBe(0);
+    expect(childNode.isolated).toBe(false);
+    expect(childNode.parentIndex).toBe(-1); // не прикреплён к дефектному
+    expect(childNode.depth).toBe(0);
+    expect(res.groups.length).toBe(2);
+    expect(res.groups.every((g) => g.length === 1)).toBe(true);
+    const groups = buildContourHierarchy(loops, 1);
+    expect(groups.length).toBe(2); // дефектный контур не удалён
+    expect(groups.flat().length).toBe(2);
+  });
+
+  it('H. buildContourHierarchy: ребёнок внутри дефектного контура прикрепляется к валидному родителю', () => {
+    const outer = square(0, 0, 400);
+    const defect = overlappingAdjacentContour(10);
+    const child = square(20, 20, 20);
+    const loops = [outer, defect, child];
+    const nodes = prepareContourHierarchyNodes(loops, 1);
+    resolvePreparedHierarchy(nodes);
+    const defectNode = nodes.find((n) => n.sourceIndex === 1)!;
+    const childNode = nodes.find((n) => n.sourceIndex === 2)!;
+    expect(defectNode.isolated).toBe(true);
+    expect(defectNode.parentIndex).toBe(-1);
+    expect(defectNode.depth).toBe(0);
+    expect(childNode.isolated).toBe(false);
+    expect(nodes[childNode.parentIndex!].sourceIndex).toBe(0);
+    expect(childNode.depth).toBe(1);
+  });
+
+  it('H. buildAnchorContourHierarchy: sampled-полигон с соседним наложением изолируется и не удаляется', () => {
+    const loops = [
+      regionLoop(anchorsFromPolygon(square(0, 0, 400))),
+      regionLoop(anchorsFromPolygon(overlappingAdjacentContour(10))),
+      regionLoop(anchorsFromPolygon(square(20, 20, 20))),
+    ];
+    const nodes = prepareAnchorContourHierarchyNodes(loops, 1, null);
+    const res = resolvePreparedHierarchy(nodes);
+    expect(nodes.length).toBe(3);
+    const defectNode = nodes.find((n) => n.sourceIndex === 1)!;
+    const childNode = nodes.find((n) => n.sourceIndex === 2)!;
+    expect(defectNode.isolated).toBe(true);
+    expect(defectNode.parentIndex).toBe(-1);
+    expect(defectNode.depth).toBe(0);
+    expect(childNode.isolated).toBe(false);
+    expect(nodes[childNode.parentIndex!].sourceIndex).toBe(0); // валидный outer, не дефект
+    expect(childNode.depth).toBe(1);
+    expect(res.groups.length).toBe(2);
+    const groups = buildAnchorContourHierarchy(loops, 1);
+    expect(groups.flat().length).toBe(3); // ничего не удалено
+  });
+
+  it('I. differential: специальные сценарии с соседним наложением совпадают с reference', () => {
+    const scenarios: { name: string; loops: Point2D[][] }[] = [
+      {
+        name: 'adjacent overlap: defect + child',
+        loops: [overlappingAdjacentContour(10), square(10, 10, 20)],
+      },
+      {
+        name: 'adjacent overlap: valid outer + defect + child',
+        loops: [square(0, 0, 400), overlappingAdjacentContour(10), square(20, 20, 20)],
+      },
+      {
+        name: 'adjacent overlap: closing edge pair',
+        loops: [closingAdjacentOverlapContour(10)],
+      },
+      {
+        name: 'adjacent overlap: reverse traversal defect',
+        loops: [overlappingAdjacentContour(10).reverse(), square(10, 10, 20)],
+      },
+    ];
+    for (const s of scenarios) expectSameHierarchy(s.loops, 1);
+  });
+
+  it('I. seeded random differential с соседними наложениями: 50 случаев (seed 0x5eed2026)', () => {
+    const rnd = mulberry32(0x5eed2026);
+    let cases = 0;
+    for (let t = 0; t < 50; t++) {
+      const loops: Point2D[][] = [];
+      const n = 2 + Math.floor(rnd() * 4);
+      for (let i = 0; i < n; i++) {
+        const ox = 50 + rnd() * 150;
+        const oy = 50 + rnd() * 150;
+        const sc = 5 + rnd() * 15;
+        const ang = rnd() * Math.PI * 2;
+        const base =
+          rnd() < 0.5 ? overlappingAdjacentContour(sc) : closingAdjacentOverlapContour(sc * 0.5);
+        loops.push(transformContour(base, ox, oy, 1, ang));
+      }
+      loops.push(randSquare(rnd, 0, 200));
+      expectSameHierarchy(loops, 1);
+      cases++;
+    }
+    expect(cases).toBe(50);
+  });
+
+  it('I. seeded random anchor differential с соседними наложениями: 50 случаев (seed 0x5eed2026)', () => {
+    const rnd = mulberry32(0x5eed2026);
+    let cases = 0;
+    for (let t = 0; t < 50; t++) {
+      const loops: RegionLoop[] = [];
+      const n = 2 + Math.floor(rnd() * 3);
+      for (let i = 0; i < n; i++) {
+        const ox = 50 + rnd() * 150;
+        const oy = 50 + rnd() * 150;
+        const sc = 5 + rnd() * 15;
+        const ang = rnd() * Math.PI * 2;
+        const base =
+          rnd() < 0.5 ? overlappingAdjacentContour(sc) : closingAdjacentOverlapContour(sc * 0.5);
+        loops.push(regionLoop(anchorsFromPolygon(transformContour(base, ox, oy, 1, ang))));
+      }
+      loops.push(regionLoop(anchorsFromPolygon(randSquare(rnd, 0, 200))));
+      expectSameAnchorHierarchy(loops, 1);
+      cases++;
+    }
+    expect(cases).toBe(50);
   });
 });
 
@@ -648,8 +898,36 @@ function refSegmentsIntersect(a: Point2D, b: Point2D, c: Point2D, d: Point2D): b
   return false;
 }
 
+function refAdjacentEdgesOverlap(a: Point2D, b: Point2D, c: Point2D): boolean {
+  const e = REF_EPSILON;
+  const bax = a.x - b.x;
+  const bay = a.y - b.y;
+  const bcx = c.x - b.x;
+  const bcy = c.y - b.y;
+  const lenBA = Math.hypot(bax, bay);
+  const lenBC = Math.hypot(bcx, bcy);
+  if (lenBA === 0 || lenBC === 0) return false;
+  if (Math.abs(refLineSide(a, b, c)) > e) return false;
+  if (Math.abs(refLineSide(b, c, a)) > e) return false;
+  if (bax * bcx + bay * bcy <= 0) return false;
+  return Math.min(lenBA, lenBC) > e;
+}
+
 function refHasSelfIntersection(points: Point2D[]): boolean {
   const n = points.length;
+  if (n < 3) return false;
+  // Соседние рёбра: коллинеарное наложение ненулевой длины.
+  for (let i = 0; i < n; i++) {
+    if (
+      refAdjacentEdgesOverlap(
+        points[i],
+        points[(i + 1) % n],
+        points[(i + 2) % n]
+      )
+    ) {
+      return true;
+    }
+  }
   if (n < 4) return false;
   for (let i = 0; i < n; i++) {
     for (let j = i + 1; j < n; j++) {

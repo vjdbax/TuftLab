@@ -1793,24 +1793,80 @@ export interface ContourHierarchyNode {
 /* ------------------------------------------------------------------ */
 
 /**
+ * Проверка коллинеарного наложения ДВУХ СОСЕДНИХ рёбер a-b и b-c
+ * (общая вершина b; TASK 015.3).
+ *
+ * Соседние рёбра допустимо делят только общую вершину b. Наложение
+ * ненулевой длины возникает, когда рёбра коллинеарны (в пределах
+ * CONTAINMENT_EPSILON_PX), направлены в одну сторону от b (обратное
+ * движение контура по той же линии) и длина перекрытия больше
+ * CONTAINMENT_EPSILON_PX.
+ *
+ * Epsilon-семантика:
+ *   - отклонение от общей прямой — расстояние (px) ≤ epsilon;
+ *   - длина наложения — > epsilon (иначе считается отсутствием наложения).
+ */
+export function hasAdjacentCollinearOverlap(
+  a: Point2D,
+  b: Point2D,
+  c: Point2D
+): boolean {
+  const e = CONTAINMENT_EPSILON_PX;
+  const bax = a.x - b.x;
+  const bay = a.y - b.y;
+  const bcx = c.x - b.x;
+  const bcy = c.y - b.y;
+
+  // Направление от общей вершины b: при противоположных направлениях
+  // (продолжение прямой вперёд) перекрытия нет — только общая вершина b.
+  const dot = bax * bcx + bay * bcy;
+  if (dot <= 0) return false;
+
+  const lenBA = Math.hypot(bax, bay);
+  const lenBC = Math.hypot(bcx, bcy);
+  const overlap = Math.min(lenBA, lenBC);
+  // Длина наложения вдоль общей прямой > epsilon.
+  if (overlap <= e) return false;
+
+  // Коллинеарность: расстояние каждого конца до прямой другого ребра ≤ e
+  // (обе величины равны |cross| / len, отсюда |cross| ≤ e * min(len)).
+  const cross = bax * bcy - bay * bcx;
+  return Math.abs(cross) <= e * overlap;
+}
+
+/**
  * Проверяет, имеет ли замкнутый контур самопересечения.
  *
  * Обнаруживает:
+ *   - коллинеарное наложение соседних рёбер (включая замыкающую пару) —
+ *     обратное движение по той же линии ненулевой длины (TASK 015.3);
  *   - proper self-intersections (пересечение несоседей рёбер);
  *   - касание несоседей рёбер;
  *   - коллинеарное наложение несоседей рёбер;
  *   - повторяющиеся несоседние вершины.
  *
- * Соседние рёбра (делящие общую вершину) не считаются самопересечением.
+ * Соседние рёбра, делящие только общую вершину (обычный излом/поворот),
+ * самопересечением не считаются.
  *
- * Стоимость: O(n²) в худшем случае, но с bbox-предфильтром по парам рёбер
- * для быстрого отсечения непересекающихся пар.
+ * Стоимость: O(n) для соседних рёбер + O(n²) для несоседних в худшем
+ * случае, с bbox-предфильтром по парам рёбер.
  */
 export function hasSelfIntersection(points: Point2D[]): boolean {
   const probe = activeContainmentProbe;
   if (probe) probe.hasSelfIntersectionCalls++;
   const n = points.length;
-  if (n < 4) return false;
+  if (n < 3) return false;
+
+  // Соседние рёбра (включая замыкающую пару): только коллинеарное
+  // наложение ненулевой длины, обычная общая вершина допустима.
+  for (let i = 0; i < n; i++) {
+    const a = points[i];
+    const b = points[(i + 1) % n];
+    const c = points[(i + 2) % n];
+    if (hasAdjacentCollinearOverlap(a, b, c)) return true;
+  }
+
+  if (n < 4) return false; // у треугольника все пары рёбер соседние
 
   // Быстрый предфильтр: если все вершины лежат на одной прямой, контур
   // вырожденный и уже отклоняется по площади (isValidContour).
