@@ -1643,6 +1643,7 @@ function containmentSegmentsIntersect(
  * кривая Bezier (см. sampleAnchorsPolygon).
  */
 export function ringsStrictlyNested(child: Point2D[], parent: Point2D[]): boolean {
+  // Защита от невалидных контуров при вызове функции отдельно от иерархии.
   if (!isValidContour(child) || !isValidContour(parent)) return false;
   for (const v of child) {
     if (containmentPointOnRingBoundary(v, parent)) return false;
@@ -1661,7 +1662,12 @@ export function ringsStrictlyNested(child: Point2D[], parent: Point2D[]): boolea
 }
 
 /** Валидность контура для иерархии: ≥3 вершин, конечные координаты,
- *  ненулевая площадь, нет вырожденных (нулевых) сегментов и дублей-соседей. */
+ *  ненулевая площадь, нет вырожденных (нулевых) сегментов и дублей-соседей,
+ *  нет самопересечений (включая касание и коллинеарное наложение несоседей рёбер).
+ *
+ * Недопустимый контур не должен использоваться ни как родитель, ни как дочерний
+ * в иерархии вложенности.
+ */
 export function isValidContour(points: Point2D[]): boolean {
   const n = points.length;
   if (n < 3) return false;
@@ -1674,6 +1680,7 @@ export function isValidContour(points: Point2D[]): boolean {
     if (a.x === b.x && a.y === b.y) return false; // вырожденный сегмент / дубль
   }
   if (Math.abs(polygonSignedArea(points)) === 0) return false;
+  if (hasSelfIntersection(points)) return false;
   return true;
 }
 
@@ -1721,4 +1728,175 @@ export interface ContourHierarchyNode {
   bbox: ContourBBox;
   parentIndex: number;
   depth: number;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Self-intersection detection (TASK 015.1, P1).                    */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Проверяет, имеет ли замкнутый контур самопересечения.
+ *
+ * Обнаруживает:
+ *   - proper self-intersections (пересечение несоседей рёбер);
+ *   - касание несоседей рёбер;
+ *   - коллинеарное наложение несоседей рёбер;
+ *   - повторяющиеся несоседние вершины.
+ *
+ * Соседние рёбра (делящие общую вершину) не считаются самопересечением.
+ *
+ * Стоимость: O(n²) в худшем случае, но с bbox-предфильтром по парам рёбер
+ * для быстрого отсечения непересекающихся пар.
+ */
+export function hasSelfIntersection(points: Point2D[]): boolean {
+  const n = points.length;
+  if (n < 4) return false;
+
+  // Быстрый предфильтр: если все вершины лежат на одной прямой, контур
+  // вырожденный и уже отклоняется по площади (isValidContour).
+  // Для больших контуров проверяем пары рёбер с bbox-предфильтром.
+  for (let i = 0; i < n; i++) {
+    const a1 = points[i];
+    const a2 = points[(i + 1) % n];
+    const aMinX = Math.min(a1.x, a2.x);
+    const aMaxX = Math.max(a1.x, a2.x);
+    const aMinY = Math.min(a1.y, a2.y);
+    const aMaxY = Math.max(a1.y, a2.y);
+
+    for (let j = i + 1; j < n; j++) {
+      // Пропускаем соседние рёбра (делят общую вершину).
+      if (j === i) continue;
+      if (j === (i + 1) % n) continue;
+      if (i === (j + 1) % n) continue;
+
+      const b1 = points[j];
+      const b2 = points[(j + 1) % n];
+
+      // bbox-предфильтр: если bbox рёбер не перекрываются, они не пересекаются.
+      const bMinX = Math.min(b1.x, b2.x);
+      const bMaxX = Math.max(b1.x, b2.x);
+      const bMinY = Math.min(b1.y, b2.y);
+      const bMaxY = Math.max(b1.y, b2.y);
+      if (aMaxX < bMinX || bMaxX < aMinX || aMaxY < bMinY || bMaxY < aMinY) continue;
+
+      // Повторяющиеся несоседние вершины.
+      if ((a1.x === b1.x && a1.y === b1.y) ||
+          (a1.x === b2.x && a1.y === b2.y) ||
+          (a2.x === b1.x && a2.y === b1.y) ||
+          (a2.x === b2.x && a2.y === b2.y)) {
+        return true;
+      }
+
+      if (containmentSegmentsIntersect(a1, a2, b1, b2)) return true;
+    }
+  }
+  return false;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Spatial grid index for fast containment candidate retrieval (P-4). */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Пространственная сетка для быстрого поиска кандидатов на роль родителя.
+ *
+ * Каждый контур регистрируется во всех ячейках, которые перекрывает его bbox.
+ * Запрос возвращает индексы контуров, чьи bbox перекрываются с запрашиваемым
+ * bbox — это резко сокращает количество пар, для которых нужна точная
+ * геометрическая проверка ringsStrictlyNested().
+ *
+ * Ячейки хранятся в плоском массиве для минимизации аллокаций.
+ */
+export interface ContourSpatialIndex {
+  readonly cellSize: number;
+  readonly ox: number;
+  readonly oy: number;
+  readonly cols: number;
+  readonly rows: number;
+  /** cells[row * cols + col] -> индексы контуров. */
+  readonly cells: number[][];
+}
+
+/**
+ * Построить пространственный индекс по массиву контуров с их bbox.
+ */
+export function buildContourSpatialIndex(
+  nodes: { readonly bbox: ContourBBox }[],
+  cellSize?: number
+): ContourSpatialIndex {
+  if (nodes.length === 0) {
+    return { cellSize: 1, ox: 0, oy: 0, cols: 1, rows: 1, cells: [[]] };
+  }
+
+  // Общие границы всех контуров.
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const node of nodes) {
+    const b = node.bbox;
+    if (b.minX < minX) minX = b.minX;
+    if (b.minY < minY) minY = b.minY;
+    if (b.maxX > maxX) maxX = b.maxX;
+    if (b.maxY > maxY) maxY = b.maxY;
+  }
+
+  const width = maxX - minX;
+  const height = maxY - minY;
+  const maxDim = Math.max(width, height, 1);
+
+  // Размер ячейки подбираем так, чтобы всего ячеек было порядка sqrt(N)*2,
+  // что даёт хороший баланс между количеством ячеек и насыщенностью.
+  const defaultCellSize = maxDim / Math.max(2, Math.floor(Math.sqrt(nodes.length) * 2));
+  const cs = cellSize !== undefined && cellSize > 0 ? cellSize : defaultCellSize;
+
+  const ox = minX;
+  const oy = minY;
+  const cols = Math.max(1, Math.ceil(width / cs));
+  const rows = Math.max(1, Math.ceil(height / cs));
+  const cells: number[][] = [];
+  for (let i = 0; i < cols * rows; i++) cells.push([]);
+
+  for (let idx = 0; idx < nodes.length; idx++) {
+    const b = nodes[idx].bbox;
+    const c0 = Math.max(0, Math.floor((b.minX - ox) / cs));
+    const r0 = Math.max(0, Math.floor((b.minY - oy) / cs));
+    const c1 = Math.min(cols - 1, Math.floor((b.maxX - ox) / cs));
+    const r1 = Math.min(rows - 1, Math.floor((b.maxY - oy) / cs));
+    for (let r = r0; r <= r1; r++) {
+      const base = r * cols;
+      for (let c = c0; c <= c1; c++) {
+        cells[base + c].push(idx);
+      }
+    }
+  }
+
+  return { cellSize: cs, ox, oy, cols, rows, cells };
+}
+
+/**
+ * Запросить индексы контуров, чьи bbox перекрываются с заданным bbox.
+ * Результат содержит уникальные индексы (в случайном порядке по ячейкам).
+ */
+export function queryContourSpatialIndex(
+  index: ContourSpatialIndex,
+  bbox: ContourBBox
+): number[] {
+  const { cellSize, ox, oy, cols, rows, cells } = index;
+  const e = CONTAINMENT_EPSILON_PX;
+
+  const c0 = Math.max(0, Math.floor((bbox.minX - ox - e) / cellSize));
+  const r0 = Math.max(0, Math.floor((bbox.minY - oy - e) / cellSize));
+  const c1 = Math.min(cols - 1, Math.floor((bbox.maxX - ox + e) / cellSize));
+  const r1 = Math.min(rows - 1, Math.floor((bbox.maxY - oy + e) / cellSize));
+
+  const found: number[] = [];
+  for (let r = r0; r <= r1; r++) {
+    const base = r * cols;
+    for (let c = c0; c <= c1; c++) {
+      const cell = cells[base + c];
+      for (let k = 0; k < cell.length; k++) found.push(cell[k]);
+    }
+  }
+  return found;
 }

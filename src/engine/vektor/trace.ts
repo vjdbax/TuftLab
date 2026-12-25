@@ -1,5 +1,6 @@
 import {
   bboxesStrictlyContain,
+  buildContourSpatialIndex,
   computeContourBBox,
   evaluateCubicBezier,
   fitClosedLoopToBezierAnchors,
@@ -7,6 +8,7 @@ import {
   isValidContour,
   pointInPolygon,
   polygonSignedArea,
+  queryContourSpatialIndex,
   ringsStrictlyNested,
   rdpOpen,
   reverseAnchorChain,
@@ -15,6 +17,7 @@ import {
   smoothOpenPolylineChaikin,
   type ContourBBox,
   type ContourHierarchyNode,
+  type ContourSpatialIndex,
   type CurveFitOptions,
 } from './geometry';
 import { preprocessRasterForTracing } from './preprocess';
@@ -1311,31 +1314,48 @@ export function buildContourHierarchy(
   // По убыванию площади: родитель (большая площадь) обрабатывается раньше потомка.
   valid.sort((a, b) => b.absArea - a.absArea);
 
-  for (let i = 0; i < valid.length; i++) {
+  const n = valid.length;
+  // P-4: порог использования пространственного индекса. Для небольшого
+  // числа контуров накладные расходы на постройку индекса и Set-перевірку
+  // превышают выгоду — тогда используем прямой перебор с bbox-предфильтром.
+  const USE_SPATIAL_THRESHOLD = 1000;
+  let spatialIndex: ContourSpatialIndex | null = null;
+  if (n >= USE_SPATIAL_THRESHOLD) {
+    spatialIndex = buildContourSpatialIndex(
+      valid.map((node) => ({ bbox: node.bbox }))
+    );
+  }
+
+  for (let i = 0; i < n; i++) {
     const child = valid[i];
     let bestParentIndex = -1;
     let bestParentArea = Infinity;
 
-    // Кандидаты — контуры большей площади (j < i). Перебираем в порядке
-    // возрастания площади (j от i-1 к 0): первое попавшееся строгое вложение
-    // — это минимальный по площади подходящий родитель, поиск можно завершить.
+    // Набор кандидатов из пространственного индекса (или null, если
+    // прямой перебор — все кандидаты считаются пространственно близкими).
+    let spatialCands: Set<number> | null = null;
+    if (spatialIndex) {
+      spatialCands = new Set<number>(queryContourSpatialIndex(spatialIndex, child.bbox));
+    }
+
     for (let j = i - 1; j >= 0; j--) {
+      if (spatialCands && !spatialCands.has(j)) continue;
       const cand = valid[j];
-      if (cand.absArea <= child.absArea) continue; // равная/меньшая площадь не может содержать
-      // P-4: bbox-предфильтр отсекает неподходящих без дорогой геометрии.
-      if (!bboxesStrictlyContain(child.bbox, cand.bbox)) continue;
-      if (cand.absArea >= bestParentArea) continue; // уже нашли меньшего подходящего родителя
+      if (cand.absArea <= child.absArea) continue;
+      if (cand.absArea >= bestParentArea) continue;
+      // Для прямого перебора (малый N) добавляем явно bbox-предфильтр,
+      // так как пространственный индекс не отсекает неподходящих.
+      if (!spatialIndex && !bboxesStrictlyContain(child.bbox, cand.bbox)) continue;
       if (!ringsStrictlyNested(child.points, cand.points)) continue;
       bestParentIndex = j;
       bestParentArea = cand.absArea;
-      break; // минимальный подходящий родитель найден (перебор по возрастанию площади)
+      break;
     }
 
     if (bestParentIndex >= 0) {
       child.parentIndex = bestParentIndex;
       child.depth = valid[bestParentIndex].depth + 1;
     }
-    // иначе parentIndex = -1, depth = 0 — корень (внешний контур).
   }
 
   const grouped = new Map<number, Point2D[][]>();
@@ -1491,16 +1511,31 @@ export function buildAnchorContourHierarchy(
 
   valid.sort((a, b) => b.absArea - a.absArea);
 
-  for (let i = 0; i < valid.length; i++) {
+  const n = valid.length;
+  const USE_SPATIAL_THRESHOLD = 1000;
+  let spatialIndex: ContourSpatialIndex | null = null;
+  if (n >= USE_SPATIAL_THRESHOLD) {
+    spatialIndex = buildContourSpatialIndex(
+      valid.map((node) => ({ bbox: node.bbox }))
+    );
+  }
+
+  for (let i = 0; i < n; i++) {
     const child = valid[i];
     let bestParentIndex = -1;
     let bestParentArea = Infinity;
 
+    let spatialCands: Set<number> | null = null;
+    if (spatialIndex) {
+      spatialCands = new Set<number>(queryContourSpatialIndex(spatialIndex, child.bbox));
+    }
+
     for (let j = i - 1; j >= 0; j--) {
+      if (spatialCands && !spatialCands.has(j)) continue;
       const cand = valid[j];
       if (cand.absArea <= child.absArea) continue;
-      if (!bboxesStrictlyContain(child.bbox, cand.bbox)) continue;
       if (cand.absArea >= bestParentArea) continue;
+      if (!spatialIndex && !bboxesStrictlyContain(child.bbox, cand.bbox)) continue;
       if (!ringsStrictlyNested(child.samplePoly, cand.samplePoly)) continue;
       bestParentIndex = j;
       bestParentArea = cand.absArea;
