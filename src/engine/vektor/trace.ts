@@ -584,6 +584,19 @@ export function extractPlanarRegionLoops(
   return result;
 }
 
+/**
+ * Замкнутый цикл региона с пикселями-свидетелями по обе стороны границы
+ * (TASK 013.1). Свидетели фиксируются при трассировке crack-рёбер и не зависят
+ * от упрощения контура, поэтому сопоставление цикла с компонентом метки
+ * (защищённый островок или нет) гарантировано, а не основано на
+ * point-in-polygon.
+ */
+export interface RegionLoop {
+  anchors: AnchorPoint[];
+  /** Индексы пикселей в сетке labels с двух сторон границы цикла; −1 — неизвестно/вне растра. */
+  sidePixels: [number, number];
+}
+
 interface SharedBezierHalfArc {
   startV: number;
   endV: number;
@@ -593,6 +606,8 @@ interface SharedBezierHalfArc {
   endDy: number;
   anchors: AnchorPoint[];
   isClosedLoop: boolean;
+  /** Пиксели-свидетели с двух сторон границы дуги (см. RegionLoop). */
+  sidePixels: [number, number];
 }
 
 interface RawOpenArcRecord {
@@ -607,6 +622,8 @@ interface RawOpenArcRecord {
   rawPts: Point2D[];
   startTangentHint?: Point2D;
   endTangentHint?: Point2D;
+  /** Пиксели-свидетели с двух сторон первого crack-сегмента дуги. */
+  sidePixels: [number, number];
 }
 
 function samplePointAlongOpenArc(
@@ -683,7 +700,7 @@ export function extractPlanarRegionBezierLoops(
   curveOptions: CurveFitOptions,
   outerBackgroundMask: Uint8Array | null = null,
   diagnostics?: VectorizationDiagnosticsSink
-): Map<number, AnchorPoint[][]> {
+): Map<number, RegionLoop[]> {
   const norm = new Int16Array(width * height);
   for (let i = 0; i < labels.length; i++) {
     const l = labels[i];
@@ -696,6 +713,29 @@ export function extractPlanarRegionBezierLoops(
 
   const labelAt = (x: number, y: number): number =>
     x >= 0 && y >= 0 && x < width && y < height ? norm[y * width + x] : -1;
+
+  /**
+   * Пиксель-свидетель с указанной стороны от середины crack-сегмента
+   * (направление dx,dy; экранные координаты, y вниз). Возвращает индекс
+   * пикселя в сетке labels или −1 (вне растра / метка не совпала с ожидаемой).
+   */
+  const sidePixelForLabel = (
+    mx: number,
+    my: number,
+    dx: number,
+    dy: number,
+    side: 'left' | 'right',
+    expectedLabel: number
+  ): number => {
+    if (expectedLabel < 0) return -1;
+    const nx = side === 'right' ? -dy : dy;
+    const ny = side === 'right' ? dx : -dx;
+    const px = Math.floor(mx + nx * 0.5);
+    const py = Math.floor(my + ny * 0.5);
+    if (px < 0 || py < 0 || px >= width || py >= height) return -1;
+    if (labelAt(px, py) !== expectedLabel) return -1;
+    return py * width + px;
+  };
 
   const stride = width + 1;
   const vKey = (x: number, y: number) => y * stride + x;
@@ -809,6 +849,14 @@ export function extractPlanarRegionBezierLoops(
     let lastDy = step0.dy;
     const leftLabel = step0.leftLabel;
     const rightLabel = step0.rightLabel;
+    /* Свидетели с двух сторон первого сегмента границы: принадлежат пикселям
+       региона и соседа, не зависят от упрощения контура (TASK 013.1). */
+    const midX = startX + step0.dx * 0.5;
+    const midY = startY + step0.dy * 0.5;
+    const sidePixels: [number, number] = [
+      sidePixelForLabel(midX, midY, step0.dx, step0.dy, 'left', leftLabel),
+      sidePixelForLabel(midX, midY, step0.dx, step0.dy, 'right', rightLabel),
+    ];
 
     let safety = segments.length + 2;
     while (safety-- > 0) {
@@ -849,6 +897,7 @@ export function extractPlanarRegionBezierLoops(
           endDy: lastDy,
           anchors,
           isClosedLoop: true,
+          sidePixels,
         });
       }
       if (leftLabel >= 0 && revAnchors.length >= 2) {
@@ -861,6 +910,7 @@ export function extractPlanarRegionBezierLoops(
           endDy: -step0.dy,
           anchors: revAnchors,
           isClosedLoop: true,
+          sidePixels,
         });
       }
     } else {
@@ -874,6 +924,7 @@ export function extractPlanarRegionBezierLoops(
         leftLabel,
         rightLabel,
         rawPts,
+        sidePixels,
       });
     }
   };
@@ -1097,6 +1148,7 @@ export function extractPlanarRegionBezierLoops(
         endDy: arc.endDy,
         anchors,
         isClosedLoop: false,
+        sidePixels: arc.sidePixels,
       });
     }
     if (arc.leftLabel >= 0 && revAnchors.length >= 2) {
@@ -1109,19 +1161,22 @@ export function extractPlanarRegionBezierLoops(
         endDy: -arc.startDy,
         anchors: revAnchors,
         isClosedLoop: false,
+        sidePixels: arc.sidePixels,
       });
     }
   }
 
-  const result = new Map<number, AnchorPoint[][]>();
+  const result = new Map<number, RegionLoop[]>();
 
   for (const [label, halfArcs] of regionHalfArcs.entries()) {
-    const loops: AnchorPoint[][] = [];
+    const loops: RegionLoop[] = [];
     const outgoing = new Map<number, SharedBezierHalfArc[]>();
 
     for (const arc of halfArcs) {
       if (arc.isClosedLoop) {
-        if (arc.anchors.length >= 2) loops.push(arc.anchors);
+        if (arc.anchors.length >= 2) {
+          loops.push({ anchors: arc.anchors, sidePixels: arc.sidePixels });
+        }
       } else {
         let list = outgoing.get(arc.startV);
         if (!list) {
@@ -1160,6 +1215,7 @@ export function extractPlanarRegionBezierLoops(
           handleIn: { ...a.handleIn },
           handleOut: { ...a.handleOut },
         }));
+        let loopSidePixels: [number, number] = first.sidePixels;
         let pendingHandleIn = { ...first.anchors[first.anchors.length - 1].handleIn };
         let currV = first.endV;
         let prevDx = first.endDx;
@@ -1170,6 +1226,9 @@ export function extractPlanarRegionBezierLoops(
           const nextList = outgoing.get(currV);
           if (!nextList || nextList.length === 0) break;
           const nextArc = pickOutgoing(nextList, prevDx, prevDy);
+          if (loopSidePixels[0] < 0 && loopSidePixels[1] < 0) {
+            loopSidePixels = nextArc.sidePixels;
+          }
           const firstNext = nextArc.anchors[0];
           const isSmoothJoin = areHandlesCollinearSmooth(
             firstNext,
@@ -1210,7 +1269,7 @@ export function extractPlanarRegionBezierLoops(
             handleIn: pendingHandleIn,
             type: isStartSmooth ? 'smooth' : 'corner',
           };
-          loops.push(loopAnchors);
+          loops.push({ anchors: loopAnchors, sidePixels: loopSidePixels });
         }
       }
     }
@@ -1385,9 +1444,9 @@ function sampleAnchorsPolygon(anchors: AnchorPoint[]): Point2D[] {
 }
 
 function buildAnchorContourHierarchy(
-  loops: AnchorPoint[][],
+  loops: RegionLoop[],
   minArea: number,
-  keepSmallLoop: ((samplePoly: Point2D[]) => boolean) | null = null
+  keepSmallLoop: ((loop: RegionLoop) => boolean) | null = null
 ): AnchorPoint[][][] {
   interface AnchorLoopNode {
     anchors: AnchorPoint[];
@@ -1398,12 +1457,12 @@ function buildAnchorContourHierarchy(
   }
 
   const valid: AnchorLoopNode[] = [];
-  for (const anchors of loops) {
-    const samplePoly = sampleAnchorsPolygon(anchors);
+  for (const loop of loops) {
+    const samplePoly = sampleAnchorsPolygon(loop.anchors);
     const absArea = Math.abs(polygonSignedArea(samplePoly));
-    if (absArea >= minArea || (keepSmallLoop !== null && keepSmallLoop(samplePoly))) {
+    if (absArea >= minArea || (keepSmallLoop !== null && keepSmallLoop(loop))) {
       valid.push({
-        anchors,
+        anchors: loop.anchors,
         samplePoly,
         absArea,
         parentIndex: -1,
@@ -1484,6 +1543,19 @@ export const PROTECTED_ISLAND_MAX_ASPECT = 4;
  */
 export const PROTECTED_ISLAND_SLIVER_TOP2_SHARE = 0.8;
 
+/**
+ * Максимальная «толщина» (площадь / длинная сторона bbox) blend-прослойки,
+ * для которой blend-тест может отклонить защиту (TASK 013.1).
+ *
+ * Антиалиасинговая кайма между двумя областями — это узкая полоса толщиной
+ * 1–3 px (по probe на реальных PNG: медиана 2.0–2.3 px, p90 ≤ 3.4 px).
+ * Компактный элемент с собственной площадью ≥ 4 px по короткой стороне
+ * (например, серая деталь 4×4 между чёрной и белой областями) не является
+ * каймой и защищается как самостоятельный цвет — даже если его цвет
+ * геометрически лежит на RGB-отрезке соседей.
+ */
+export const PROTECTED_ISLAND_SLIVER_MAX_THICKNESS = 3;
+
 /** ΔE76 между островком и его главным соседом, выше которого островок — контрастный. */
 export const ISLAND_CONTRAST_DELTA_E = 24;
 
@@ -1509,6 +1581,8 @@ interface IslandSample {
   fill: number;
   /** Вытянутость bbox: max(w,h)/min(w,h). */
   aspect: number;
+  /** «Толщина» компонента: площадь / длинная сторона bbox (TASK 013.1). */
+  thickness: number;
   /** Самый частый соседний ярлык (−1 — соседей нет). */
   mainNeighbour: number;
   /** Второй по частоте соседний ярлык (−1 — нет). */
@@ -1544,6 +1618,7 @@ function buildIslandSample(
   const bh = Math.max(1, maxY - minY + 1);
   const fill = size / (bw * bh);
   const aspect = Math.max(bw, bh) / Math.min(bw, bh);
+  const thickness = size / Math.max(bw, bh);
 
   let main = -1;
   let second = -1;
@@ -1568,6 +1643,7 @@ function buildIslandSample(
     maskPixels,
     fill,
     aspect,
+    thickness,
     mainNeighbour: main,
     secondNeighbour: second,
     top2Share,
@@ -1599,9 +1675,12 @@ function isBlendColorBetween(island: RgbColor, a: RgbColor, b: RgbColor): boolea
  * Единое правило защиты мелкого островка от растворения (TASK 013):
  *   1) размер ≥ PROTECTED_ISLAND_MIN_PIXELS;
  *   2) компактность: fill-ratio bbox ≥ 0.25 и вытянутость ≤ 4 (как в C-2);
- *   3) не краевая прослойка: компонент не является смесью цветов двух своих
- *      главных соседей (≥ 80 % контактов) — антиалиасинговая кайма между
- *      крупными областями не защищается даже в highDetailMask;
+ *   3) не узкая краевая прослойка: если ≥ 80 % контактов приходится на двух
+ *      главных соседей, цвет островка лежит на RGB-отрезке между ними И
+ *      толщина (area / длинная сторона bbox) ≤ 3 — это антиалиасинговая кайма,
+ *      не защищается даже в highDetailMask. Более широкий компактный элемент
+ *      с цветом-смесью (толщина ≥ 4 px, например серая деталь между чёрной и
+ *      белой областями) — самостоятельный цвет и защищается (TASK 013.1);
  *   4) основание защиты: большинство пикселей в highDetailMask ИЛИ ΔE76 к
  *      главному соседу > 24.
  */
@@ -1615,7 +1694,11 @@ function isProtectedIsland(
   if (sample.fill < PROTECTED_ISLAND_MIN_FILL) return false;
   if (sample.aspect > PROTECTED_ISLAND_MAX_ASPECT) return false;
 
-  if (sample.secondNeighbour >= 0 && sample.top2Share >= PROTECTED_ISLAND_SLIVER_TOP2_SHARE) {
+  if (
+    sample.thickness <= PROTECTED_ISLAND_SLIVER_MAX_THICKNESS &&
+    sample.secondNeighbour >= 0 &&
+    sample.top2Share >= PROTECTED_ISLAND_SLIVER_TOP2_SHARE
+  ) {
     const islandRgb = guard.palette[islandLabel];
     const aRgb = guard.palette[sample.mainNeighbour];
     const bRgb = guard.palette[sample.secondNeighbour];
@@ -1633,40 +1716,23 @@ function isProtectedIsland(
   return deltaE(island, neighbour) > ISLAND_CONTRAST_DELTA_E;
 }
 
-/** Содержит ли полигон хотя бы одну из точек (с предварительной проверкой по рамке). */
-function containsAnyPoint(polygon: Point2D[], points: Point2D[]): boolean {
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  for (const p of polygon) {
-    if (p.x < minX) minX = p.x;
-    if (p.x > maxX) maxX = p.x;
-    if (p.y < minY) minY = p.y;
-    if (p.y > maxY) maxY = p.y;
-  }
-  for (const point of points) {
-    if (point.x < minX || point.x > maxX || point.y < minY || point.y > maxY) continue;
-    if (pointInPolygon(point, polygon)) return true;
-  }
-  return false;
-}
-
 /**
- * Точки-представители защищённых мелких островков (меньше `maxPixels` пикселей),
- * которые сохраняются по правилу контраста или детализации. Контур такого
- * островка не должен отсекаться порогом деталей, иначе защита бессмысленна.
+ * Маска пикселей защищённых мелких островков: компоненты меньше `maxPixels`
+ * пикселей, сохраняемые правилом `isProtectedIsland`. Используется для
+ * гарантированного удержания контура (TASK 013.1): цикл региона, граница
+ * которого касается защищённого пикселя (по пикселям-свидетелям crack-рёбер,
+ * без point-in-polygon), не отсекается порогом площади `minArea`.
  */
-export function collectProtectedIslandPoints(
+export function collectProtectedIslandMask(
   labels: Int16Array,
   width: number,
   height: number,
   maxPixels: number,
   guard: SmallIslandGuard
-): Point2D[] {
-  const points: Point2D[] = [];
+): Uint8Array {
   const total = width * height;
-  if (total === 0 || maxPixels <= 0) return points;
+  const protectedMask = new Uint8Array(total);
+  if (total === 0 || maxPixels <= 0) return protectedMask;
 
   const paletteLabs = guard.palette.map((color) => rgbToLab(color.r, color.g, color.b));
   const visited = new Uint8Array(total);
@@ -1735,38 +1801,79 @@ export function collectProtectedIslandPoints(
     if (sample.mainNeighbour < 0) continue;
 
     if (isProtectedIsland(sample, label, guard, paletteLabs)) {
-      /* Несколько точек-представителей (TASK 013): упрощённый контур островка
-         скругляет углы, поэтому центр первого (углового) пикселя может
-         оказаться снаружи полигона. Добавляем ближайший к центроиду пиксель и
-         средний по обходу — хотя бы одна точка попадает внутрь контура. */
-      let sumX = 0;
-      let sumY = 0;
-      for (const idx of component) {
-        const x = idx % width;
-        sumX += x;
-        sumY += (idx - x) / width;
-      }
-      const cx = sumX / component.length;
-      const cy = sumY / component.length;
-      let nearIdx = component[0];
-      let nearD = Infinity;
-      for (const idx of component) {
-        const x = idx % width;
-        const y = (idx - x) / width;
-        const d = (x - cx) * (x - cx) + (y - cy) * (y - cy);
-        if (d < nearD) {
-          nearD = d;
-          nearIdx = idx;
-        }
-      }
-      const representatives = [start, nearIdx, component[component.length >> 1]];
-      for (const idx of representatives) {
-        const x = idx % width;
-        points.push({ x: x + 0.5, y: (idx - x) / width + 0.5 });
-      }
+      for (const idx of component) protectedMask[idx] = 1;
     }
   }
 
+  return protectedMask;
+}
+
+/**
+ * Точки-представители защищённых мелких островков (совместимый API TASK 013):
+ * ближайший к центроиду пиксель каждого защищённого компонента.
+ * Само удержание контура в `traceQuantizedToDocument` теперь основано на
+ * `collectProtectedIslandMask` и пикселях-свидетелях циклов (TASK 013.1).
+ */
+export function collectProtectedIslandPoints(
+  labels: Int16Array,
+  width: number,
+  height: number,
+  maxPixels: number,
+  guard: SmallIslandGuard
+): Point2D[] {
+  const points: Point2D[] = [];
+  const protectedMask = collectProtectedIslandMask(labels, width, height, maxPixels, guard);
+  const total = width * height;
+  const visited = new Uint8Array(total);
+  const queue = new Int32Array(total);
+  for (let start = 0; start < total; start++) {
+    if (protectedMask[start] === 0 || visited[start] === 1) continue;
+    let head = 0;
+    let tail = 0;
+    queue[tail++] = start;
+    visited[start] = 1;
+    let sumX = 0;
+    let sumY = 0;
+    while (head < tail) {
+      const idx = queue[head++];
+      const x = idx % width;
+      const y = (idx - x) / width;
+      sumX += x;
+      sumY += y;
+      if (x > 0 && protectedMask[idx - 1] === 1 && visited[idx - 1] === 0) {
+        visited[idx - 1] = 1;
+        queue[tail++] = idx - 1;
+      }
+      if (x + 1 < width && protectedMask[idx + 1] === 1 && visited[idx + 1] === 0) {
+        visited[idx + 1] = 1;
+        queue[tail++] = idx + 1;
+      }
+      if (y > 0 && protectedMask[idx - width] === 1 && visited[idx - width] === 0) {
+        visited[idx - width] = 1;
+        queue[tail++] = idx - width;
+      }
+      if (y + 1 < height && protectedMask[idx + width] === 1 && visited[idx + width] === 0) {
+        visited[idx + width] = 1;
+        queue[tail++] = idx + width;
+      }
+    }
+    const cx = sumX / tail;
+    const cy = sumY / tail;
+    let nearIdx = queue[0];
+    let nearD = Infinity;
+    for (let k = 0; k < tail; k++) {
+      const idx = queue[k];
+      const x = idx % width;
+      const y = (idx - x) / width;
+      const d = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+      if (d < nearD) {
+        nearD = d;
+        nearIdx = idx;
+      }
+    }
+    const x = nearIdx % width;
+    points.push({ x: x + 0.5, y: (nearIdx - x) / width + 0.5 });
+  }
   return points;
 }
 
@@ -1971,7 +2078,7 @@ function extractStackedRegionBezierLoops(
   orderedClusters: number[],
   curveOptions: CurveFitOptions,
   diagnostics?: VectorizationDiagnosticsSink
-): Map<number, AnchorPoint[][]> {
+): Map<number, RegionLoop[]> {
   const total = width * height;
   const maxLabel = Math.max(0, ...orderedClusters) + 1;
   const rankOfLabel = new Int16Array(maxLabel).fill(-1);
@@ -1985,7 +2092,7 @@ function extractStackedRegionBezierLoops(
     rankGrid[i] = l >= 0 && l < maxLabel ? rankOfLabel[l] : -1;
   }
 
-  const result = new Map<number, AnchorPoint[][]>();
+  const result = new Map<number, RegionLoop[]>();
   const visited = new Uint8Array(total);
   const queue = new Int32Array(total);
   const compIndices: number[] = [];
@@ -2068,11 +2175,39 @@ function extractStackedRegionBezierLoops(
     const polyLoops = extractClosedLoopsFromMask(mask, width, height);
     if (polyLoops.length === 0) continue;
 
-    const anchorLoops = polyLoops
-      .map((pts) => fitClosedTimed(pts, curveOptions, false, diagnostics))
-      .filter((a) => a.length >= 2);
-    if (anchorLoops.length > 0) {
-      result.set(clusterIdx, anchorLoops);
+    /* Свидетели сторон цикла (TASK 013.1): для первого невырожденного ребра
+       полигона берём пиксели слева и справа от его середины. */
+    const sidePixelsForMaskLoop = (poly: Point2D[]): [number, number] => {
+      const n = poly.length;
+      for (let i = 0; i < n; i++) {
+        const a = poly[i];
+        const b = poly[(i + 1) % n];
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        if (dx === 0 && dy === 0) continue;
+        const mx = (a.x + b.x) * 0.5;
+        const my = (a.y + b.y) * 0.5;
+        const pick = (side: 'left' | 'right'): number => {
+          const nx = side === 'right' ? -dy : dy;
+          const ny = side === 'right' ? dx : -dx;
+          const px = Math.floor(mx + nx * 0.5);
+          const py = Math.floor(my + ny * 0.5);
+          if (px < 0 || py < 0 || px >= width || py >= height) return -1;
+          return py * width + px;
+        };
+        return [pick('left'), pick('right')];
+      }
+      return [-1, -1];
+    };
+
+    const loopsForCluster: RegionLoop[] = [];
+    for (const pts of polyLoops) {
+      const anchors = fitClosedTimed(pts, curveOptions, false, diagnostics);
+      if (anchors.length < 2) continue;
+      loopsForCluster.push({ anchors, sidePixels: sidePixelsForMaskLoop(pts) });
+    }
+    if (loopsForCluster.length > 0) {
+      result.set(clusterIdx, loopsForCluster);
     }
   }
 
@@ -2255,13 +2390,20 @@ export function traceQuantizedToDocument(
 
   const scaledMinArea = settings.detailThreshold * areaScale;
   diagnostics?.pushStage('smallComponentProcessing');
-  const protectedPoints = islandGuard
-    ? collectProtectedIslandPoints(cleanedLabels, width, height, scaledMinArea, islandGuard)
-    : [];
+  const protectedMask = islandGuard
+    ? collectProtectedIslandMask(cleanedLabels, width, height, scaledMinArea, islandGuard)
+    : null;
   diagnostics?.popStage();
+  /* Удержание контура защищённого островка — по пикселям-свидетелям цикла
+     (TASK 013.1): если граница цикла касается защищённого пикселя, цикл не
+     отсекается порогом площади minArea — независимо от скругления/упрощения
+     контура (в отличие от point-in-polygon по точкам-представителям). */
   const keepSmallLoop =
-    protectedPoints.length > 0
-      ? (samplePoly: Point2D[]): boolean => containsAnyPoint(samplePoly, protectedPoints)
+    protectedMask !== null
+      ? (loop: RegionLoop): boolean => {
+          const [a, b] = loop.sidePixels;
+          return (a >= 0 && protectedMask[a] === 1) || (b >= 0 && protectedMask[b] === 1);
+        }
       : null;
   diagnostics?.pushStage('documentAssembly');
   const layers: VectorLayer[] = [];

@@ -12,11 +12,16 @@ import { describe, expect, it } from 'vitest';
 import {
   dissolveSmallLabelComponents,
   collectProtectedIslandPoints,
+  collectProtectedIslandMask,
+  traceQuantizedToDocument,
   PROTECTED_ISLAND_MIN_PIXELS,
+  PROTECTED_ISLAND_SLIVER_MAX_THICKNESS,
   ISLAND_CONTRAST_DELTA_E,
   type SmallIslandGuard,
 } from './trace';
-import type { RgbColor } from './quantize';
+import { DEFAULT_TRACE_SETTINGS } from './presets';
+import type { RgbColor, QuantizedResult } from './quantize';
+import type { CurveFitMode, TraceSettings, VectorDocument } from './types';
 
 const WHITE: RgbColor = { r: 255, g: 255, b: 255 };
 const DARK: RgbColor = { r: 16, g: 16, b: 16 };
@@ -370,5 +375,308 @@ describe('TASK 013: защита мелких островков — крите�
       expect(p.y).toBeGreaterThanOrEqual(10);
       expect(p.y).toBeLessThan(14);
     }
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/*  TASK 013.1 (P1-1): настоящий компактный цвет на отрезке соседей    */
+/* ------------------------------------------------------------------ */
+
+describe('TASK 013.1 P1: промежуточный цвет vs AA-прослойка', () => {
+  const BLACK: RgbColor = { r: 16, g: 16, b: 16 };
+  const WHITE2: RgbColor = { r: 240, g: 240, b: 240 };
+  /** Серая деталь ровно посередине отрезка BLACK↔WHITE2: (16+240)/2 = 128. */
+  const GRAY: RgbColor = { r: 128, g: 128, b: 128 };
+
+  it('константа толщины AA-прослойки = 3 px', () => {
+    expect(PROTECTED_ISLAND_SLIVER_MAX_THICKNESS).toBe(3);
+  });
+
+  it('настоящий компактный серый элемент 4×4 между чёрной и белой областями (цвет на отрезке) защищается', () => {
+    const w = 80;
+    const h = 60;
+    const labels = makeLabels(w, h, 0); // чёрная область слева
+    for (let y = 0; y < h; y++) {
+      for (let x = 40; x < w; x++) labels[y * w + x] = 1; // белая область справа
+    }
+    // Серый элемент 4×4 на границе x=40 (касается обеих областей): x=38..41, y=20..23.
+    setRect(labels, w, 38, 20, 4, 4, 2);
+    // Толщина 16/4 = 4 > 3: это самостоятельная деталь, а не AA-кайма.
+    const mask = new Uint8Array(w * h);
+    setMaskRect(mask, w, 38, 20, 4, 4);
+
+    for (const withMask of [false, true]) {
+      const guard = makeGuard([BLACK, WHITE2, GRAY], withMask ? mask : null);
+      const out = dissolveSmallLabelComponents(labels, w, h, MIN_PIXELS, guard);
+      expect(countLabel(out, 2)).toBe(16);
+      // Контроль: без guard (preserveSmallDetails=false) элемент растворяется.
+      const unguarded = dissolveSmallLabelComponents(labels, w, h, MIN_PIXELS, null);
+      expect(countLabel(unguarded, 2)).toBe(0);
+    }
+  });
+
+  it('узкая AA-прослойка того же серого цвета (2×12, толщина 2) по-прежнему растворяется', () => {
+    const w = 80;
+    const h = 60;
+    const labels = makeLabels(w, h, 0);
+    for (let y = 0; y < h; y++) {
+      for (let x = 40; x < w; x++) labels[y * w + x] = 1;
+    }
+    // 2×12 (24 px): толщина = 24 / 12 = 2 ≤ 3 → AA-прослойка.
+    setRect(labels, w, 39, 20, 2, 12, 2);
+    const mask = new Uint8Array(w * h);
+    setMaskRect(mask, w, 39, 20, 2, 12);
+    const out = dissolveSmallLabelComponents(
+      labels,
+      w,
+      h,
+      MIN_PIXELS,
+      makeGuard([BLACK, WHITE2, GRAY], mask)
+    );
+    expect(countLabel(out, 2)).toBe(0);
+  });
+
+  it('компактный элемент 4×4 с цветом НЕ на отрезке соседей защищается как раньше', () => {
+    const w = 80;
+    const h = 60;
+    const labels = makeLabels(w, h, 0);
+    for (let y = 0; y < h; y++) {
+      for (let x = 40; x < w; x++) labels[y * w + x] = 1;
+    }
+    setRect(labels, w, 38, 20, 4, 4, 2);
+    const mask = new Uint8Array(w * h);
+    setMaskRect(mask, w, 38, 20, 4, 4);
+    const out = dissolveSmallLabelComponents(
+      labels,
+      w,
+      h,
+      MIN_PIXELS,
+      makeGuard([BLACK, WHITE2, RED], mask)
+    );
+    expect(countLabel(out, 2)).toBe(16);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/*  TASK 013.1 (P2 + P1-2): защищённые контуры и poly-режим            */
+/* ------------------------------------------------------------------ */
+
+describe('TASK 013.1: гарантированное сохранение контура защищённого островка', () => {
+  const BG: RgbColor = { r: 255, g: 255, b: 255 };
+  const INK: RgbColor = { r: 16, g: 16, b: 16 };
+  const BLUE2: RgbColor = { r: 40, g: 80, b: 200 };
+
+  function makeQuantized(w: number, h: number, labels: Int16Array, palette: string[]): QuantizedResult {
+    const counts = new Array<number>(palette.length).fill(0);
+    for (let i = 0; i < labels.length; i++) {
+      const l = labels[i];
+      if (l >= 0 && l < counts.length) counts[l]++;
+    }
+    return {
+      width: w,
+      height: h,
+      palette,
+      labels,
+      backgroundClusterIndex: null,
+      outerBackgroundMask: null,
+      pixelCounts: counts,
+    };
+  }
+
+  /** detailThreshold=60, scaleFactor=1 → minArea=60 (все островки < 60 — «мелкие»). */
+  function traceSmall(
+    labels: Int16Array,
+    w: number,
+    h: number,
+    opts: { curveMode?: CurveFitMode; preserveSmallDetails?: boolean; palette?: string[] } = {}
+  ): VectorDocument {
+    const palette = opts.palette ?? ['#FFFFFF', '#101010', '#2850C8'];
+    const q = makeQuantized(w, h, labels, palette);
+    const settings: TraceSettings = {
+      ...DEFAULT_TRACE_SETTINGS,
+      autoColorCount: false,
+      colorCount: palette.length,
+      thinDetailStrokes: false,
+      despeckle: false,
+      supersampleFactor: 1,
+      detailThreshold: 60,
+      curveMode: opts.curveMode ?? 'auto',
+      preserveSmallDetails: opts.preserveSmallDetails ?? true,
+    };
+    return traceQuantizedToDocument(q, w, h, settings, 'test', 1, null);
+  }
+
+  function closedSubpaths(doc: VectorDocument, color: string): number {
+    let n = 0;
+    for (const layer of doc.layers) {
+      if (layer.color.toUpperCase() !== color.toUpperCase()) continue;
+      for (const path of layer.paths) {
+        for (const sp of path.subpaths) if (sp.closed) n++;
+      }
+    }
+    return n;
+  }
+
+  function islandLabels(kind: 'L' | 'U' | 'plus' | 'square3'): Int16Array {
+    const w = 48;
+    const h = 48;
+    const labels = makeLabels(w, h, 0);
+    if (kind === 'L') {
+      // L-образный островок в bbox 7×7: 33 px.
+      setRect(labels, w, 18, 12, 2, 7, 1);
+      setRect(labels, w, 20, 17, 5, 2, 1);
+    } else if (kind === 'U') {
+      // Вогнутый U-образный островок в bbox 7×7: 34 px.
+      setRect(labels, w, 18, 12, 2, 7, 1);
+      setRect(labels, w, 23, 12, 2, 7, 1);
+      setRect(labels, w, 20, 17, 3, 2, 1);
+    } else if (kind === 'plus') {
+      // Нерегулярный «крест» в bbox 7×7: 24 px (fill 0.49).
+      setRect(labels, w, 21, 12, 2, 7, 1);
+      setRect(labels, w, 18, 15, 8 - 1, 2, 1);
+    } else {
+      // Компактный 3×3 = 9 px (< minArea 60 и < dissolve 60).
+      setRect(labels, w, 22, 22, 3, 3, 1);
+    }
+    return labels;
+  }
+
+  it('вогнутый U-образный островок получает замкнутый subpath (auto и poly)', () => {
+    const labels = islandLabels('U');
+    for (const curveMode of ['auto', 'poly'] as const) {
+      const doc = traceSmall(labels, 48, 48, { curveMode });
+      expect(closedSubpaths(doc, '#101010')).toBeGreaterThanOrEqual(1);
+    }
+    // preserveSmallDetails=false → островок растворён, subpath нет.
+    const off = traceSmall(labels, 48, 48, { preserveSmallDetails: false });
+    expect(closedSubpaths(off, '#101010')).toBe(0);
+  });
+
+  it('L-образный островок получает замкнутый subpath', () => {
+    const labels = islandLabels('L');
+    const doc = traceSmall(labels, 48, 48);
+    expect(closedSubpaths(doc, '#101010')).toBeGreaterThanOrEqual(1);
+  });
+
+  it('разреженный/нерегулярный «крест» получает замкнутый subpath', () => {
+    const labels = islandLabels('plus');
+    const doc = traceSmall(labels, 48, 48);
+    expect(closedSubpaths(doc, '#101010')).toBeGreaterThanOrEqual(1);
+  });
+
+  it('компактный 3×3 островок, чья площадь < minArea, получает замкнутый subpath (provenance, не point-in-polygon)', () => {
+    const labels = islandLabels('square3');
+    for (const curveMode of ['auto', 'poly'] as const) {
+      const doc = traceSmall(labels, 48, 48, { curveMode });
+      expect(closedSubpaths(doc, '#101010')).toBeGreaterThanOrEqual(1);
+    }
+    const off = traceSmall(labels, 48, 48, { preserveSmallDetails: false });
+    expect(closedSubpaths(off, '#101010')).toBe(0);
+  });
+
+  it('незащищённый шумовой компонент 2×2 не получает контур; крупный контур не меняется', () => {
+    const w = 64;
+    const h = 64;
+    const labels = makeLabels(w, h, 0);
+    setRect(labels, w, 44, 44, 2, 2, 1); // шум 2×2 < 6 px — растворяется
+    setRect(labels, w, 10, 10, 14, 14, 2); // крупный синий квадрат 196 px ≥ minArea
+    const doc = traceSmall(labels, w, h, { palette: ['#FFFFFF', '#101010', '#2850C8'] });
+    expect(closedSubpaths(doc, '#101010')).toBe(0);
+    expect(closedSubpaths(doc, '#2850C8')).toBe(1);
+  });
+
+  it('collectProtectedIslandMask помечает пиксели защищённого островка и не помечает шум', () => {
+    const labels = islandLabels('square3');
+    setRect(labels, 48, 40, 40, 2, 2, 1);
+    const maskOut = collectProtectedIslandMask(labels, 48, 48, 60, makeGuard([BG, INK]));
+    let prot = 0;
+    for (let i = 0; i < maskOut.length; i++) prot += maskOut[i];
+    expect(prot).toBe(9);
+    expect(maskOut[23 * 48 + 23]).toBe(1);
+    expect(maskOut[40 * 48 + 40]).toBe(0);
+  });
+});
+
+describe('TASK 013.1 P1-2: poly-режим — единый порог dissolve', () => {
+  it('poly: мелкий контрастный островок сохраняется при preserveSmallDetails=true и растворяется при false', () => {
+    const w = 48;
+    const h = 48;
+    const labels = makeLabels(w, h, 0);
+    setRect(labels, w, 22, 22, 3, 3, 1);
+    const q = (): QuantizedResult => {
+      const counts = [w * h - 9, 9];
+      return {
+        width: w,
+        height: h,
+        palette: ['#FFFFFF', '#101010'],
+        labels,
+        backgroundClusterIndex: null,
+        outerBackgroundMask: null,
+        pixelCounts: counts,
+      };
+    };
+    const base = {
+      ...DEFAULT_TRACE_SETTINGS,
+      autoColorCount: false,
+      colorCount: 2,
+      thinDetailStrokes: false,
+      despeckle: false,
+      supersampleFactor: 1 as const,
+      detailThreshold: 12,
+      curveMode: 'poly' as const,
+    };
+    const on = traceQuantizedToDocument(q(), w, h, { ...base, preserveSmallDetails: true }, 't', 1, null);
+    const off = traceQuantizedToDocument(q(), w, h, { ...base, preserveSmallDetails: false }, 't', 1, null);
+    const countInk = (doc: VectorDocument): number => {
+      let n = 0;
+      for (const layer of doc.layers) {
+        if (layer.color.toUpperCase() !== '#101010') continue;
+        for (const path of layer.paths) n += path.subpaths.length;
+      }
+      return n;
+    };
+    expect(countInk(on)).toBeGreaterThanOrEqual(1);
+    expect(countInk(off)).toBe(0);
+  });
+
+  it('poly: шум 2×2 растворяется даже с защитой', () => {
+    const w = 48;
+    const h = 48;
+    const labels = makeLabels(w, h, 0);
+    setRect(labels, w, 20, 20, 2, 2, 1);
+    const q: QuantizedResult = {
+      width: w,
+      height: h,
+      palette: ['#FFFFFF', '#101010'],
+      labels,
+      backgroundClusterIndex: null,
+      outerBackgroundMask: null,
+      pixelCounts: [w * h - 4, 4],
+    };
+    const doc = traceQuantizedToDocument(
+      q,
+      w,
+      h,
+      {
+        ...DEFAULT_TRACE_SETTINGS,
+        autoColorCount: false,
+        colorCount: 2,
+        thinDetailStrokes: false,
+        despeckle: false,
+        supersampleFactor: 1,
+        detailThreshold: 12,
+        curveMode: 'poly',
+        preserveSmallDetails: true,
+      },
+      't',
+      1,
+      null
+    );
+    let ink = 0;
+    for (const layer of doc.layers) {
+      if (layer.color.toUpperCase() !== '#101010') continue;
+      for (const path of layer.paths) ink += path.subpaths.length;
+    }
+    expect(ink).toBe(0);
   });
 });
