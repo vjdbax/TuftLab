@@ -459,6 +459,9 @@ export interface ThinDetailDiagnostics {
   rejectedChains: number;
   strokeLengths: number[];
   strokeWidths: number[];
+  microChains: number;
+  microGenuine: number;
+  microArtifacts: number;
   skeletonMs: number;
   bridgingMs: number;
   classificationMs: number;
@@ -521,6 +524,84 @@ function pointToPolylineDistance(px: number, py: number, chain: Point2D[]): numb
     if (d < min) min = d;
   }
   return min;
+}
+
+/** Ближайшая точка ломаной, расстояние и касательная сегмента (TASK 016.2). */
+function nearestPointOnPolyline(
+  px: number,
+  py: number,
+  chain: Point2D[]
+): { dist: number; x: number; y: number; tx: number; ty: number } {
+  if (chain.length === 0) return { dist: Infinity, x: px, y: py, tx: 0, ty: 0 };
+  if (chain.length === 1) {
+    return {
+      dist: Math.hypot(px - chain[0].x, py - chain[0].y),
+      x: chain[0].x,
+      y: chain[0].y,
+      tx: 0,
+      ty: 0,
+    };
+  }
+  let bestDist = Infinity;
+  let bx = chain[0].x;
+  let by = chain[0].y;
+  let btx = 0;
+  let bty = 0;
+  for (let i = 1; i < chain.length; i++) {
+    const ax = chain[i - 1].x;
+    const ay = chain[i - 1].y;
+    const cx = chain[i].x;
+    const cy = chain[i].y;
+    const dx = cx - ax;
+    const dy = cy - ay;
+    const len2 = dx * dx + dy * dy;
+    const len = Math.sqrt(len2);
+    let t = len2 > 1e-12 ? ((px - ax) * dx + (py - ay) * dy) / len2 : 0;
+    t = Math.max(0, Math.min(1, t));
+    const nx = ax + t * dx;
+    const ny = ay + t * dy;
+    const d = Math.hypot(px - nx, py - ny);
+    if (d < bestDist) {
+      bestDist = d;
+      bx = nx;
+      by = ny;
+      btx = len > 1e-12 ? dx / len : 0;
+      bty = len > 1e-12 ? dy / len : 0;
+    }
+  }
+  return { dist: bestDist, x: bx, y: by, tx: btx, ty: bty };
+}
+
+/**
+ * Локальная полуширина компонента в точке скелета (расстояние до границы
+ * компонента по 16 лучам, min). Для 1px линии ~0.75 px, для толстой линии —
+ * половина толщины. Используется для отличия настоящих коротких ответвлений
+ * от микроветвей-артефактов утолщения (TASK 016.2).
+ */
+function estimateLocalHalfWidth(
+  px: number,
+  py: number,
+  componentSet: Set<number>,
+  width: number,
+  height: number,
+  maxR = 8
+): number {
+  let minDist = maxR;
+  for (let k = 0; k < 16; k++) {
+    const ang = (k * Math.PI) / 8;
+    const dx = Math.cos(ang);
+    const dy = Math.sin(ang);
+    let d = 0.25;
+    for (; d <= maxR; d += 0.25) {
+      const ix = Math.floor(px + dx * d);
+      const iy = Math.floor(py + dy * d);
+      if (ix < 0 || ix >= width || iy < 0 || iy >= height || !componentSet.has(iy * width + ix)) {
+        break;
+      }
+    }
+    if (d < minDist) minDist = d;
+  }
+  return Math.min(maxR, minDist);
 }
 
 interface ChainShape {
@@ -702,6 +783,9 @@ export function extractThinDetailStrokes(
     statsOut.rejectedChains = 0;
     statsOut.strokeLengths = [];
     statsOut.strokeWidths = [];
+    statsOut.microChains = 0;
+    statsOut.microGenuine = 0;
+    statsOut.microArtifacts = 0;
     statsOut.skeletonMs = 0;
     statsOut.bridgingMs = 0;
     statsOut.classificationMs = 0;
@@ -1049,17 +1133,113 @@ export function extractThinDetailStrokes(
     const chainIds = componentRawChains[ci] ?? [];
     const acceptedChains: Point2D[][] = [];
     const rejectedChains: Point2D[][] = [];
+    const microChainIds: number[] = [];
     for (const chainId of chainIds) {
       if (acceptedRawChainIds.has(chainId)) {
         acceptedChains.push(rawChainRecords[chainId]);
       } else if (rawChainLengths[chainId] >= minRawFragmentLength) {
-        // Микроветви скелета (< minRawFragmentLength) — артефакты утолщения,
-        // а не самостоятельные отвергнутые ветви; они не защищают пиксели
-        // принятого штриха от растворения.
         rejectedChains.push(rawChainRecords[chainId]);
+      } else {
+        microChainIds.push(chainId);
       }
     }
     if (acceptedChains.length === 0) continue;
+
+    /* TASK 016.2: микроветви (< minRawFragmentLength) не считаются все
+       артефактами. Настоящая короткая ветвь имеет пиксельную поддержку вне
+       полосы принятой линии и выступ за локальную полуширину компонента;
+       артефакт утолщения целиком лежит в полосе/не имеет поддержки.
+       Неоднозначные ветви сохраняем консервативно. */
+    if (microChainIds.length > 0) {
+      const componentSet = new Set<number>(comp.pixels);
+      const pixelNearestChain: number[] = new Array(comp.pixels.length);
+      const pixelAcceptedDist: number[] = new Array(comp.pixels.length);
+      for (let pi = 0; pi < comp.pixels.length; pi++) {
+        const idx = comp.pixels[pi];
+        const px = (idx % width) + 0.5;
+        const py = Math.floor(idx / width) + 0.5;
+        let bestAny = Infinity;
+        let bestAnyId = -1;
+        let bestAcc = Infinity;
+        for (const chainId of chainIds) {
+          const d = pointToPolylineDistance(px, py, rawChainRecords[chainId]);
+          if (d < bestAny) {
+            bestAny = d;
+            bestAnyId = chainId;
+          }
+          if (acceptedRawChainIds.has(chainId) && d < bestAcc) bestAcc = d;
+        }
+        pixelNearestChain[pi] = bestAnyId;
+        pixelAcceptedDist[pi] = bestAcc;
+      }
+
+      for (const microId of microChainIds) {
+        const micro = rawChainRecords[microId];
+        let bestMicroDist = Infinity;
+        let nearestAccPoint = { x: micro[0].x, y: micro[0].y };
+        let nearestAccTx = 0;
+        let nearestAccTy = 0;
+        let maxTipDist = 0;
+        let tipPoint = { x: micro[0].x, y: micro[0].y };
+        for (const p of micro) {
+          let pointBest = Infinity;
+          let pointNearest = { x: p.x, y: p.y, tx: 0, ty: 0 };
+          for (const acc of acceptedChains) {
+            const near = nearestPointOnPolyline(p.x, p.y, acc);
+            if (near.dist < pointBest) {
+              pointBest = near.dist;
+              pointNearest = near;
+            }
+          }
+          if (pointBest < bestMicroDist) {
+            bestMicroDist = pointBest;
+            nearestAccPoint = { x: pointNearest.x, y: pointNearest.y };
+            nearestAccTx = pointNearest.tx;
+            nearestAccTy = pointNearest.ty;
+          }
+          if (pointBest > maxTipDist) {
+            maxTipDist = pointBest;
+            tipPoint = { x: p.x, y: p.y };
+          }
+        }
+        const localHalfWidth = estimateLocalHalfWidth(
+          nearestAccPoint.x,
+          nearestAccPoint.y,
+          componentSet,
+          width,
+          height
+        );
+        let outsideSupport = 0;
+        for (let pi = 0; pi < comp.pixels.length; pi++) {
+          if (pixelNearestChain[pi] !== microId) continue;
+          if (pixelAcceptedDist[pi] > localHalfWidth + 0.5) outsideSupport++;
+        }
+        const excess = maxTipDist - localHalfWidth;
+        // Продолжение той же линии (коллинеарный фрагмент скелета) не является
+        // боковой ветвью: микроветвь направлена по касательной к принятой линии.
+        const vx = tipPoint.x - nearestAccPoint.x;
+        const vy = tipPoint.y - nearestAccPoint.y;
+        const vlen = Math.hypot(vx, vy);
+        const tlen = Math.hypot(nearestAccTx, nearestAccTy);
+        const continuationDot =
+          vlen > 1e-6 && tlen > 0.5
+            ? Math.abs((vx * nearestAccTx + vy * nearestAccTy) / (vlen * tlen))
+            : 0;
+        // Настоящая ветвь: не продолжение линии, есть пиксельная поддержка
+        // вне полосы и выступ за локальную полуширину (> 1.0 px); артефакт
+        // утолщения: продолжение/нет поддержки/выступ мал. Спорные микроветви
+        // с выступом <= 1.0 px не сохраняются, чтобы не возвращать остаточные
+        // пиксельные выступы (ограничение задокументировано).
+        const continuation = continuationDot >= 0.85;
+        const genuine = !continuation && outsideSupport >= 1 && excess > 1.0;
+        if (statsOut) {
+          statsOut.microChains++;
+          if (genuine) statsOut.microGenuine++;
+          else statsOut.microArtifacts++;
+        }
+        if (genuine) rejectedChains.push(rawChainRecords[microId]);
+      }
+    }
 
     let pixelsToDissolve: number[];
     if (rejectedChains.length === 0) {

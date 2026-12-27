@@ -566,6 +566,9 @@ function makeStats(): ThinDetailDiagnostics {
     rejectedChains: 0,
     strokeLengths: [],
     strokeWidths: [],
+    microChains: 0,
+    microGenuine: 0,
+    microArtifacts: 0,
     skeletonMs: 0,
     bridgingMs: 0,
     classificationMs: 0,
@@ -988,5 +991,176 @@ describe('TASK 016.1: сохранение отклонённых ветвей t
     expect(stats.candidates).toBe(1);
     expect(stats.rejectedChains).toBeGreaterThanOrEqual(1);
     expect(cleanedLabels).toEqual(before);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/*  TASK 016.2: настоящие короткие ветви vs артефакты скелетизации    */
+/* ------------------------------------------------------------------ */
+
+describe('TASK 016.2: короткие ответвления и микроветви скелетизации', () => {
+  function labelAt(labels: Int16Array, w: number, x: number, y: number): number {
+    return labels[y * w + x];
+  }
+
+  it('1. Длинная линия + настоящая короткая ветвь < 4 prep px: ветвь сохраняется', () => {
+    const w = 180;
+    const h = 120;
+    const labels = makeLabelCanvas(w, h, 0);
+    drawLabelLine(labels, w, h, 30, 60, 140, 60, 1, 1);
+    // Ветвь 3 prep px (< minRawFragmentLength=4): скелетная цепочка < 4 px
+    drawLabelLine(labels, w, h, 80, 61, 80, 63, 1, 1);
+    const before = labels.slice();
+    const stats = makeStats();
+    const { cleanedLabels, strokes } = runExtract(labels, w, h, stats);
+
+    expect(strokes.length).toBe(1);
+    expect(stats.candidates).toBe(1);
+    expect(stats.microChains).toBeGreaterThanOrEqual(1);
+    expect(stats.microGenuine).toBeGreaterThanOrEqual(1);
+    // Основная линия растворена
+    expect(labelAt(cleanedLabels, w, 40, 60)).toBe(0);
+    expect(labelAt(cleanedLabels, w, 130, 60)).toBe(0);
+    // Настоящая короткая ветвь сохранена в заливке
+    expect(labelAt(cleanedLabels, w, 80, 61)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 80, 62)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 80, 63)).toBe(1);
+    expectChangedOnlyFrom(before, cleanedLabels, [1]);
+    expect(countLabel(cleanedLabels, 1)).toBeLessThanOrEqual(6);
+  });
+
+  it('2. Длинная линия + несколько настоящих коротких ответвлений: все сохраняются', () => {
+    const w = 180;
+    const h = 120;
+    const labels = makeLabelCanvas(w, h, 0);
+    drawLabelLine(labels, w, h, 30, 60, 140, 60, 1, 1);
+    drawLabelLine(labels, w, h, 50, 61, 50, 63, 1, 1); // 3 px вниз
+    drawLabelLine(labels, w, h, 90, 58, 90, 59, 1, 1); // 2 px вверх
+    drawLabelLine(labels, w, h, 120, 61, 120, 63, 1, 1); // 3 px вниз
+    const before = labels.slice();
+    const stats = makeStats();
+    const { cleanedLabels, strokes } = runExtract(labels, w, h, stats);
+
+    expect(strokes.length).toBe(1);
+    expect(stats.microGenuine).toBeGreaterThanOrEqual(3);
+    // Основная линия растворена
+    expect(labelAt(cleanedLabels, w, 40, 60)).toBe(0);
+    expect(labelAt(cleanedLabels, w, 75, 60)).toBe(0);
+    expect(labelAt(cleanedLabels, w, 110, 60)).toBe(0);
+    // Все три коротких ответвления сохранены
+    expect(labelAt(cleanedLabels, w, 50, 62)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 50, 63)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 90, 58)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 90, 59)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 120, 62)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 120, 63)).toBe(1);
+    expectChangedOnlyFrom(before, cleanedLabels, [1]);
+    expect(countLabel(cleanedLabels, 1)).toBeLessThanOrEqual(16);
+  });
+
+  it('3. Толстая линия с микроветвями-артефактами скелетизации: артефакты удаляются', () => {
+    const w = 160;
+    const h = 120;
+    const labels = makeLabelCanvas(w, h, 0);
+    // Уголок толщиной 3 px (area 123 ≤ maxElongatedArea 151.68); скелетизация
+    // порождает микроветви в области угла/сочленения.
+    for (let y = 59; y <= 61; y++) {
+      for (let x = 30; x <= 50; x++) labels[y * w + x] = 1;
+    }
+    for (let y = 40; y <= 61; y++) {
+      for (let x = 49; x <= 51; x++) labels[y * w + x] = 1;
+    }
+    const before = labels.slice();
+    const stats = makeStats();
+    const { cleanedLabels, strokes } = runExtract(labels, w, h, stats);
+
+    expect(strokes.length).toBeGreaterThanOrEqual(1);
+    expect(stats.candidates).toBe(1);
+    expect(stats.microChains).toBeGreaterThanOrEqual(1);
+    expect(stats.microArtifacts).toBeGreaterThanOrEqual(1);
+    expect(stats.microGenuine).toBe(0);
+    // Артефакты скелетизации не остались в заливке
+    expect(countLabel(cleanedLabels, 1)).toBe(0);
+    expectChangedOnlyFrom(before, cleanedLabels, [1]);
+  });
+
+  it('4. Пересекающиеся линии с короткими ветвями в области пересечения', () => {
+    const w = 160;
+    const h = 160;
+    const labels = makeLabelCanvas(w, h, 0);
+    drawLabelLine(labels, w, h, 50, 80, 110, 80, 1, 1);
+    drawLabelLine(labels, w, h, 80, 50, 80, 110, 1, 1);
+    // Короткие настоящие ветви в области пересечения (на расстоянии 10 px от центра)
+    drawLabelLine(labels, w, h, 70, 79, 70, 77, 1, 1);
+    drawLabelLine(labels, w, h, 90, 81, 90, 83, 1, 1);
+    const before = labels.slice();
+    const stats = makeStats();
+    const { cleanedLabels, strokes } = runExtract(labels, w, h, stats);
+
+    expect(strokes.length).toBeGreaterThanOrEqual(2);
+    expect(stats.microGenuine).toBeGreaterThanOrEqual(2);
+    // Основные линии растворены
+    expect(labelAt(cleanedLabels, w, 55, 80)).toBe(0);
+    expect(labelAt(cleanedLabels, w, 105, 80)).toBe(0);
+    expect(labelAt(cleanedLabels, w, 80, 60)).toBe(0);
+    expect(labelAt(cleanedLabels, w, 80, 100)).toBe(0);
+    // Короткие ветви сохранены
+    expect(labelAt(cleanedLabels, w, 70, 77)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 70, 78)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 70, 79)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 90, 81)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 90, 82)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 90, 83)).toBe(1);
+    expectChangedOnlyFrom(before, cleanedLabels, [1]);
+    expect(countLabel(cleanedLabels, 1)).toBeLessThanOrEqual(10);
+  });
+
+  it('5. Длинная линия с короткими шумовыми выступами (1 px): выступы удаляются', () => {
+    const w = 180;
+    const h = 120;
+    const labels = makeLabelCanvas(w, h, 0);
+    drawLabelLine(labels, w, h, 30, 60, 140, 60, 1, 1);
+    // Единичные шумовые выступы-пиксели по краям линии
+    for (const x of [45, 55, 70, 85, 100, 115, 130]) {
+      labels[59 * w + x] = 1;
+      labels[61 * w + x] = 1;
+    }
+    const before = labels.slice();
+    const stats = makeStats();
+    const { cleanedLabels, strokes } = runExtract(labels, w, h, stats);
+
+    expect(strokes.length).toBe(1);
+    // Шумовые выступы не сохраняются как детали и не создают новых штрихов
+    expect(countLabel(cleanedLabels, 1)).toBe(0);
+    expectChangedOnlyFrom(before, cleanedLabels, [1]);
+    expect(stats.microGenuine).toBe(0);
+  });
+
+  it('6. Короткая ветвь через утолщённый пиксельный узел сохраняется, линия растворена', () => {
+    const w = 180;
+    const h = 120;
+    const labels = makeLabelCanvas(w, h, 0);
+    drawLabelLine(labels, w, h, 30, 60, 120, 60, 1, 1);
+    // Утолщённый узел 3×3 (x=79..81, y=59..61)
+    for (let y = 59; y <= 61; y++) {
+      for (let x = 79; x <= 81; x++) labels[y * w + x] = 1;
+    }
+    // Короткая ветвь 2 px вниз от узла
+    drawLabelLine(labels, w, h, 80, 62, 80, 63, 1, 1);
+    const before = labels.slice();
+    const stats = makeStats();
+    const { cleanedLabels, strokes } = runExtract(labels, w, h, stats);
+
+    expect(strokes.length).toBe(1);
+    expect(stats.microGenuine).toBeGreaterThanOrEqual(1);
+    // Основная линия растворена
+    expect(labelAt(cleanedLabels, w, 40, 60)).toBe(0);
+    expect(labelAt(cleanedLabels, w, 110, 60)).toBe(0);
+    // Короткая ветвь сохранена
+    expect(labelAt(cleanedLabels, w, 80, 62)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 80, 63)).toBe(1);
+    expectChangedOnlyFrom(before, cleanedLabels, [1]);
+    // Остаток — только ветвь и небольшой фрагмент узла (≤8 px), без грубой заливки линии
+    expect(countLabel(cleanedLabels, 1)).toBeLessThanOrEqual(8);
   });
 });
