@@ -451,12 +451,198 @@ export function bridgeNearbyPolylines(
   return result;
 }
 
+export interface ThinDetailDiagnostics {
+  candidates: number;
+  rawChains: number;
+  bridgedChains: number;
+  emittedChains: number;
+  rejectedChains: number;
+  strokeLengths: number[];
+  strokeWidths: number[];
+  skeletonMs: number;
+  bridgingMs: number;
+  classificationMs: number;
+  fitMs: number;
+}
+
+interface CandidateComponent {
+  label: number;
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+  area: number;
+  span: number;
+  estWidth: number;
+  maxContrastSq: number;
+  pixels: number[];
+}
+
+function polylineLength(points: Point2D[]): number {
+  let len = 0;
+  for (let i = 1; i < points.length; i++) {
+    len += Math.hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y);
+  }
+  return len;
+}
+
+interface ChainShape {
+  straightness: number;
+  maxDeviationRatio: number;
+  maxTurn: number;
+}
+
 /**
- * Hybrid Thin-Detail Pass:
+ * Геометрия цепочки: прямолинейность (хорда/длина), максимальное отклонение
+ * от хорды и максимальный угол поворота после равномерного пересемплирования
+ * по длине дуги. Пересемплирование убирает лестничный шум пиксельной сетки,
+ * поэтому плавная кривая сохраняет малый maxTurn, а изломанный/зигзагообразный
+ * фрагмент — большой.
+ */
+function computeChainShape(chain: Point2D[], resampleStep: number): ChainShape {
+  const n = chain.length;
+  if (n < 2) return { straightness: 0, maxDeviationRatio: 0, maxTurn: 0 };
+  const len = polylineLength(chain);
+  const chord = Math.hypot(chain[n - 1].x - chain[0].x, chain[n - 1].y - chain[0].y);
+  let maxDev = 0;
+  if (chord > 1e-6) {
+    const dx = (chain[n - 1].x - chain[0].x) / chord;
+    const dy = (chain[n - 1].y - chain[0].y) / chord;
+    for (let i = 1; i < n - 1; i++) {
+      const px = chain[i].x - chain[0].x;
+      const py = chain[i].y - chain[0].y;
+      const dev = Math.abs(px * dy - py * dx);
+      if (dev > maxDev) maxDev = dev;
+    }
+  }
+
+  const resampled: Point2D[] = [chain[0]];
+  let acc = 0;
+  let target = resampleStep;
+  let prev = chain[0];
+  for (let i = 1; i < n; i++) {
+    const cur = chain[i];
+    const seg = Math.hypot(cur.x - prev.x, cur.y - prev.y);
+    while (acc + seg >= target && seg > 1e-12) {
+      const t = (target - acc) / seg;
+      resampled.push({ x: prev.x + (cur.x - prev.x) * t, y: prev.y + (cur.y - prev.y) * t });
+      target += resampleStep;
+    }
+    acc += seg;
+    prev = cur;
+  }
+  const last = chain[n - 1];
+  const lastResampled = resampled[resampled.length - 1];
+  if (Math.hypot(last.x - lastResampled.x, last.y - lastResampled.y) > resampleStep * 0.25) {
+    resampled.push(last);
+  }
+
+  let maxTurn = 0;
+  for (let i = 1; i < resampled.length - 1; i++) {
+    const ax = resampled[i].x - resampled[i - 1].x;
+    const ay = resampled[i].y - resampled[i - 1].y;
+    const bx = resampled[i + 1].x - resampled[i].x;
+    const by = resampled[i + 1].y - resampled[i].y;
+    const la = Math.hypot(ax, ay);
+    const lb = Math.hypot(bx, by);
+    if (la < 1e-6 || lb < 1e-6) continue;
+    const cos = Math.max(-1, Math.min(1, (ax * bx + ay * by) / (la * lb)));
+    const ang = Math.acos(cos);
+    if (ang > maxTurn) maxTurn = ang;
+  }
+
+  return {
+    straightness: len > 0 ? chord / len : 0,
+    maxDeviationRatio: len > 0 ? maxDev / len : 0,
+    maxTurn,
+  };
+}
+
+/**
+ * Доля точек скелета, где цвет контура контрастирует с фоном С ОБЕИХ сторон
+ * (TASK 016). Сторона определяется по нормали к локальной касательной;
+ * первый пиксель, отличный от метки штриха, считается фоном стороны.
+ * Участок границы цветовых областей обычно имеет разные/слабые цвета
+ * окружения хотя бы с одной стороны, настоящая тонкая линия — контрастна
+ * с обеих сторон.
+ */
+function chainBothSideContrastRatio(
+  chain: Point2D[],
+  selfLabel: number,
+  labels: Int16Array,
+  width: number,
+  height: number,
+  paletteRgb: { r: number; g: number; b: number }[],
+  minContrastSq: number,
+  scaleFactor: number
+): number {
+  const n = chain.length;
+  if (n < 3) return 0;
+  const selfRgb = paletteRgb[selfLabel];
+  const offsets = [0.75 * scaleFactor, 1.25 * scaleFactor, 1.75 * scaleFactor];
+  const fallback = 2.0 * scaleFactor;
+  let samples = 0;
+  let bothContrast = 0;
+
+  const sideLabelAt = (px: number, py: number): number => {
+    const ix = Math.round(px);
+    const iy = Math.round(py);
+    if (ix < 0 || ix >= width || iy < 0 || iy >= height) return -1;
+    return labels[iy * width + ix];
+  };
+
+  for (let i = 1; i < n - 1; i++) {
+    const i0 = Math.max(0, i - 2);
+    const i1 = Math.min(n - 1, i + 2);
+    const tx = chain[i1].x - chain[i0].x;
+    const ty = chain[i1].y - chain[i0].y;
+    const tl = Math.hypot(tx, ty);
+    if (tl < 1e-6) continue;
+    const nx = -ty / tl;
+    const ny = tx / tl;
+
+    const sideLabel = (sign: number): number => {
+      for (const d of offsets) {
+        const l = sideLabelAt(chain[i].x + sign * nx * d, chain[i].y + sign * ny * d);
+        if (l !== selfLabel) return l;
+      }
+      return sideLabelAt(chain[i].x + sign * nx * fallback, chain[i].y + sign * ny * fallback);
+    };
+
+    const l1 = sideLabel(1);
+    const l2 = sideLabel(-1);
+    samples++;
+    if (l1 === selfLabel || l2 === selfLabel) continue;
+
+    const contrasts = (l: number): boolean => {
+      if (l < 0) return true; // внешний/прозрачный фон
+      const rgb = paletteRgb[l];
+      if (!selfRgb || !rgb) return false;
+      return (
+        perceptualColorDistSq(selfRgb.r, selfRgb.g, selfRgb.b, rgb.r, rgb.g, rgb.b, 55) >= minContrastSq
+      );
+    };
+    if (contrasts(l1) && contrasts(l2)) bothContrast++;
+  }
+  return samples > 0 ? bothContrast / samples : 0;
+}
+
+/**
+ * Hybrid Thin-Detail Pass (TASK 016):
  * Detects thin, elongated, high-contrast filament components (e.g. panther whiskers
  * or fine eyelashes that vanish at detailThreshold = 10px²), extracts their skeleton
  * centerlines, bridges tiny pixel breaks, fits Bezier stroke curves, and removes those
  * pixels from the fill label map so they render cleanly as crisp strokes instead of blobs.
+ *
+ * Классификация TASK 016:
+ *  - компоненты обрабатываются независимо (skeleton по bbox компонента + padding),
+ *    поэтому владелец каждой цепочки известен;
+ *  - перед bridging отбрасываются короткие шумовые фрагменты скелета;
+ *  - цепочка принимается только при достаточной длине, контрасте с обеих сторон,
+ *    плавности (maxTurn после пересемплирования) и в плотной текстурной
+ *    окрестности — только если она длинная;
+ *  - в cleanedLabels растворяются пиксели только принятых компонентов;
+ *    отклонённые компоненты (веснушки, точки, шум, фрагменты) остаются в заливке.
  */
 export function extractThinDetailStrokes(
   labels: Int16Array,
@@ -466,10 +652,24 @@ export function extractThinDetailStrokes(
   scaleFactor: number,
   detailThreshold1x: number,
   curveOptions: CurveFitOptions,
-  sensitivity = 60
+  sensitivity = 60,
+  statsOut?: ThinDetailDiagnostics
 ): { cleanedLabels: Int16Array; strokes: ExtractedThinStroke[] } {
   const outLabels = new Int16Array(labels);
   const total = width * height;
+  if (statsOut) {
+    statsOut.candidates = 0;
+    statsOut.rawChains = 0;
+    statsOut.bridgedChains = 0;
+    statsOut.emittedChains = 0;
+    statsOut.rejectedChains = 0;
+    statsOut.strokeLengths = [];
+    statsOut.strokeWidths = [];
+    statsOut.skeletonMs = 0;
+    statsOut.bridgingMs = 0;
+    statsOut.classificationMs = 0;
+    statsOut.fitMs = 0;
+  }
   if (width < 6 || height < 6 || palette.length < 2) {
     return { cleanedLabels: outLabels, strokes: [] };
   }
@@ -480,17 +680,6 @@ export function extractThinDetailStrokes(
   const queue = new Int32Array(total);
   const compIndices: number[] = [];
 
-  interface ThinClusterMask {
-    minX: number;
-    minY: number;
-    maxX: number;
-    maxY: number;
-    pixels: number[];
-    widthSum: number;
-    widthCount: number;
-  }
-
-  const perCluster = new Map<number, ThinClusterMask>();
   const minContrastDist = 86 - sensNorm * 42; // 86 @ 0%, ~61 @ 60%, 44 @ 100%
   const minContrastSq = minContrastDist * minContrastDist;
   const maxThinWidthPx = (1.5 + sensNorm * 0.72) * scaleFactor;
@@ -499,6 +688,18 @@ export function extractThinDetailStrokes(
     detailThreshold1x * (2.5 + sensNorm * 1.1) * scaleFactor * scaleFactor,
     28 * scaleFactor * scaleFactor
   );
+
+  /* TASK 016: параметры классификации цепочек (масштабируются scaleFactor). */
+  const minRawFragmentLength = Math.max(2.0, 2.0 * scaleFactor);
+  const minStrokeLength = Math.max(4.5, (8.5 - sensNorm * 2.5) * scaleFactor);
+  const bridgeGap = Math.max(1.0, (3.2 + sensNorm * 2.4) * scaleFactor);
+  const longLineLength = 15 * scaleFactor;
+  const textureDensityThreshold = 1.0;
+  const maxSmoothTurn = 2.0; // rad (~115°): допускает плавные кривые и изломы, режет зигзаг
+  const resampleStep = Math.max(1.5, 2.0 * scaleFactor);
+
+  const components: CandidateComponent[] = [];
+  const componentsByLabel = new Map<number, number[]>();
 
   for (let start = 0; start < total; start++) {
     if (visited[start]) continue;
@@ -586,128 +787,244 @@ export function extractThinDetailStrokes(
 
     if (!isThinElongated) continue;
 
-    let entry = perCluster.get(label);
-    if (!entry) {
-      entry = {
-        minX,
-        minY,
-        maxX,
-        maxY,
-        pixels: [],
-        widthSum: 0,
-        widthCount: 0,
-      };
-      perCluster.set(label, entry);
+    const compIdx = components.length;
+    components.push({
+      label,
+      minX,
+      minY,
+      maxX,
+      maxY,
+      area,
+      span,
+      estWidth,
+      maxContrastSq,
+      pixels: compIndices.slice(),
+    });
+    let list = componentsByLabel.get(label);
+    if (!list) {
+      list = [];
+      componentsByLabel.set(label, list);
     }
-    entry.minX = Math.min(entry.minX, minX);
-    entry.minY = Math.min(entry.minY, minY);
-    entry.maxX = Math.max(entry.maxX, maxX);
-    entry.maxY = Math.max(entry.maxY, maxY);
-    entry.widthSum += estWidth;
-    entry.widthCount += 1;
-    for (let k = 0; k < compIndices.length; k++) {
-      entry.pixels.push(compIndices[k]);
-    }
+    list.push(compIdx);
   }
 
+  if (statsOut) statsOut.candidates = components.length;
+  if (components.length === 0) {
+    return { cleanedLabels: outLabels, strokes: [] };
+  }
+
+  /* Пространственная плотность кандидатов — оценка текстурности окружения. */
+  const densityCell = 6 * scaleFactor;
+  const densityW = Math.max(1, Math.ceil(width / densityCell));
+  const densityH = Math.max(1, Math.ceil(height / densityCell));
+  const densityGrid = new Int32Array(densityW * densityH);
+  for (const comp of components) {
+    const cx = Math.min(
+      densityW - 1,
+      Math.max(0, Math.floor((comp.minX + comp.maxX) / 2 / densityCell))
+    );
+    const cy = Math.min(
+      densityH - 1,
+      Math.max(0, Math.floor((comp.minY + comp.maxY) / 2 / densityCell))
+    );
+    densityGrid[cy * densityW + cx]++;
+  }
+  const sampleDensity = (x: number, y: number): number => {
+    const cx = Math.min(densityW - 1, Math.max(0, Math.floor(x / densityCell)));
+    const cy = Math.min(densityH - 1, Math.max(0, Math.floor(y / densityCell)));
+    let count = 0;
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        const nx = cx + dx;
+        const ny = cy + dy;
+        if (nx >= 0 && nx < densityW && ny >= 0 && ny < densityH) {
+          count += densityGrid[ny * densityW + nx];
+        }
+      }
+    }
+    return count;
+  };
+  const chainTextureDensity = (chain: Point2D[]): number => {
+    if (chain.length === 0) return 0;
+    let sum = 0;
+    let count = 0;
+    for (let i = 0; i < chain.length; i += 2) {
+      sum += Math.max(0, sampleDensity(chain[i].x, chain[i].y) - 1);
+      count++;
+    }
+    return count > 0 ? sum / count : 0;
+  };
+
+  /* Фаза скелетизации: каждый кандидат обрабатывается в своём bbox + padding. */
+  const pointOwner = new Map<Point2D, number>();
+  const rawChainsByLabel = new Map<number, Point2D[][]>();
+  const skeletonStart = statsOut ? performance.now() : 0;
+  for (let ci = 0; ci < components.length; ci++) {
+    const comp = components[ci];
+    const pad = 2;
+    const x0 = Math.max(0, comp.minX - pad);
+    const y0 = Math.max(0, comp.minY - pad);
+    const x1 = Math.min(width - 1, comp.maxX + pad);
+    const y1 = Math.min(height - 1, comp.maxY + pad);
+    const bw = x1 - x0 + 1;
+    const bh = y1 - y0 + 1;
+    const localMask = new Uint8Array(bw * bh);
+    for (let k = 0; k < comp.pixels.length; k++) {
+      const idx = comp.pixels[k];
+      const px = idx % width;
+      const py = (idx - px) / width;
+      localMask[(py - y0) * bw + (px - x0)] = 1;
+    }
+    const skel = zhangSuenThin(localMask, bw, bh);
+    const chains = traceSkeletonPolylines(skel, bw, bh, x0, y0);
+    let labelChains = rawChainsByLabel.get(comp.label);
+    for (const chain of chains) {
+      const len = polylineLength(chain);
+      if (chain.length < 2 || len < minRawFragmentLength) continue;
+      if (!labelChains) {
+        labelChains = [];
+        rawChainsByLabel.set(comp.label, labelChains);
+      }
+      for (const p of chain) pointOwner.set(p, ci);
+      labelChains.push(chain);
+      if (statsOut) statsOut.rawChains++;
+    }
+  }
+  if (statsOut) statsOut.skeletonMs = performance.now() - skeletonStart;
+
+  /* Фаза bridging + классификации. Метки ещё не изменены (side-contrast
+     считается по исходным соседям). */
   const strokes: ExtractedThinStroke[] = [];
+  const acceptedComponents = new Set<number>();
   const strokeCurveOpts: CurveFitOptions = {
     ...curveOptions,
     curveMode: curveOptions.curveMode === 'poly' ? 'poly' : 'smooth',
     smoothing: Math.max(65, curveOptions.smoothing),
   };
 
-  for (const [clusterIdx, entry] of perCluster.entries()) {
-    const pad = 2;
-    const x0 = Math.max(0, entry.minX - pad);
-    const y0 = Math.max(0, entry.minY - pad);
-    const x1 = Math.min(width - 1, entry.maxX + pad);
-    const y1 = Math.min(height - 1, entry.maxY + pad);
-    const bw = x1 - x0 + 1;
-    const bh = y1 - y0 + 1;
+  for (const [label, compList] of componentsByLabel.entries()) {
+    const rawChains = rawChainsByLabel.get(label);
+    if (!rawChains || rawChains.length === 0) continue;
 
-    const localMask = new Uint8Array(bw * bh);
-    for (let k = 0; k < entry.pixels.length; k++) {
-      const idx = entry.pixels[k];
-      const px = idx % width;
-      const py = (idx - px) / width;
-      localMask[(py - y0) * bw + (px - x0)] = 1;
+    const bridgeStart = statsOut ? performance.now() : 0;
+    const bridged = bridgeNearbyPolylines(rawChains, bridgeGap);
+    if (statsOut) {
+      statsOut.bridgingMs += performance.now() - bridgeStart;
+      statsOut.bridgedChains += bridged.length;
     }
 
-    const skel = zhangSuenThin(localMask, bw, bh);
-    const rawChains = traceSkeletonPolylines(skel, bw, bh, x0, y0);
-    const bridgeGap = (3.2 + sensNorm * 2.4) * scaleFactor;
-    const bridged = bridgeNearbyPolylines(rawChains, bridgeGap);
-
-    const avgWidth = entry.widthSum / Math.max(1, entry.widthCount);
-    const strokeWidthTracePx = Math.max(0.85 * scaleFactor, Math.min(2.2 * scaleFactor, avgWidth * 0.92));
-
-    let emittedAny = false;
     for (const chain of bridged) {
-      if (chain.length < 2) continue;
-      let len = 0;
-      for (let i = 1; i < chain.length; i++) {
-        len += Math.hypot(chain[i].x - chain[i - 1].x, chain[i].y - chain[i - 1].y);
+      const classifyStart = statsOut ? performance.now() : 0;
+      const len = polylineLength(chain);
+      let accepted = false;
+      let owners: Set<number> | null = null;
+      if (chain.length >= 2 && len >= minStrokeLength) {
+        const shape = computeChainShape(chain, resampleStep);
+        owners = new Set<number>();
+        for (const p of chain) {
+          const owner = pointOwner.get(p);
+          if (owner !== undefined) owners.add(owner);
+        }
+        if (owners.size > 0 && shape.maxTurn <= maxSmoothTurn) {
+          const contrastRatio = chainBothSideContrastRatio(
+            chain,
+            label,
+            outLabels,
+            width,
+            height,
+            paletteRgb,
+            minContrastSq,
+            scaleFactor
+          );
+          const density = chainTextureDensity(chain);
+          const inDenseTexture = density > textureDensityThreshold && len < longLineLength;
+          accepted = contrastRatio >= 0.5 && !inDenseTexture;
+        }
       }
-      if (len < Math.max(4.5, (7.0 - sensNorm * 2.5) * scaleFactor)) {
+      if (statsOut) statsOut.classificationMs += performance.now() - classifyStart;
+
+      if (!accepted || owners === null) {
+        if (statsOut) statsOut.rejectedChains++;
         continue;
       }
 
+      let widthSum = 0;
+      for (const owner of owners) widthSum += components[owner].estWidth;
+      const avgWidth = widthSum / owners.size;
+
+      const fitStart = statsOut ? performance.now() : 0;
       const anchors = fitOpenChainToBezierAnchors(chain, strokeCurveOpts);
+      if (statsOut) statsOut.fitMs += performance.now() - fitStart;
       if (anchors.length >= 2) {
+        const strokeWidthTracePx = Math.max(
+          0.85 * scaleFactor,
+          Math.min(2.2 * scaleFactor, avgWidth * 0.92)
+        );
         strokes.push({
-          clusterIdx,
+          clusterIdx: label,
           anchors,
           strokeWidthTracePx,
         });
-        emittedAny = true;
+        for (const owner of owners) acceptedComponents.add(owner);
+        if (statsOut) {
+          statsOut.emittedChains++;
+          statsOut.strokeLengths.push(Math.round(len * 100) / 100);
+          statsOut.strokeWidths.push(Math.round(strokeWidthTracePx * 100) / 100);
+        }
+      } else if (statsOut) {
+        statsOut.rejectedChains++;
       }
     }
+    // compList используется для порядка обхода; отдельные компоненты
+    // (включая отклонённые) сохраняются в outLabels без изменений.
+    void compList;
+  }
 
-    // Dissolve extracted thin filament pixels into adjacent fill colors so they don't also leave jagged blobs
-    if (emittedAny) {
-      const thinSet = new Set(entry.pixels);
-      for (let pass = 0; pass < 3; pass++) {
-        let changed = false;
-        for (const idx of entry.pixels) {
-          if (outLabels[idx] !== clusterIdx) continue;
-          const x = idx % width;
-          const y = (idx - x) / width;
-          const counts = new Map<number, number>();
-          const nbs = [
-            x > 0 ? idx - 1 : -1,
-            x + 1 < width ? idx + 1 : -1,
-            y > 0 ? idx - width : -1,
-            y + 1 < height ? idx + width : -1,
-          ];
-          for (const nIdx of nbs) {
-            if (nIdx < 0) continue;
-            if (thinSet.has(nIdx) && outLabels[nIdx] === clusterIdx) continue;
-            const nbL = outLabels[nIdx];
-            if (nbL >= 0 && nbL !== clusterIdx) {
-              counts.set(nbL, (counts.get(nbL) ?? 0) + 1);
-            }
-          }
-          let bestNb = -2;
-          let bestCnt = 0;
-          for (const [nbL, cnt] of counts.entries()) {
-            if (cnt > bestCnt) {
-              bestCnt = cnt;
-              bestNb = nbL;
-            }
-          }
-          if (bestNb >= 0) {
-            outLabels[idx] = bestNb;
-            changed = true;
+  /* Фаза растворения: только пиксели компонентов, давших принятые штрихи. */
+  for (const ci of acceptedComponents) {
+    const comp = components[ci];
+    const clusterIdx = comp.label;
+    const thinSet = new Set(comp.pixels);
+    for (let pass = 0; pass < 3; pass++) {
+      let changed = false;
+      for (const idx of comp.pixels) {
+        if (outLabels[idx] !== clusterIdx) continue;
+        const x = idx % width;
+        const y = (idx - x) / width;
+        const counts = new Map<number, number>();
+        const nbs = [
+          x > 0 ? idx - 1 : -1,
+          x + 1 < width ? idx + 1 : -1,
+          y > 0 ? idx - width : -1,
+          y + 1 < height ? idx + width : -1,
+        ];
+        for (const nIdx of nbs) {
+          if (nIdx < 0) continue;
+          if (thinSet.has(nIdx) && outLabels[nIdx] === clusterIdx) continue;
+          const nbL = outLabels[nIdx];
+          if (nbL >= 0 && nbL !== clusterIdx) {
+            counts.set(nbL, (counts.get(nbL) ?? 0) + 1);
           }
         }
-        if (!changed) break;
+        let bestNb = -2;
+        let bestCnt = 0;
+        for (const [nbL, cnt] of counts.entries()) {
+          if (cnt > bestCnt) {
+            bestCnt = cnt;
+            bestNb = nbL;
+          }
+        }
+        if (bestNb >= 0) {
+          outLabels[idx] = bestNb;
+          changed = true;
+        }
       }
-      // Any remaining isolated thin pixel surrounded purely by background becomes background
-      for (const idx of entry.pixels) {
-        if (outLabels[idx] === clusterIdx) {
-          outLabels[idx] = -1;
-        }
+      if (!changed) break;
+    }
+    // Any remaining isolated thin pixel surrounded purely by background becomes background
+    for (const idx of comp.pixels) {
+      if (outLabels[idx] === clusterIdx) {
+        outLabels[idx] = -1;
       }
     }
   }

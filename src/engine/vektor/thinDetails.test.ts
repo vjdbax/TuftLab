@@ -6,7 +6,12 @@
  * результатов на случайных и стрессовых входах.
  */
 import { describe, expect, it } from 'vitest';
-import { bridgeNearbyPolylines } from './thinDetails';
+import {
+  bridgeNearbyPolylines,
+  extractThinDetailStrokes,
+  type ThinDetailDiagnostics,
+} from './thinDetails';
+import type { CurveFitOptions } from './geometry';
 import type { Point2D } from './types';
 
 /* ------------------------------------------------------------------ */
@@ -408,5 +413,439 @@ describe('bridgeNearbyPolylines: эквивалентность старой р�
     expect(bridgeNearbyPolylines([a, b], 0)).toEqual([a, b]);
     expect(bridgeNearbyPolylines([a, b], -5)).toEqual([a, b]);
     expect(bridgeNearbyPolylines([a, b], 2.5)).toHaveLength(1);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/*  TASK 016 (D-1): дискриминация тонких деталей                      */
+/* ------------------------------------------------------------------ */
+
+const TF_SCALE = 2;
+/** 0 — фон, 1 — линия/точка, 2..5 — цвета фона/текстуры. */
+const TF_PALETTE = ['#FFFFFF', '#111111', '#D2A679', '#C8A060', '#8A7A60', '#6B4A2E'];
+const TF_CURVE_OPTS: CurveFitOptions = {
+  curveMode: 'auto',
+  smoothing: 60,
+  simplifyTolerance: 1,
+  cornerAngle: 55,
+  scaleFactor: TF_SCALE,
+};
+
+function makeLabelCanvas(w: number, h: number, bg = 0): Int16Array {
+  return new Int16Array(w * h).fill(bg);
+}
+
+function stampSquare(
+  labels: Int16Array,
+  w: number,
+  h: number,
+  cx: number,
+  cy: number,
+  thickness: number,
+  label: number
+): void {
+  const x0 = Math.round(cx - (thickness - 1) / 2);
+  const y0 = Math.round(cy - (thickness - 1) / 2);
+  for (let dy = 0; dy < thickness; dy++) {
+    for (let dx = 0; dx < thickness; dx++) {
+      const x = x0 + dx;
+      const y = y0 + dy;
+      if (x >= 0 && x < w && y >= 0 && y < h) labels[y * w + x] = label;
+    }
+  }
+}
+
+function drawLabelLine(
+  labels: Int16Array,
+  w: number,
+  h: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  thickness: number,
+  label: number
+): void {
+  const len = Math.hypot(x1 - x0, y1 - y0);
+  const steps = Math.max(1, Math.ceil(len * 2));
+  for (let k = 0; k <= steps; k++) {
+    const t = k / steps;
+    stampSquare(labels, w, h, x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, thickness, label);
+  }
+}
+
+function drawLabelArc(
+  labels: Int16Array,
+  w: number,
+  h: number,
+  cx: number,
+  cy: number,
+  r: number,
+  a0: number,
+  a1: number,
+  thickness: number,
+  label: number
+): void {
+  const half = thickness / 2;
+  const span = a1 - a0;
+  const inArc = (a: number): boolean => {
+    let v = a - a0;
+    while (v < 0) v += Math.PI * 2;
+    while (v >= Math.PI * 2) v -= Math.PI * 2;
+    return v <= span + 1e-9;
+  };
+  const x0 = Math.max(0, Math.floor(cx - r - half - 2));
+  const x1 = Math.min(w - 1, Math.ceil(cx + r + half + 2));
+  const y0 = Math.max(0, Math.floor(cy - r - half - 2));
+  const y1 = Math.min(h - 1, Math.ceil(cy + r + half + 2));
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      const dx = x - cx;
+      const dy = y - cy;
+      const d = Math.hypot(dx, dy);
+      if (Math.abs(d - r) <= half && inArc(Math.atan2(dy, dx))) {
+        labels[y * w + x] = label;
+      }
+    }
+  }
+}
+
+function drawQuadratic(
+  labels: Int16Array,
+  w: number,
+  h: number,
+  p0: Point2D,
+  p1: Point2D,
+  p2: Point2D,
+  thickness: number,
+  label: number
+): void {
+  for (let k = 0; k <= 120; k++) {
+    const t = k / 120;
+    const u = 1 - t;
+    const x = u * u * p0.x + 2 * u * t * p1.x + t * t * p2.x;
+    const y = u * u * p0.y + 2 * u * t * p1.y + t * t * p2.y;
+    stampSquare(labels, w, h, x, y, thickness, label);
+  }
+}
+
+function drawDisc(
+  labels: Int16Array,
+  w: number,
+  h: number,
+  cx: number,
+  cy: number,
+  r: number,
+  label: number
+): void {
+  const x0 = Math.max(0, Math.floor(cx - r - 1));
+  const x1 = Math.min(w - 1, Math.ceil(cx + r + 1));
+  const y0 = Math.max(0, Math.floor(cy - r - 1));
+  const y1 = Math.min(h - 1, Math.ceil(cy + r + 1));
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      const dx = x - cx;
+      const dy = y - cy;
+      if (dx * dx + dy * dy <= r * r) labels[y * w + x] = label;
+    }
+  }
+}
+
+function countLabel(labels: Int16Array, label: number): number {
+  let n = 0;
+  for (let i = 0; i < labels.length; i++) if (labels[i] === label) n++;
+  return n;
+}
+
+function makeStats(): ThinDetailDiagnostics {
+  return {
+    candidates: 0,
+    rawChains: 0,
+    bridgedChains: 0,
+    emittedChains: 0,
+    rejectedChains: 0,
+    strokeLengths: [],
+    strokeWidths: [],
+    skeletonMs: 0,
+    bridgingMs: 0,
+    classificationMs: 0,
+    fitMs: 0,
+  };
+}
+
+function runExtract(
+  labels: Int16Array,
+  w: number,
+  h: number,
+  stats?: ThinDetailDiagnostics
+): { cleanedLabels: Int16Array; strokes: ReturnType<typeof extractThinDetailStrokes>['strokes']; before: Int16Array } {
+  const before = labels.slice();
+  const result = extractThinDetailStrokes(
+    labels,
+    w,
+    h,
+    TF_PALETTE,
+    TF_SCALE,
+    12,
+    TF_CURVE_OPTS,
+    60,
+    stats
+  );
+  // Входной массив не мутируется (TASK 016).
+  expect(labels).toEqual(before);
+  return { ...result, before };
+}
+
+/** Изменения cleanedLabels допустимы только среди пикселей исходных меток из allowed. */
+function expectChangedOnlyFrom(
+  before: Int16Array,
+  after: Int16Array,
+  allowedLabels: number[]
+): void {
+  const allowed = new Set(allowedLabels);
+  for (let i = 0; i < before.length; i++) {
+    if (before[i] !== after[i]) {
+      expect(allowed.has(before[i])).toBe(true);
+    }
+  }
+}
+
+describe('TASK 016: дискриминация тонких деталей (извлечение штрихов)', () => {
+  it('1. Прямая тонкая линия — извлекается, пиксели линии растворяются', () => {
+    const w = 160;
+    const h = 120;
+    const labels = makeLabelCanvas(w, h, 0);
+    drawLabelLine(labels, w, h, 30, 60, 100, 60, 1, 1);
+    const before = labels.slice();
+    const stats = makeStats();
+    const { cleanedLabels, strokes } = runExtract(labels, w, h, stats);
+
+    expect(strokes.length).toBe(1);
+    expect(strokes[0].clusterIdx).toBe(1);
+    expect(strokes[0].anchors.length).toBeGreaterThanOrEqual(2);
+    expect(countLabel(cleanedLabels, 1)).toBe(0);
+    expectChangedOnlyFrom(before, cleanedLabels, [1]);
+    expect(stats.emittedChains).toBe(1);
+    expect(stats.rawChains).toBeGreaterThanOrEqual(1);
+    expect(stats.strokeLengths.length).toBe(1);
+    expect(stats.strokeLengths[0]).toBeGreaterThan(0);
+    expect(stats.strokeWidths.length).toBe(1);
+    expect(stats.strokeWidths[0]).toBeGreaterThan(0);
+  });
+
+  it('2. Изогнутая тонкая линия (плавная дуга) — сохраняется как штрих', () => {
+    const w = 160;
+    const h = 140;
+    const labels = makeLabelCanvas(w, h, 0);
+    drawLabelArc(labels, w, h, 80, 95, 18, Math.PI, Math.PI * 2, 2, 1);
+    const { cleanedLabels, strokes } = runExtract(labels, w, h);
+
+    expect(strokes.length).toBe(1);
+    expect(strokes[0].anchors.length).toBeGreaterThanOrEqual(2);
+    expect(countLabel(cleanedLabels, 1)).toBe(0);
+  });
+
+  it('3. Линия с переменной толщиной (1→2→3 px) — сохраняется', () => {
+    const w = 160;
+    const h = 120;
+    const labels = makeLabelCanvas(w, h, 0);
+    for (let x = 32; x <= 96; x++) {
+      const thickness = x < 48 ? 1 : x < 72 ? 2 : 3;
+      stampSquare(labels, w, h, x, 60, thickness, 1);
+    }
+    const { cleanedLabels, strokes } = runExtract(labels, w, h);
+
+    expect(strokes.length).toBe(1);
+    expect(strokes[0].anchors.length).toBeGreaterThanOrEqual(2);
+    expect(countLabel(cleanedLabels, 1)).toBe(0);
+  });
+
+  it('4. Линия с небольшим разрывом — фрагменты объединяются bridging', () => {
+    const w = 160;
+    const h = 100;
+    const labels = makeLabelCanvas(w, h, 0);
+    drawLabelLine(labels, w, h, 30, 50, 58, 50, 2, 1);
+    drawLabelLine(labels, w, h, 63, 50, 91, 50, 2, 1);
+    const stats = makeStats();
+    const { cleanedLabels, strokes } = runExtract(labels, w, h, stats);
+
+    expect(strokes.length).toBe(1);
+    expect(stats.rawChains).toBeGreaterThanOrEqual(2);
+    expect(countLabel(cleanedLabels, 1)).toBe(0);
+  });
+
+  it('5. Две близкие параллельные линии — не сливаются, оба штриха сохранены', () => {
+    const w = 160;
+    const h = 140;
+    const labels = makeLabelCanvas(w, h, 0);
+    drawLabelLine(labels, w, h, 35, 50, 110, 50, 1, 1);
+    drawLabelLine(labels, w, h, 35, 58, 110, 58, 1, 1);
+    const { cleanedLabels, strokes } = runExtract(labels, w, h);
+
+    expect(strokes.length).toBe(2);
+    expect(countLabel(cleanedLabels, 1)).toBe(0);
+  });
+
+  it('6. Пересекающиеся линии — сохраняются (не считаются шумом)', () => {
+    const w = 160;
+    const h = 160;
+    const labels = makeLabelCanvas(w, h, 0);
+    drawLabelLine(labels, w, h, 50, 80, 110, 80, 1, 1);
+    drawLabelLine(labels, w, h, 80, 50, 80, 110, 1, 1);
+    const { cleanedLabels, strokes } = runExtract(labels, w, h);
+
+    expect(strokes.length).toBeGreaterThanOrEqual(2);
+    expect(countLabel(cleanedLabels, 1)).toBe(0);
+  });
+
+  it('7. Текстурный шум (плотные короткие фрагменты) — ложных штрихов нет, метки сохранены', () => {
+    const w = 160;
+    const h = 160;
+    const labels = makeLabelCanvas(w, h, 0);
+    // Кластеры из трёх близких параллельных фрагментов длины 18 (< longLineLength=30),
+    // которые прошли бы предфильтр по длине/контрасту, но плотность окружения > 1.
+    for (let cy = 0; cy < 4; cy++) {
+      for (let cx = 0; cx < 4; cx++) {
+        const ox = 8 + cx * 38;
+        const oy = 8 + cy * 38;
+        drawLabelLine(labels, w, h, ox, oy, ox + 18, oy, 1, 1);
+        drawLabelLine(labels, w, h, ox, oy + 4, ox + 18, oy + 4, 1, 2);
+        drawLabelLine(labels, w, h, ox, oy + 8, ox + 18, oy + 8, 1, 3);
+      }
+    }
+    const before = labels.slice();
+    const stats = makeStats();
+    const { cleanedLabels, strokes } = runExtract(labels, w, h, stats);
+
+    expect(strokes.length).toBe(0);
+    expect(stats.rawChains).toBeGreaterThan(0);
+    expect(cleanedLabels).toEqual(before);
+  });
+
+  it('8. Набор мелких случайных фрагментов — не превращается в штрихи', () => {
+    const w = 160;
+    const h = 120;
+    const labels = makeLabelCanvas(w, h, 0);
+    const rnd = mulberry32(0x1608);
+    for (let gy = 0; gy < 8; gy++) {
+      for (let gx = 0; gx < 10; gx++) {
+        const ox = gx * 16 + 2 + Math.floor(rnd() * 8);
+        const oy = gy * 15 + 2 + Math.floor(rnd() * 7);
+        const label = 1 + (gx + gy) % 3;
+        const n = 1 + Math.floor(rnd() * 3);
+        for (let k = 0; k < n; k++) {
+          const px = ox + k * 2;
+          if (px < w && oy < h) labels[oy * w + px] = label;
+        }
+      }
+    }
+    const before = labels.slice();
+    const { cleanedLabels, strokes } = runExtract(labels, w, h);
+
+    expect(strokes.length).toBe(0);
+    expect(cleanedLabels).toEqual(before);
+  });
+
+  it('9. Веснушки и точечные элементы остаются заполненными деталями (не штрихи)', () => {
+    const w = 180;
+    const h = 140;
+    const labels = makeLabelCanvas(w, h, 2);
+    const radii = [1, 1.5, 2, 2.5, 3, 4];
+    let idx = 0;
+    for (let gy = 0; gy < 4; gy++) {
+      for (let gx = 0; gx < 5; gx++) {
+        const r = radii[idx % radii.length];
+        idx++;
+        drawDisc(labels, w, h, 18 + gx * 34, 18 + gy * 30, r, 1);
+      }
+    }
+    // Пара «веснушек» рядом (короткая не-линейная группа)
+    drawDisc(labels, w, h, 150, 125, 1.5, 1);
+    drawDisc(labels, w, h, 154, 125, 1.5, 1);
+    const before = labels.slice();
+    const { cleanedLabels, strokes } = runExtract(labels, w, h);
+
+    expect(strokes.length).toBe(0);
+    expect(cleanedLabels).toEqual(before);
+    expect(countLabel(cleanedLabels, 1)).toBe(countLabel(before, 1));
+  });
+
+  it('10. Усы: несколько плавных изогнутых линий сохраняются', () => {
+    const w = 240;
+    const h = 140;
+    const labels = makeLabelCanvas(w, h, 2);
+    drawLabelArc(labels, w, h, 50, 80, 15, -0.2 * Math.PI, 1.0 * Math.PI, 2, 1);
+    drawLabelArc(labels, w, h, 120, 80, 15, -0.2 * Math.PI, 1.0 * Math.PI, 2, 1);
+    drawLabelArc(labels, w, h, 190, 80, 15, -0.2 * Math.PI, 1.0 * Math.PI, 2, 1);
+    const { cleanedLabels, strokes } = runExtract(labels, w, h);
+
+    expect(strokes.length).toBe(3);
+    expect(strokes.every((s) => s.anchors.length >= 2)).toBe(true);
+    expect(countLabel(cleanedLabels, 1)).toBe(0);
+  });
+
+  it('11. Ресницы: короткие плавные изогнутые штрихи сохраняются', () => {
+    const w = 220;
+    const h = 100;
+    const labels = makeLabelCanvas(w, h, 2);
+    for (let i = 0; i < 6; i++) {
+      const bx = 25 + i * 30;
+      drawQuadratic(
+        labels,
+        w,
+        h,
+        { x: bx, y: 80 },
+        { x: bx - 4, y: 68 },
+        { x: bx + 2, y: 56 },
+        2,
+        1
+      );
+    }
+    const { cleanedLabels, strokes } = runExtract(labels, w, h);
+
+    expect(strokes.length).toBe(6);
+    expect(strokes.every((s) => s.anchors.length >= 2)).toBe(true);
+    expect(countLabel(cleanedLabels, 1)).toBe(0);
+  });
+
+  it('12. Настоящая длинная линия на текстурном фоне сохраняется, текстура — нет', () => {
+    const w = 180;
+    const h = 140;
+    const labels = makeLabelCanvas(w, h, 0);
+    // Плотная текстура: кластеры коротких (16 px) фрагментов разных цветов.
+    for (let cy = 0; cy < 3; cy++) {
+      for (let cx = 0; cx < 3; cx++) {
+        const ox = 10 + cx * 56;
+        const oy = 12 + cy * 44;
+        drawLabelLine(labels, w, h, ox, oy, ox + 16, oy, 1, 2);
+        drawLabelLine(labels, w, h, ox, oy + 4, ox + 16, oy + 4, 1, 3);
+        drawLabelLine(labels, w, h, ox, oy + 8, ox + 16, oy + 8, 1, 5);
+      }
+    }
+    // Длинная тонкая линия (131 px > longLineLength) поверх текстурированного фона.
+    drawLabelLine(labels, w, h, 20, 70, 150, 70, 1, 1);
+    const before = labels.slice();
+    const { cleanedLabels, strokes } = runExtract(labels, w, h);
+
+    expect(strokes.length).toBe(1);
+    expect(strokes[0].clusterIdx).toBe(1);
+    expect(countLabel(cleanedLabels, 1)).toBe(0);
+    expectChangedOnlyFrom(before, cleanedLabels, [1]);
+    // Текстура других цветов не тронута.
+    expect(countLabel(cleanedLabels, 2)).toBe(countLabel(before, 2));
+    expect(countLabel(cleanedLabels, 3)).toBe(countLabel(before, 3));
+    expect(countLabel(cleanedLabels, 5)).toBe(countLabel(before, 5));
+  });
+
+  it('Детерминированность и отсутствие мутации входа', () => {
+    const w = 160;
+    const h = 120;
+    const labels = makeLabelCanvas(w, h, 0);
+    drawLabelLine(labels, w, h, 30, 60, 100, 60, 1, 1);
+    const snapshot = labels.slice();
+    const first = extractThinDetailStrokes(labels, w, h, TF_PALETTE, TF_SCALE, 12, TF_CURVE_OPTS, 60);
+    const second = extractThinDetailStrokes(labels, w, h, TF_PALETTE, TF_SCALE, 12, TF_CURVE_OPTS, 60);
+    expect(labels).toEqual(snapshot);
+    expect(first).toEqual(second);
   });
 });
