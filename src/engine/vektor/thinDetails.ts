@@ -604,6 +604,64 @@ function estimateLocalHalfWidth(
   return Math.min(maxR, minDist);
 }
 
+/**
+ * Устойчивое направление наружу от терминального конца принятой цепочки
+ * (TASK 016.4). Используется линейная аппроксимация (PCA) по окну из
+ * нескольких точек у конца, чтобы последний пиксельный сегмент скелета,
+ * «загнувшийся» в сторону ветви, не искажал касательную продолжения.
+ */
+function terminalOutwardDirection(
+  chain: Point2D[],
+  atStart: boolean,
+  windowPoints: number
+): { x: number; y: number } | null {
+  const n = chain.length;
+  if (n < 2) return null;
+  const k = Math.min(n, Math.max(4, windowPoints));
+  const points = atStart ? chain.slice(0, k) : chain.slice(n - k);
+  let mx = 0;
+  let my = 0;
+  for (const p of points) {
+    mx += p.x;
+    my += p.y;
+  }
+  mx /= points.length;
+  my /= points.length;
+  let covXX = 0;
+  let covXY = 0;
+  let covYY = 0;
+  for (const p of points) {
+    const dx = p.x - mx;
+    const dy = p.y - my;
+    covXX += dx * dx;
+    covXY += dx * dy;
+    covYY += dy * dy;
+  }
+  let dx = 0;
+  let dy = 0;
+  if (covXX + covYY > 1e-6) {
+    const angle = 0.5 * Math.atan2(2 * covXY, covXX - covYY);
+    dx = Math.cos(angle);
+    dy = Math.sin(angle);
+  }
+  const ep = atStart ? chain[0] : chain[n - 1];
+  const epPrev = atStart ? chain[1] : chain[n - 2];
+  // Ориентируем ось наружу (от внутренней части цепочки к терминальному концу).
+  const vx = ep.x - mx;
+  const vy = ep.y - my;
+  if (dx * vx + dy * vy < 0) {
+    dx = -dx;
+    dy = -dy;
+  }
+  if (Math.hypot(dx, dy) < 0.5) {
+    dx = ep.x - epPrev.x;
+    dy = ep.y - epPrev.y;
+  }
+  const len = Math.hypot(dx, dy);
+  if (len < 1e-6) return null;
+  return { x: dx / len, y: dy / len };
+}
+
 interface ChainShape {
   straightness: number;
   maxDeviationRatio: number;
@@ -1213,27 +1271,6 @@ export function extractThinDetailStrokes(
           width,
           height
         );
-        let outsideSupport = 0;
-        let maxAssignedAcceptedDist = 0;
-        for (let pi = 0; pi < comp.pixels.length; pi++) {
-          if (pixelNearestChain[pi] !== microId) continue;
-          if (pixelAcceptedDist[pi] > maxAssignedAcceptedDist) {
-            maxAssignedAcceptedDist = pixelAcceptedDist[pi];
-          }
-          if (pixelAcceptedDist[pi] > localHalfWidth + 0.5) outsideSupport++;
-        }
-        const tipExcess = maxTipDist - localHalfWidth;
-        const supportExcess = maxAssignedAcceptedDist - localHalfWidth;
-        // Направление микроветви относительно локальной касательной принятой
-        // линии: 1 — коллинеарно, 0 — перпендикулярно.
-        const vx = tipPoint.x - nearestAccPoint.x;
-        const vy = tipPoint.y - nearestAccPoint.y;
-        const vlen = Math.hypot(vx, vy);
-        const tlen = Math.hypot(nearestAccTx, nearestAccTy);
-        const continuationDot =
-          vlen > 1e-6 && tlen > 0.5
-            ? Math.abs((vx * nearestAccTx + vy * nearestAccTy) / (vlen * tlen))
-            : 0;
 
         /* TASK 016.3: геометрия точки присоединения. Продолжением линии может
            быть только микроветвь у терминального конца принятой цепочки, когда
@@ -1242,13 +1279,15 @@ export function extractThinDetailStrokes(
            «загибаться» в сторону ветви, поэтому одно только высокое сходство
            направлений (continuationDot) не должно удалять настоящую ветвь. */
         let endpointPoint: Point2D | null = null;
+        let endpointAtStart = false;
         if (nearestAccChain && nearestAccChain.length >= 2) {
           const e0 = nearestAccChain[0];
           const e1 = nearestAccChain[nearestAccChain.length - 1];
           const d0 = Math.hypot(nearestAccPoint.x - e0.x, nearestAccPoint.y - e0.y);
           const d1 = Math.hypot(nearestAccPoint.x - e1.x, nearestAccPoint.y - e1.y);
           if (Math.min(d0, d1) <= 0.75) {
-            endpointPoint = d0 <= d1 ? e0 : e1;
+            endpointAtStart = d0 <= d1;
+            endpointPoint = endpointAtStart ? e0 : e1;
           }
         }
         let otherAcceptedNearEndpoint = false;
@@ -1263,8 +1302,108 @@ export function extractThinDetailStrokes(
           otherAcceptedNearEndpoint =
             nearestOtherDist !== Infinity && nearestOtherDist <= junctionRadius;
         }
+        const tlen = Math.hypot(nearestAccTx, nearestAccTy);
+        let hasOutwardDir = false;
+        let outwardX = 0;
+        let outwardY = 0;
+        if (endpointPoint && nearestAccChain) {
+          const dir = terminalOutwardDirection(
+            nearestAccChain,
+            endpointAtStart,
+            Math.max(12, 10 * scaleFactor)
+          );
+          if (dir) {
+            hasOutwardDir = true;
+            outwardX = dir.x;
+            outwardY = dir.y;
+          } else if (tlen > 0.5) {
+            hasOutwardDir = true;
+            const sign = endpointAtStart ? -1 : 1;
+            outwardX = (sign * nearestAccTx) / tlen;
+            outwardY = (sign * nearestAccTy) / tlen;
+          }
+        }
+
+        let outsideSupport = 0;
+        let maxAssignedAcceptedDist = 0;
+        let assignedCount = 0;
+        let sumX = 0;
+        let sumY = 0;
+        let maxSupportForward = 0;
+        for (let pi = 0; pi < comp.pixels.length; pi++) {
+          if (pixelNearestChain[pi] !== microId) continue;
+          if (pixelAcceptedDist[pi] > maxAssignedAcceptedDist) {
+            maxAssignedAcceptedDist = pixelAcceptedDist[pi];
+          }
+          if (pixelAcceptedDist[pi] > localHalfWidth + 0.5) outsideSupport++;
+          if (endpointPoint && hasOutwardDir) {
+            const idx = comp.pixels[pi];
+            const px = (idx % width) + 0.5;
+            const py = Math.floor(idx / width) + 0.5;
+            assignedCount++;
+            sumX += px;
+            sumY += py;
+            const fwd =
+              (px - endpointPoint.x) * outwardX + (py - endpointPoint.y) * outwardY;
+            if (fwd > maxSupportForward) maxSupportForward = fwd;
+          }
+        }
+        let supportAngleDeg = 0;
+        if (assignedCount >= 3 && endpointPoint && hasOutwardDir) {
+          // Направление на центр облака пиксельной поддержки относительно
+          // устойчивого направления продолжения линии.
+          const cx = sumX / assignedCount - endpointPoint.x;
+          const cy = sumY / assignedCount - endpointPoint.y;
+          const clen = Math.hypot(cx, cy);
+          if (clen > 1e-6) {
+            const dot = Math.min(
+              1,
+              Math.abs((cx * outwardX + cy * outwardY) / clen)
+            );
+            supportAngleDeg = (Math.acos(dot) * 180) / Math.PI;
+          }
+        }
+        const tipExcess = maxTipDist - localHalfWidth;
+        const supportExcess = maxAssignedAcceptedDist - localHalfWidth;
+        // Направление микроветви относительно локальной касательной принятой
+        // линии: 1 — коллинеарно, 0 — перпендикулярно.
+        const vx = tipPoint.x - nearestAccPoint.x;
+        const vy = tipPoint.y - nearestAccPoint.y;
+        const vlen = Math.hypot(vx, vy);
+        const continuationDot =
+          vlen > 1e-6 && tlen > 0.5
+            ? Math.abs((vx * nearestAccTx + vy * nearestAccTy) / (vlen * tlen))
+            : 0;
         const terminalEndpointExtension = endpointPoint !== null && !otherAcceptedNearEndpoint;
-        const continuation = continuationDot >= 0.85 && terminalEndpointExtension;
+        const baseContinuation = continuationDot >= 0.85 && terminalEndpointExtension;
+
+        /* TASK 016.4: терминальное продолжение с высоким continuationDot не
+           удаляется автоматически, если геометрия и пиксельная поддержка
+           подтверждают самостоятельную острую ветвь: достаточно поддержки вне
+           полосы (>=4 px) и по выступу (>1 px), облако поддержки заметно
+           отклоняется от устойчивого направления продолжения (>=12°), а сама
+           принятая цепочка — существенно длиннее ответвления (>= 2.5× его
+           протяжённости и >= minStrokeLength). Это отделяет короткую ветвь от
+           терминального продолжения изогнутой линии/ресницы, скелет которых
+           распадается на короткие цепочки. Шумовые выступы не проходят порог
+           поддержки. */
+        let terminalBranchConfirmed = false;
+        if (
+          baseContinuation &&
+          endpointPoint &&
+          hasOutwardDir &&
+          nearestAccChain &&
+          outsideSupport >= 4 &&
+          assignedCount >= 4 &&
+          tipExcess > 1.0 &&
+          supportExcess > 1.0 &&
+          supportAngleDeg >= 12
+        ) {
+          const acceptedChainLength = polylineLength(nearestAccChain);
+          const requiredChainLength = Math.max(minStrokeLength, 2.5 * maxSupportForward);
+          if (acceptedChainLength >= requiredChainLength) terminalBranchConfirmed = true;
+        }
+        const continuation = baseContinuation && !terminalBranchConfirmed;
 
         /* Настоящая ветвь: не продолжение линии и есть пиксельная поддержка
            вне полосы принятой линии. Основной критерий TASK 016.2 — выступ

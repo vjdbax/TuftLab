@@ -1459,3 +1459,305 @@ describe('TASK 016.3: острые ветви, продолжения и шум'
     expectChangedOnlyFrom(before, cleanedLabels, [1]);
   });
 });
+
+/* ------------------------------------------------------------------ */
+/*  TASK 016.4: острые ветви на терминальном конце                    */
+/* ------------------------------------------------------------------ */
+
+describe('TASK 016.4: терминальные острые ветви vs продолжения', () => {
+  function labelAt(labels: Int16Array, w: number, x: number, y: number): number {
+    return labels[y * w + x];
+  }
+
+  function branchPixels(
+    labels: Int16Array,
+    mainOnly: Int16Array
+  ): number[] {
+    const result: number[] = [];
+    for (let i = 0; i < labels.length; i++) {
+      if (labels[i] === 1 && mainOnly[i] !== 1) result.push(i);
+    }
+    return result;
+  }
+
+  function keptCount(labels: Int16Array, pixels: number[]): number {
+    let kept = 0;
+    for (const idx of pixels) if (labels[idx] === 1) kept++;
+    return kept;
+  }
+
+  it('1. Настоящая ветвь 20° от терминального конца сохраняется', () => {
+    const w = 180;
+    const h = 120;
+    const labels = makeLabelCanvas(w, h, 0);
+    const mainOnly = makeLabelCanvas(w, h, 0);
+    drawLabelLine(mainOnly, w, h, 30, 65, 100, 65, 1, 1);
+    drawLabelLine(labels, w, h, 30, 65, 100, 65, 1, 1);
+    const rad = (20 * Math.PI) / 180;
+    drawLabelLine(
+      labels,
+      w,
+      h,
+      100,
+      65,
+      100 + Math.cos(rad) * 5,
+      65 - Math.sin(rad) * 5,
+      2,
+      1
+    );
+    const pixels = branchPixels(labels, mainOnly);
+    const before = labels.slice();
+    const stats = makeStats();
+    const { cleanedLabels, strokes } = runExtract(labels, w, h, stats);
+
+    expect(strokes.length).toBe(1);
+    expect(stats.candidates).toBe(1);
+    expect(stats.microChains).toBeGreaterThanOrEqual(1);
+    expect(stats.microGenuine).toBeGreaterThanOrEqual(1);
+    // Основная линия растворена
+    expect(labelAt(cleanedLabels, w, 40, 65)).toBe(0);
+    expect(labelAt(cleanedLabels, w, 90, 65)).toBe(0);
+    // Ветвь фактически сохранена в cleanedLabels (включая дальнюю часть)
+    const kept = keptCount(cleanedLabels, pixels);
+    expect(kept).toBeGreaterThanOrEqual(9);
+    expect(pixels.length - kept).toBeLessThanOrEqual(5);
+    expect(labelAt(cleanedLabels, w, 103, 63)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 104, 64)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 102, 65)).toBe(1);
+    expect(countLabel(cleanedLabels, 1)).toBeLessThanOrEqual(16);
+    expectChangedOnlyFrom(before, cleanedLabels, [1]);
+  });
+
+  it('2. Настоящая ветвь 30° от терминального конца сохраняется', () => {
+    const w = 180;
+    const h = 120;
+    const labels = makeLabelCanvas(w, h, 0);
+    const mainOnly = makeLabelCanvas(w, h, 0);
+    drawLabelLine(mainOnly, w, h, 30, 65, 100, 65, 1, 1);
+    drawLabelLine(labels, w, h, 30, 65, 100, 65, 1, 1);
+    const rad = (30 * Math.PI) / 180;
+    drawLabelLine(
+      labels,
+      w,
+      h,
+      100,
+      65,
+      100 + Math.cos(rad) * 6,
+      65 - Math.sin(rad) * 6,
+      2,
+      1
+    );
+    const pixels = branchPixels(labels, mainOnly);
+    const before = labels.slice();
+    const stats = makeStats();
+    const { cleanedLabels, strokes } = runExtract(labels, w, h, stats);
+
+    expect(strokes.length).toBe(1);
+    expect(stats.candidates).toBe(1);
+    expect(stats.microChains).toBeGreaterThanOrEqual(1);
+    expect(stats.microGenuine).toBeGreaterThanOrEqual(1);
+    expect(labelAt(cleanedLabels, w, 40, 65)).toBe(0);
+    expect(labelAt(cleanedLabels, w, 90, 65)).toBe(0);
+    const kept = keptCount(cleanedLabels, pixels);
+    expect(kept).toBeGreaterThanOrEqual(12);
+    expect(pixels.length - kept).toBeLessThanOrEqual(6);
+    expect(labelAt(cleanedLabels, w, 104, 62)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 105, 63)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 103, 64)).toBe(1);
+    expect(countLabel(cleanedLabels, 1)).toBeLessThanOrEqual(20);
+    expectChangedOnlyFrom(before, cleanedLabels, [1]);
+  });
+
+  it('3. Настоящая ветвь 45° от терминального конца сохраняется', () => {
+    const w = 180;
+    const h = 120;
+    const labels = makeLabelCanvas(w, h, 0);
+    const mainOnly = makeLabelCanvas(w, h, 0);
+    drawLabelLine(mainOnly, w, h, 30, 65, 100, 65, 1, 1);
+    drawLabelLine(labels, w, h, 30, 65, 100, 65, 1, 1);
+    const rad = (45 * Math.PI) / 180;
+    drawLabelLine(
+      labels,
+      w,
+      h,
+      100,
+      64,
+      100 + Math.cos(rad) * 4,
+      64 - Math.sin(rad) * 4,
+      2,
+      1
+    );
+    const pixels = branchPixels(labels, mainOnly);
+    const before = labels.slice();
+    const stats = makeStats();
+    const { cleanedLabels, strokes } = runExtract(labels, w, h, stats);
+
+    expect(strokes.length).toBe(1);
+    expect(stats.candidates).toBe(1);
+    expect(stats.microChains).toBeGreaterThanOrEqual(1);
+    expect(stats.microGenuine).toBeGreaterThanOrEqual(1);
+    expect(labelAt(cleanedLabels, w, 40, 65)).toBe(0);
+    expect(labelAt(cleanedLabels, w, 90, 65)).toBe(0);
+    const kept = keptCount(cleanedLabels, pixels);
+    expect(kept).toBe(pixels.length);
+    expect(labelAt(cleanedLabels, w, 103, 61)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 102, 62)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 101, 63)).toBe(1);
+    expect(countLabel(cleanedLabels, 1)).toBeLessThanOrEqual(14);
+    expectChangedOnlyFrom(before, cleanedLabels, [1]);
+  });
+
+  it('4. Коллинеарное продолжение от терминального конца растворяется', () => {
+    const w = 160;
+    const h = 100;
+    const labels = makeLabelCanvas(w, h, 0);
+    drawLabelLine(labels, w, h, 30, 50, 90, 50, 2, 1);
+    drawLabelLine(labels, w, h, 91, 50, 100, 50, 1, 1);
+    const before = labels.slice();
+    const stats = makeStats();
+    const { cleanedLabels, strokes } = runExtract(labels, w, h, stats);
+
+    expect(strokes.length).toBe(1);
+    expect(stats.candidates).toBe(1);
+    expect(stats.microGenuine).toBe(0);
+    expect(countLabel(cleanedLabels, 1)).toBe(0);
+    expectChangedOnlyFrom(before, cleanedLabels, [1]);
+  });
+
+  it('5. Слегка изогнутое продолжение от терминального конца растворяется', () => {
+    const w = 220;
+    const h = 120;
+    const labels = makeLabelCanvas(w, h, 0);
+    drawQuadratic(
+      labels,
+      w,
+      h,
+      { x: 30, y: 80 },
+      { x: 30, y: 68 },
+      { x: 26, y: 56 },
+      2,
+      1
+    );
+    const before = labels.slice();
+    const stats = makeStats();
+    const { cleanedLabels, strokes } = runExtract(labels, w, h, stats);
+
+    expect(strokes.length).toBe(1);
+    expect(stats.candidates).toBe(1);
+    expect(stats.microChains).toBeGreaterThanOrEqual(1);
+    // Продолжение кривой не должно превращаться в настоящую ветвь
+    expect(stats.microGenuine).toBe(0);
+    expect(countLabel(cleanedLabels, 1)).toBe(0);
+    expectChangedOnlyFrom(before, cleanedLabels, [1]);
+  });
+
+  it('6. Настоящая ветвь 20° с выраженной пиксельной поддержкой сохраняется', () => {
+    const w = 180;
+    const h = 130;
+    const labels = makeLabelCanvas(w, h, 0);
+    const mainOnly = makeLabelCanvas(w, h, 0);
+    drawLabelLine(mainOnly, w, h, 30, 85, 100, 85, 1, 1);
+    drawLabelLine(labels, w, h, 30, 85, 100, 85, 1, 1);
+    const rad = (20 * Math.PI) / 180;
+    drawLabelLine(
+      labels,
+      w,
+      h,
+      100,
+      85,
+      100 + Math.cos(rad) * 10,
+      85 + Math.sin(rad) * 10,
+      2,
+      1
+    );
+    const pixels = branchPixels(labels, mainOnly);
+    const before = labels.slice();
+    const stats = makeStats();
+    const { cleanedLabels, strokes } = runExtract(labels, w, h, stats);
+
+    expect(strokes.length).toBe(1);
+    expect(stats.candidates).toBe(1);
+    expect(stats.microChains).toBeGreaterThanOrEqual(1);
+    expect(stats.microGenuine).toBeGreaterThanOrEqual(1);
+    expect(labelAt(cleanedLabels, w, 40, 85)).toBe(0);
+    expect(labelAt(cleanedLabels, w, 90, 85)).toBe(0);
+    const kept = keptCount(cleanedLabels, pixels);
+    expect(kept).toBeGreaterThanOrEqual(14);
+    expect(pixels.length - kept).toBeLessThanOrEqual(12);
+    expect(labelAt(cleanedLabels, w, 108, 88)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 108, 89)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 110, 89)).toBe(1);
+    expect(countLabel(cleanedLabels, 1)).toBeLessThanOrEqual(24);
+    expectChangedOnlyFrom(before, cleanedLabels, [1]);
+  });
+
+  it('7. Шумовой выступ 20–30° от терминального конца не становится ветвью', () => {
+    const w = 180;
+    const h = 120;
+    const labels = makeLabelCanvas(w, h, 0);
+    drawLabelLine(labels, w, h, 30, 65, 100, 65, 1, 1);
+    const rad = (30 * Math.PI) / 180;
+    drawLabelLine(
+      labels,
+      w,
+      h,
+      100,
+      65,
+      100 + Math.cos(rad) * 3,
+      65 - Math.sin(rad) * 3,
+      1,
+      1
+    );
+    const before = labels.slice();
+    const stats = makeStats();
+    const { cleanedLabels, strokes } = runExtract(labels, w, h, stats);
+
+    expect(strokes.length).toBe(1);
+    expect(stats.candidates).toBe(1);
+    // Шумовой выступ не должен автоматически стать настоящей ветвью
+    expect(stats.microGenuine).toBe(0);
+    expect(countLabel(cleanedLabels, 1)).toBe(0);
+    expectChangedOnlyFrom(before, cleanedLabels, [1]);
+  });
+
+  it('8. Настоящая ветвь на внутреннем узле: прежнее поведение сохраняется', () => {
+    const w = 180;
+    const h = 120;
+    const labels = makeLabelCanvas(w, h, 0);
+    const mainOnly = makeLabelCanvas(w, h, 0);
+    drawLabelLine(mainOnly, w, h, 30, 65, 140, 65, 1, 1);
+    drawLabelLine(labels, w, h, 30, 65, 140, 65, 1, 1);
+    const rad = (30 * Math.PI) / 180;
+    drawLabelLine(
+      labels,
+      w,
+      h,
+      80,
+      65,
+      80 + Math.cos(rad) * 8,
+      65 + Math.sin(rad) * 8,
+      2,
+      1
+    );
+    const pixels = branchPixels(labels, mainOnly);
+    const before = labels.slice();
+    const stats = makeStats();
+    const { cleanedLabels, strokes } = runExtract(labels, w, h, stats);
+
+    expect(strokes.length).toBe(1);
+    expect(stats.candidates).toBe(1);
+    expect(stats.microChains).toBeGreaterThanOrEqual(1);
+    expect(stats.microGenuine).toBeGreaterThanOrEqual(1);
+    expect(labelAt(cleanedLabels, w, 40, 65)).toBe(0);
+    expect(labelAt(cleanedLabels, w, 130, 65)).toBe(0);
+    const kept = keptCount(cleanedLabels, pixels);
+    expect(kept).toBeGreaterThanOrEqual(12);
+    expect(pixels.length - kept).toBeLessThanOrEqual(7);
+    expect(labelAt(cleanedLabels, w, 84, 66)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 86, 68)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 86, 70)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 87, 70)).toBe(1);
+    expect(countLabel(cleanedLabels, 1)).toBeLessThanOrEqual(18);
+    expectChangedOnlyFrom(before, cleanedLabels, [1]);
+  });
+});
