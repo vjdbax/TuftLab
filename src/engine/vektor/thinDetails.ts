@@ -486,6 +486,43 @@ function polylineLength(points: Point2D[]): number {
   return len;
 }
 
+/** Расстояние от точки до отрезка ab (px). */
+function pointToSegmentDistance(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number
+): number {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const len2 = dx * dx + dy * dy;
+  if (len2 <= 1e-12) return Math.hypot(px - ax, py - ay);
+  let t = ((px - ax) * dx + (py - ay) * dy) / len2;
+  t = Math.max(0, Math.min(1, t));
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+}
+
+/** Расстояние от точки до ломаной (минимальное по его сегментам). */
+function pointToPolylineDistance(px: number, py: number, chain: Point2D[]): number {
+  if (chain.length === 0) return Infinity;
+  if (chain.length === 1) return Math.hypot(px - chain[0].x, py - chain[0].y);
+  let min = Infinity;
+  for (let i = 1; i < chain.length; i++) {
+    const d = pointToSegmentDistance(
+      px,
+      py,
+      chain[i - 1].x,
+      chain[i - 1].y,
+      chain[i].x,
+      chain[i].y
+    );
+    if (d < min) min = d;
+  }
+  return min;
+}
+
 interface ChainShape {
   straightness: number;
   maxDeviationRatio: number;
@@ -857,6 +894,11 @@ export function extractThinDetailStrokes(
 
   /* Фаза скелетизации: каждый кандидат обрабатывается в своём bbox + padding. */
   const pointOwner = new Map<Point2D, number>();
+  const pointChainId = new Map<Point2D, number>();
+  const rawChainRecords: Point2D[][] = [];
+  const rawChainOwner: number[] = [];
+  const rawChainLengths: number[] = [];
+  const componentRawChains: number[][] = Array.from({ length: components.length }, () => []);
   const rawChainsByLabel = new Map<number, Point2D[][]>();
   const skeletonStart = statsOut ? performance.now() : 0;
   for (let ci = 0; ci < components.length; ci++) {
@@ -879,13 +921,24 @@ export function extractThinDetailStrokes(
     const chains = traceSkeletonPolylines(skel, bw, bh, x0, y0);
     let labelChains = rawChainsByLabel.get(comp.label);
     for (const chain of chains) {
+      if (chain.length < 2) continue;
       const len = polylineLength(chain);
-      if (chain.length < 2 || len < minRawFragmentLength) continue;
+      const chainId = rawChainRecords.length;
+      rawChainRecords.push(chain);
+      rawChainOwner.push(ci);
+      rawChainLengths.push(len);
+      componentRawChains[ci].push(chainId);
+      for (const p of chain) {
+        pointOwner.set(p, ci);
+        pointChainId.set(p, chainId);
+      }
+      // Короткие raw-фрагменты сохраняются в records для сопоставления
+      // пикселей при растворении, но не участвуют в bridging/классификации.
+      if (len < minRawFragmentLength) continue;
       if (!labelChains) {
         labelChains = [];
         rawChainsByLabel.set(comp.label, labelChains);
       }
-      for (const p of chain) pointOwner.set(p, ci);
       labelChains.push(chain);
       if (statsOut) statsOut.rawChains++;
     }
@@ -895,7 +948,7 @@ export function extractThinDetailStrokes(
   /* Фаза bridging + классификации. Метки ещё не изменены (side-contrast
      считается по исходным соседям). */
   const strokes: ExtractedThinStroke[] = [];
-  const acceptedComponents = new Set<number>();
+  const acceptedRawChainIds = new Set<number>();
   const strokeCurveOpts: CurveFitOptions = {
     ...curveOptions,
     curveMode: curveOptions.curveMode === 'poly' ? 'poly' : 'smooth',
@@ -965,7 +1018,10 @@ export function extractThinDetailStrokes(
           anchors,
           strokeWidthTracePx,
         });
-        for (const owner of owners) acceptedComponents.add(owner);
+        for (const p of chain) {
+          const chainId = pointChainId.get(p);
+          if (chainId !== undefined) acceptedRawChainIds.add(chainId);
+        }
         if (statsOut) {
           statsOut.emittedChains++;
           statsOut.strokeLengths.push(Math.round(len * 100) / 100);
@@ -980,14 +1036,60 @@ export function extractThinDetailStrokes(
     void compList;
   }
 
-  /* Фаза растворения: только пиксели компонентов, давших принятые штрихи. */
+  /* Фаза растворения (TASK 016.1): удаляются только пиксели, относящиеся к
+     принятым raw-цепочкам. В связном компоненте с принятыми и отклонёнными
+     ветвями пиксель относится к ближайшей скелетной цепочке; при близости к
+     отклонённой ветви (в пределах tie margin) пиксель сохраняется. */
+  const acceptedComponents = new Set<number>();
+  for (const chainId of acceptedRawChainIds) acceptedComponents.add(rawChainOwner[chainId]);
+  const DISSOLVE_TIE_MARGIN_PX = 0.1;
   for (const ci of acceptedComponents) {
     const comp = components[ci];
     const clusterIdx = comp.label;
-    const thinSet = new Set(comp.pixels);
+    const chainIds = componentRawChains[ci] ?? [];
+    const acceptedChains: Point2D[][] = [];
+    const rejectedChains: Point2D[][] = [];
+    for (const chainId of chainIds) {
+      if (acceptedRawChainIds.has(chainId)) {
+        acceptedChains.push(rawChainRecords[chainId]);
+      } else if (rawChainLengths[chainId] >= minRawFragmentLength) {
+        // Микроветви скелета (< minRawFragmentLength) — артефакты утолщения,
+        // а не самостоятельные отвергнутые ветви; они не защищают пиксели
+        // принятого штриха от растворения.
+        rejectedChains.push(rawChainRecords[chainId]);
+      }
+    }
+    if (acceptedChains.length === 0) continue;
+
+    let pixelsToDissolve: number[];
+    if (rejectedChains.length === 0) {
+      pixelsToDissolve = comp.pixels;
+    } else {
+      pixelsToDissolve = [];
+      for (const idx of comp.pixels) {
+        const px = (idx % width) + 0.5;
+        const py = Math.floor(idx / width) + 0.5;
+        let bestAccepted = Infinity;
+        for (const chain of acceptedChains) {
+          const d = pointToPolylineDistance(px, py, chain);
+          if (d < bestAccepted) bestAccepted = d;
+        }
+        let bestRejected = Infinity;
+        for (const chain of rejectedChains) {
+          const d = pointToPolylineDistance(px, py, chain);
+          if (d < bestRejected) bestRejected = d;
+        }
+        if (bestAccepted + DISSOLVE_TIE_MARGIN_PX < bestRejected) {
+          pixelsToDissolve.push(idx);
+        }
+      }
+    }
+    if (pixelsToDissolve.length === 0) continue;
+
+    const thinSet = new Set(pixelsToDissolve);
     for (let pass = 0; pass < 3; pass++) {
       let changed = false;
-      for (const idx of comp.pixels) {
+      for (const idx of pixelsToDissolve) {
         if (outLabels[idx] !== clusterIdx) continue;
         const x = idx % width;
         const y = (idx - x) / width;
@@ -1021,8 +1123,8 @@ export function extractThinDetailStrokes(
       }
       if (!changed) break;
     }
-    // Any remaining isolated thin pixel surrounded purely by background becomes background
-    for (const idx of comp.pixels) {
+    // Any remaining isolated accepted thin pixel surrounded purely by background becomes background
+    for (const idx of pixelsToDissolve) {
       if (outLabels[idx] === clusterIdx) {
         outLabels[idx] = -1;
       }

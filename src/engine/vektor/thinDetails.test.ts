@@ -849,3 +849,144 @@ describe('TASK 016: дискриминация тонких деталей (из
     expect(first).toEqual(second);
   });
 });
+
+/* ------------------------------------------------------------------ */
+/*  TASK 016.1: сохранение отклонённых ветвей при растворении         */
+/* ------------------------------------------------------------------ */
+
+describe('TASK 016.1: сохранение отклонённых ветвей thin-detail компонентов', () => {
+  function labelAt(labels: Int16Array, w: number, x: number, y: number): number {
+    return labels[y * w + x];
+  }
+
+  it('1. Длинная линия с короткой боковой ветвью одного цвета: ветвь сохраняется', () => {
+    const w = 180;
+    const h = 120;
+    const labels = makeLabelCanvas(w, h, 0);
+    // Длинная горизонтальная линия (30..140, y=60)
+    drawLabelLine(labels, w, h, 30, 60, 140, 60, 1, 1);
+    // Короткая боковая ветвь вниз (y=61..67) в той же связной компоненте
+    drawLabelLine(labels, w, h, 80, 61, 80, 67, 1, 1);
+    const before = labels.slice();
+    const stats = makeStats();
+    const { cleanedLabels, strokes } = runExtract(labels, w, h, stats);
+
+    expect(strokes.length).toBeGreaterThanOrEqual(1);
+    expect(stats.candidates).toBe(1); // один связный компонент
+    // Основная линия растворена (вдали от узла ветвления)
+    expect(labelAt(cleanedLabels, w, 40, 60)).toBe(0);
+    expect(labelAt(cleanedLabels, w, 130, 60)).toBe(0);
+    // Отклонённая короткая ветвь сохранена в заливке
+    expect(labelAt(cleanedLabels, w, 80, 63)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 80, 66)).toBe(1);
+    expectChangedOnlyFrom(before, cleanedLabels, [1]);
+    // Никакой мутации входа и грубая заливка принятой линии не осталась
+    expect(countLabel(cleanedLabels, 1)).toBeLessThan(countLabel(before, 1));
+    expect(countLabel(cleanedLabels, 1)).toBeLessThanOrEqual(12);
+  });
+
+  it('2. Длинная линия с несколькими шумовыми ответвлениями: ветви сохраняются', () => {
+    const w = 190;
+    const h = 120;
+    const labels = makeLabelCanvas(w, h, 0);
+    drawLabelLine(labels, w, h, 25, 60, 155, 60, 1, 1);
+    // Три коротких шумовых ответвления в той же компоненте (длина 6 px < minStrokeLength)
+    drawLabelLine(labels, w, h, 50, 61, 50, 66, 1, 1);
+    drawLabelLine(labels, w, h, 95, 61, 95, 66, 1, 1);
+    drawLabelLine(labels, w, h, 140, 61, 140, 66, 1, 1);
+    const before = labels.slice();
+    const stats = makeStats();
+    const { cleanedLabels, strokes } = runExtract(labels, w, h, stats);
+
+    expect(strokes.length).toBeGreaterThanOrEqual(1);
+    expect(stats.candidates).toBe(1);
+    // Основная линия растворена
+    expect(labelAt(cleanedLabels, w, 35, 60)).toBe(0);
+    expect(labelAt(cleanedLabels, w, 75, 60)).toBe(0);
+    expect(labelAt(cleanedLabels, w, 120, 60)).toBe(0);
+    // Все три ответвления остаются в заливке
+    expect(labelAt(cleanedLabels, w, 50, 63)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 95, 63)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 140, 63)).toBe(1);
+    expectChangedOnlyFrom(before, cleanedLabels, [1]);
+    // 18 пикселей трёх ответвлений + небольшой остаток у узлов ветвления (tie margin)
+    expect(countLabel(cleanedLabels, 1)).toBeLessThanOrEqual(24);
+  });
+
+  it('3. Пересекающиеся настоящие линии одного цвета извлекаются, заливка не остаётся', () => {
+    const w = 160;
+    const h = 160;
+    const labels = makeLabelCanvas(w, h, 0);
+    drawLabelLine(labels, w, h, 50, 80, 110, 80, 1, 1);
+    drawLabelLine(labels, w, h, 80, 50, 80, 110, 1, 1);
+    const before = labels.slice();
+    const stats = makeStats();
+    const { cleanedLabels, strokes } = runExtract(labels, w, h, stats);
+
+    expect(strokes.length).toBeGreaterThanOrEqual(2);
+    expect(stats.candidates).toBe(1);
+    // Все пиксели пересекающегося компонента растворены (нет грубой заливки)
+    expect(countLabel(cleanedLabels, 1)).toBe(0);
+    expectChangedOnlyFrom(before, cleanedLabels, [1]);
+    // Штрихи покрывают обе оси (горизонтальную и вертикальную)
+    const xs: number[] = [];
+    const ys: number[] = [];
+    for (const s of strokes) {
+      for (const a of s.anchors) {
+        xs.push(a.x);
+        ys.push(a.y);
+      }
+    }
+    expect(Math.min(...xs)).toBeLessThanOrEqual(55);
+    expect(Math.max(...xs)).toBeGreaterThanOrEqual(105);
+    expect(Math.min(...ys)).toBeLessThanOrEqual(55);
+    expect(Math.max(...ys)).toBeGreaterThanOrEqual(105);
+  });
+
+  it('4. Принятая линия рядом с отклонённым фрагментом через пиксельный мост', () => {
+    const w = 180;
+    const h = 120;
+    const labels = makeLabelCanvas(w, h, 0);
+    // Длинная линия y=50, x=25..110
+    drawLabelLine(labels, w, h, 25, 50, 110, 50, 1, 1);
+    // Пиксельный мост вниз от конца линии (x=110, y=51..54)
+    drawLabelLine(labels, w, h, 110, 51, 110, 54, 1, 1);
+    // Отклонённый цветовой фрагмент (короткая полоса 12×2, x=102..113, y=55..56),
+    // соединённый с линией мостом (одна связная компонента).
+    for (let y = 55; y <= 56; y++) {
+      for (let x = 102; x <= 113; x++) labels[y * w + x] = 1;
+    }
+    const before = labels.slice();
+    const stats = makeStats();
+    const { cleanedLabels, strokes } = runExtract(labels, w, h, stats);
+
+    expect(strokes.length).toBeGreaterThanOrEqual(1);
+    expect(stats.candidates).toBe(1);
+    // Принятая линия растворена
+    expect(labelAt(cleanedLabels, w, 30, 50)).toBe(0);
+    expect(labelAt(cleanedLabels, w, 90, 50)).toBe(0);
+    // Отклонённый фрагмент сохранён (не исчез вместе с линией)
+    expect(labelAt(cleanedLabels, w, 105, 55)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 110, 56)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 112, 55)).toBe(1);
+    expectChangedOnlyFrom(before, cleanedLabels, [1]);
+    // Грубая заливка основной линии не осталась
+    expect(countLabel(cleanedLabels, 1)).toBeLessThan(countLabel(before, 1));
+  });
+
+  it('5. Компонент, в котором все цепочки отклонены: cleanedLabels равен входу', () => {
+    const w = 160;
+    const h = 100;
+    const labels = makeLabelCanvas(w, h, 0);
+    // Кандидат проходит предфильтр (span²/area, контраст), но длина < minStrokeLength=14
+    drawLabelLine(labels, w, h, 50, 50, 61, 50, 1, 1);
+    const before = labels.slice();
+    const stats = makeStats();
+    const { cleanedLabels, strokes } = runExtract(labels, w, h, stats);
+
+    expect(strokes.length).toBe(0);
+    expect(stats.candidates).toBe(1);
+    expect(stats.rejectedChains).toBeGreaterThanOrEqual(1);
+    expect(cleanedLabels).toEqual(before);
+  });
+});
