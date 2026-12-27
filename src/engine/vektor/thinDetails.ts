@@ -1181,14 +1181,17 @@ export function extractThinDetailStrokes(
         let nearestAccTy = 0;
         let maxTipDist = 0;
         let tipPoint = { x: micro[0].x, y: micro[0].y };
+        let nearestAccChain: Point2D[] | null = null;
         for (const p of micro) {
           let pointBest = Infinity;
           let pointNearest = { x: p.x, y: p.y, tx: 0, ty: 0 };
+          let pointChain: Point2D[] | null = null;
           for (const acc of acceptedChains) {
             const near = nearestPointOnPolyline(p.x, p.y, acc);
             if (near.dist < pointBest) {
               pointBest = near.dist;
               pointNearest = near;
+              pointChain = acc;
             }
           }
           if (pointBest < bestMicroDist) {
@@ -1196,6 +1199,7 @@ export function extractThinDetailStrokes(
             nearestAccPoint = { x: pointNearest.x, y: pointNearest.y };
             nearestAccTx = pointNearest.tx;
             nearestAccTy = pointNearest.ty;
+            nearestAccChain = pointChain;
           }
           if (pointBest > maxTipDist) {
             maxTipDist = pointBest;
@@ -1210,13 +1214,18 @@ export function extractThinDetailStrokes(
           height
         );
         let outsideSupport = 0;
+        let maxAssignedAcceptedDist = 0;
         for (let pi = 0; pi < comp.pixels.length; pi++) {
           if (pixelNearestChain[pi] !== microId) continue;
+          if (pixelAcceptedDist[pi] > maxAssignedAcceptedDist) {
+            maxAssignedAcceptedDist = pixelAcceptedDist[pi];
+          }
           if (pixelAcceptedDist[pi] > localHalfWidth + 0.5) outsideSupport++;
         }
-        const excess = maxTipDist - localHalfWidth;
-        // Продолжение той же линии (коллинеарный фрагмент скелета) не является
-        // боковой ветвью: микроветвь направлена по касательной к принятой линии.
+        const tipExcess = maxTipDist - localHalfWidth;
+        const supportExcess = maxAssignedAcceptedDist - localHalfWidth;
+        // Направление микроветви относительно локальной касательной принятой
+        // линии: 1 — коллинеарно, 0 — перпендикулярно.
         const vx = tipPoint.x - nearestAccPoint.x;
         const vy = tipPoint.y - nearestAccPoint.y;
         const vlen = Math.hypot(vx, vy);
@@ -1225,13 +1234,53 @@ export function extractThinDetailStrokes(
           vlen > 1e-6 && tlen > 0.5
             ? Math.abs((vx * nearestAccTx + vy * nearestAccTy) / (vlen * tlen))
             : 0;
-        // Настоящая ветвь: не продолжение линии, есть пиксельная поддержка
-        // вне полосы и выступ за локальную полуширину (> 1.0 px); артефакт
-        // утолщения: продолжение/нет поддержки/выступ мал. Спорные микроветви
-        // с выступом <= 1.0 px не сохраняются, чтобы не возвращать остаточные
-        // пиксельные выступы (ограничение задокументировано).
-        const continuation = continuationDot >= 0.85;
-        const genuine = !continuation && outsideSupport >= 1 && excess > 1.0;
+
+        /* TASK 016.3: геометрия точки присоединения. Продолжением линии может
+           быть только микроветвь у терминального конца принятой цепочки, когда
+           рядом нет другой принятой цепочки (т.е. это не узел ветвления или
+           пересечения). На внутреннем узле последний сегмент скелета может
+           «загибаться» в сторону ветви, поэтому одно только высокое сходство
+           направлений (continuationDot) не должно удалять настоящую ветвь. */
+        let endpointPoint: Point2D | null = null;
+        if (nearestAccChain && nearestAccChain.length >= 2) {
+          const e0 = nearestAccChain[0];
+          const e1 = nearestAccChain[nearestAccChain.length - 1];
+          const d0 = Math.hypot(nearestAccPoint.x - e0.x, nearestAccPoint.y - e0.y);
+          const d1 = Math.hypot(nearestAccPoint.x - e1.x, nearestAccPoint.y - e1.y);
+          if (Math.min(d0, d1) <= 0.75) {
+            endpointPoint = d0 <= d1 ? e0 : e1;
+          }
+        }
+        let otherAcceptedNearEndpoint = false;
+        if (endpointPoint) {
+          let nearestOtherDist = Infinity;
+          for (const acc of acceptedChains) {
+            if (acc === nearestAccChain) continue;
+            const d = pointToPolylineDistance(endpointPoint.x, endpointPoint.y, acc);
+            if (d < nearestOtherDist) nearestOtherDist = d;
+          }
+          const junctionRadius = Math.max(2.0, 1.5 * scaleFactor);
+          otherAcceptedNearEndpoint =
+            nearestOtherDist !== Infinity && nearestOtherDist <= junctionRadius;
+        }
+        const terminalEndpointExtension = endpointPoint !== null && !otherAcceptedNearEndpoint;
+        const continuation = continuationDot >= 0.85 && terminalEndpointExtension;
+
+        /* Настоящая ветвь: не продолжение линии и есть пиксельная поддержка
+           вне полосы принятой линии. Основной критерий TASK 016.2 — выступ
+           скелетной ветви tipExcess > 1.0 px. Для пологих коротких ветвей
+           (например, 20–30°), у которых скелетная цепочка частично сливается с
+           линией, дополнительно учитывается пиксельная поддержка: минимум два
+           пикселя вне полосы и выступ поддержки supportExcess > 1.0 px.
+           Последний критерий не применяется к терминальному продолжению
+           изогнутой линии (иначе кончики ресниц/кривых оставались бы заливкой).
+           Шумовые 1-px выступы и артефакты толстых линий не проходят порог. */
+        const genuine =
+          !continuation &&
+          ((outsideSupport >= 1 && tipExcess > 1.0) ||
+            (!terminalEndpointExtension &&
+              outsideSupport >= 2 &&
+              supportExcess > 1.0));
         if (statsOut) {
           statsOut.microChains++;
           if (genuine) statsOut.microGenuine++;

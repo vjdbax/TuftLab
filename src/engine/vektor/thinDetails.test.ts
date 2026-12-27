@@ -1164,3 +1164,298 @@ describe('TASK 016.2: короткие ответвления и микрове�
     expect(countLabel(cleanedLabels, 1)).toBeLessThanOrEqual(8);
   });
 });
+
+/* ------------------------------------------------------------------ */
+/*  TASK 016.3: ветви под острым углом vs продолжение линии           */
+/* ------------------------------------------------------------------ */
+
+describe('TASK 016.3: острые ветви, продолжения и шум', () => {
+  function labelAt(labels: Int16Array, w: number, x: number, y: number): number {
+    return labels[y * w + x];
+  }
+
+  /** Пиксели ветви, которых не было на исходной основной линии. */
+  function branchPixels(
+    labels: Int16Array,
+    mainOnly: Int16Array
+  ): number[] {
+    const result: number[] = [];
+    for (let i = 0; i < labels.length; i++) {
+      if (labels[i] === 1 && mainOnly[i] !== 1) result.push(i);
+    }
+    return result;
+  }
+
+  function keptCount(labels: Int16Array, pixels: number[]): number {
+    let kept = 0;
+    for (const idx of pixels) if (labels[idx] === 1) kept++;
+    return kept;
+  }
+
+  it('1. Настоящая короткая ветвь под углом 30° к основной линии сохраняется', () => {
+    const w = 180;
+    const h = 120;
+    const labels = makeLabelCanvas(w, h, 0);
+    const mainOnly = makeLabelCanvas(w, h, 0);
+    drawLabelLine(mainOnly, w, h, 30, 65, 140, 65, 1, 1);
+    drawLabelLine(labels, w, h, 30, 65, 140, 65, 1, 1);
+    const rad = (30 * Math.PI) / 180;
+    drawLabelLine(
+      labels,
+      w,
+      h,
+      80,
+      65,
+      80 + Math.cos(rad) * 8,
+      65 + Math.sin(rad) * 8,
+      2,
+      1
+    );
+    const pixels = branchPixels(labels, mainOnly);
+    const before = labels.slice();
+    const stats = makeStats();
+    const { cleanedLabels, strokes } = runExtract(labels, w, h, stats);
+
+    expect(strokes.length).toBe(1);
+    expect(stats.candidates).toBe(1);
+    expect(stats.microChains).toBeGreaterThanOrEqual(1);
+    expect(stats.microGenuine).toBeGreaterThanOrEqual(1);
+    // Основная линия растворена
+    expect(labelAt(cleanedLabels, w, 40, 65)).toBe(0);
+    expect(labelAt(cleanedLabels, w, 130, 65)).toBe(0);
+    // Ветвь сохранена (включая дальнюю от линии часть); у корня допустим
+    // небольшой остаток, относящийся к ближайшей принятой цепочке.
+    const kept = keptCount(cleanedLabels, pixels);
+    expect(kept).toBeGreaterThanOrEqual(12);
+    expect(pixels.length - kept).toBeLessThanOrEqual(7);
+    expect(labelAt(cleanedLabels, w, 84, 66)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 86, 68)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 86, 70)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 87, 70)).toBe(1);
+    expect(countLabel(cleanedLabels, 1)).toBeLessThanOrEqual(18);
+    expectChangedOnlyFrom(before, cleanedLabels, [1]);
+  });
+
+  it('2. Настоящая короткая ветвь под углом 20° сохраняется при пиксельной поддержке', () => {
+    const w = 180;
+    const h = 120;
+    const labels = makeLabelCanvas(w, h, 0);
+    const mainOnly = makeLabelCanvas(w, h, 0);
+    drawLabelLine(mainOnly, w, h, 30, 65, 140, 65, 1, 1);
+    drawLabelLine(labels, w, h, 30, 65, 140, 65, 1, 1);
+    const rad = (20 * Math.PI) / 180;
+    drawLabelLine(
+      labels,
+      w,
+      h,
+      80,
+      65,
+      80 + Math.cos(rad) * 8,
+      65 + Math.sin(rad) * 8,
+      2,
+      1
+    );
+    const pixels = branchPixels(labels, mainOnly);
+    const before = labels.slice();
+    const stats = makeStats();
+    const { cleanedLabels, strokes } = runExtract(labels, w, h, stats);
+
+    expect(strokes.length).toBe(1);
+    expect(stats.candidates).toBe(1);
+    expect(stats.microChains).toBeGreaterThanOrEqual(1);
+    expect(stats.microGenuine).toBeGreaterThanOrEqual(1);
+    // Основная линия растворена
+    expect(labelAt(cleanedLabels, w, 40, 65)).toBe(0);
+    expect(labelAt(cleanedLabels, w, 130, 65)).toBe(0);
+    // Пиксельная поддержка подтверждает самостоятельное ответвление:
+    // отделившаяся от линии часть ветви сохранена, без грубой заливки.
+    const kept = keptCount(cleanedLabels, pixels);
+    expect(kept).toBeGreaterThanOrEqual(5);
+    expect(pixels.length - kept).toBeLessThanOrEqual(13);
+    expect(labelAt(cleanedLabels, w, 86, 66)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 87, 67)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 88, 68)).toBe(1);
+    expect(countLabel(cleanedLabels, 1)).toBeLessThanOrEqual(12);
+    expectChangedOnlyFrom(before, cleanedLabels, [1]);
+  });
+
+  it('3. Настоящая короткая ветвь под углом 45° сохраняется', () => {
+    const w = 180;
+    const h = 120;
+    const labels = makeLabelCanvas(w, h, 0);
+    const mainOnly = makeLabelCanvas(w, h, 0);
+    drawLabelLine(mainOnly, w, h, 30, 65, 140, 65, 1, 1);
+    drawLabelLine(labels, w, h, 30, 65, 140, 65, 1, 1);
+    const rad = (45 * Math.PI) / 180;
+    drawLabelLine(
+      labels,
+      w,
+      h,
+      80,
+      65,
+      80 + Math.cos(rad) * 8,
+      65 + Math.sin(rad) * 8,
+      2,
+      1
+    );
+    const pixels = branchPixels(labels, mainOnly);
+    const before = labels.slice();
+    const stats = makeStats();
+    const { cleanedLabels, strokes } = runExtract(labels, w, h, stats);
+
+    expect(strokes.length).toBe(1);
+    expect(stats.candidates).toBe(1);
+    expect(stats.microChains).toBeGreaterThanOrEqual(1);
+    // Основная линия растворена
+    expect(labelAt(cleanedLabels, w, 40, 65)).toBe(0);
+    expect(labelAt(cleanedLabels, w, 130, 65)).toBe(0);
+    // Ветвь сохранена почти целиком (потеря — только пиксель у корня)
+    const kept = keptCount(cleanedLabels, pixels);
+    expect(kept).toBeGreaterThanOrEqual(14);
+    expect(pixels.length - kept).toBeLessThanOrEqual(3);
+    expect(labelAt(cleanedLabels, w, 83, 68)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 85, 70)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 85, 71)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 86, 71)).toBe(1);
+    // Небольшой остаток узла у линии допустим, грубой заливки нет
+    expect(countLabel(cleanedLabels, 1)).toBeLessThanOrEqual(20);
+    expectChangedOnlyFrom(before, cleanedLabels, [1]);
+  });
+
+  it('4. Коллинеарное продолжение основной линии не оставляет грубой заливки', () => {
+    const w = 160;
+    const h = 100;
+    const labels = makeLabelCanvas(w, h, 0);
+    // Основная линия (2 px) и её короткое коллинеарное продолжение (1 px).
+    drawLabelLine(labels, w, h, 30, 50, 90, 50, 2, 1);
+    drawLabelLine(labels, w, h, 91, 50, 97, 50, 1, 1);
+    const before = labels.slice();
+    const stats = makeStats();
+    const { cleanedLabels, strokes } = runExtract(labels, w, h, stats);
+
+    expect(strokes.length).toBe(1);
+    expect(stats.candidates).toBe(1);
+    // Продолжение не становится отдельной ветвью и не остаётся заливкой
+    expect(stats.microGenuine).toBe(0);
+    expect(countLabel(cleanedLabels, 1)).toBe(0);
+    expectChangedOnlyFrom(before, cleanedLabels, [1]);
+  });
+
+  it('5. Продолжение слегка изогнутой линии не классифицируется как самостоятельная ветвь', () => {
+    const w = 220;
+    const h = 120;
+    const labels = makeLabelCanvas(w, h, 0);
+    // Слегка изогнутая тонкая линия (та же геометрия, что у ресниц/кривых
+    // штрихов): скелет на конце даёт микроветви-продолжение.
+    drawQuadratic(
+      labels,
+      w,
+      h,
+      { x: 30, y: 80 },
+      { x: 30, y: 68 },
+      { x: 26, y: 56 },
+      2,
+      1
+    );
+    const before = labels.slice();
+    const stats = makeStats();
+    const { cleanedLabels, strokes } = runExtract(labels, w, h, stats);
+
+    expect(strokes.length).toBe(1);
+    expect(stats.candidates).toBe(1);
+    expect(stats.microChains).toBeGreaterThanOrEqual(1);
+    expect(stats.microGenuine).toBe(0);
+    // Продолжение растворено полностью: грубой заливки и ложной ветви нет
+    expect(countLabel(cleanedLabels, 1)).toBe(0);
+    expectChangedOnlyFrom(before, cleanedLabels, [1]);
+  });
+
+  it('6. Короткая настоящая ветвь на участке кривой линии сохраняется', () => {
+    const w = 220;
+    const h = 130;
+    const labels = makeLabelCanvas(w, h, 0);
+    const mainOnly = makeLabelCanvas(w, h, 0);
+    // Плавная дуга (верхняя полуокружность радиуса 18)
+    drawLabelArc(mainOnly, w, h, 100, 95, 18, Math.PI, Math.PI * 2, 2, 1);
+    drawLabelArc(labels, w, h, 100, 95, 18, Math.PI, Math.PI * 2, 2, 1);
+    // Короткая ветвь на правом участке дуги
+    drawLabelLine(labels, w, h, 112, 83, 117, 78, 2, 1);
+    const pixels = branchPixels(labels, mainOnly);
+    const before = labels.slice();
+    const stats = makeStats();
+    const { cleanedLabels, strokes } = runExtract(labels, w, h, stats);
+
+    expect(strokes.length).toBe(1);
+    expect(stats.candidates).toBe(1);
+    expect(stats.microChains).toBeGreaterThanOrEqual(1);
+    expect(stats.microGenuine).toBeGreaterThanOrEqual(1);
+    // Ветвь сохранена (почти все пиксели, потеря — у самого узла)
+    const kept = keptCount(cleanedLabels, pixels);
+    expect(kept).toBeGreaterThanOrEqual(14);
+    expect(pixels.length - kept).toBeLessThanOrEqual(4);
+    expect(labelAt(cleanedLabels, w, 116, 78)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 117, 78)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 115, 80)).toBe(1);
+    expect(labelAt(cleanedLabels, w, 115, 82)).toBe(1);
+    // Основная дуга растворена, остаётся только ветвь и малый узел
+    const residual = countLabel(cleanedLabels, 1);
+    expect(residual).toBeLessThanOrEqual(25);
+    expect(residual - kept).toBeLessThanOrEqual(5);
+    expectChangedOnlyFrom(before, cleanedLabels, [1]);
+  });
+
+  it('7. Шумовые выступы под острыми углами не становятся настоящими ветвями', () => {
+    const w = 180;
+    const h = 120;
+    const labels = makeLabelCanvas(w, h, 0);
+    drawLabelLine(labels, w, h, 30, 60, 140, 60, 1, 1);
+    // Одиночные шумовые пиксели-выступы с обеих сторон линии
+    for (const x of [40, 55, 75, 95, 115]) {
+      labels[59 * w + x] = 1;
+      labels[61 * w + x] = 1;
+    }
+    // Пологие (под острым углом к линии) горизонтальные выступы-ступеньки
+    for (const x of [48, 88, 122]) {
+      labels[61 * w + x] = 1;
+      labels[61 * w + x + 1] = 1;
+    }
+    for (const x of [64, 104]) {
+      labels[59 * w + x] = 1;
+      labels[59 * w + x + 1] = 1;
+    }
+    const before = labels.slice();
+    const stats = makeStats();
+    const { cleanedLabels, strokes } = runExtract(labels, w, h, stats);
+
+    expect(strokes.length).toBe(1);
+    expect(stats.candidates).toBe(1);
+    // Ни один шумовой выступ не превращён в настоящую ветвь
+    expect(stats.microGenuine).toBe(0);
+    expect(countLabel(cleanedLabels, 1)).toBe(0);
+    expectChangedOnlyFrom(before, cleanedLabels, [1]);
+  });
+
+  it('8. Толстая линия с артефактами скелетизации: прежнее поведение сохраняется', () => {
+    const w = 160;
+    const h = 120;
+    const labels = makeLabelCanvas(w, h, 0);
+    // Уголок толщиной 3 px: скелетизация порождает микроветви-артефакты.
+    for (let y = 59; y <= 61; y++) {
+      for (let x = 30; x <= 50; x++) labels[y * w + x] = 1;
+    }
+    for (let y = 40; y <= 61; y++) {
+      for (let x = 49; x <= 51; x++) labels[y * w + x] = 1;
+    }
+    const before = labels.slice();
+    const stats = makeStats();
+    const { cleanedLabels, strokes } = runExtract(labels, w, h, stats);
+
+    expect(strokes.length).toBeGreaterThanOrEqual(1);
+    expect(stats.candidates).toBe(1);
+    expect(stats.microChains).toBeGreaterThanOrEqual(1);
+    expect(stats.microArtifacts).toBeGreaterThanOrEqual(1);
+    expect(stats.microGenuine).toBe(0);
+    expect(countLabel(cleanedLabels, 1)).toBe(0);
+    expectChangedOnlyFrom(before, cleanedLabels, [1]);
+  });
+});
